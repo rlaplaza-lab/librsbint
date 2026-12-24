@@ -31,3 +31,7 @@ site/
 *.chk
 *.log
 .DS_Store
+
+# Psi4 scratch files
+psi.*.clean
+timer.dat
