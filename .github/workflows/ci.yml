@@ -304,7 +304,7 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DFMM3D_ROOT="$HOME/.deps/fmm3d" \
-            -DCMAKE_Fortran_FLAGS="--coverage -O1 -g" \
+            -DCMAKE_Fortran_FLAGS="--coverage -O2 -g -fprofile-update=atomic" \
             -DCMAKE_EXE_LINKER_FLAGS="--coverage" \
             -DCMAKE_SHARED_LINKER_FLAGS="--coverage" \
             -DLIBRSBINT_BUILD_TESTS=ON
@@ -319,8 +319,8 @@ jobs:
         run: |
           export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir build --output-on-failure --timeout 300
-          python -m pip install --upgrade pip numpy scipy h5py cffi pytest pyscf
-          python -m pytest tests/python tests/reference -q
+          python -m pip install --upgrade pip numpy scipy h5py cffi pytest pytest-xdist pyscf
+          python -m pytest -n 2 tests/python tests/reference -q
 
       - name: Coverage report
         run: |

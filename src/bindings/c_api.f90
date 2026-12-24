@@ -59,6 +59,20 @@ module librsbint_c_api
   logical :: lib_initialized = .false.
 
   public :: system_compute_vnn, system_dtor
+  public :: librsbint_init, librsbint_finalize, librsbint_version, librsbint_features, &
+            librsbint_build_summary, librsbint_last_error, librsbint_set_log_level, &
+            librsbint_mpi_rank_size, librsbint_omp_max_threads, librsbint_destroy_handle, &
+            librsbint_active_handles, librsbint_create_system, librsbint_system_nuclear_repulsion, &
+            librsbint_system_natom, librsbint_compensated_sum, librsbint_create_basis, &
+            librsbint_basis_nao, librsbint_create_state, librsbint_eval_ao, &
+            librsbint_eval_density_fields, librsbint_create_partition_qtaim, &
+            librsbint_create_partition_elf, librsbint_create_partition_implicit, &
+            librsbint_create_partition_boolean, librsbint_partition_nbasins, &
+            librsbint_partition_attractors, librsbint_classify_points, &
+            librsbint_build_quadrature_electronic, librsbint_quadrature_info, &
+            librsbint_integrate_1e, c_direct_coulomb, c_coulomb_matrix, c_state_set_mos, &
+            c_hf_exchange, c_run_hf_iqa, c_libxc_version, c_run_dft_iqa, c_run_rdm2_iqa, &
+            c_basin_overlaps
 
 contains
 
