@@ -32,10 +32,10 @@ module librsbint_handles
     procedure(handle_dtor_iface), pointer, nopass :: dtor => null()
   end type slot_t
 
-  type(slot_t), allocatable, save :: slots(:)
-  integer(i32), save :: capacity = 0_i32
-  integer(i32), save :: n_active = 0_i32
-  logical, save      :: registry_initialized = .false.
+  type(slot_t), allocatable :: slots(:)
+  integer(i32) :: capacity = 0_i32
+  integer(i32) :: n_active = 0_i32
+  logical      :: registry_initialized = .false.
 #ifdef HAVE_OPENMP
   integer(omp_lock_kind), save :: reg_lock
 #endif

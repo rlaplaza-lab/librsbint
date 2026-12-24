@@ -217,9 +217,12 @@ contains
         end do
 
         ! Inter-basin classical V_cl(A, B) and exchange V_xc(A, B) (unordered pair sums, A /= B)
+        ! Symmetrize raw J and X off-diagonals so sum(E_self) + 0.5*sum(E_inter) == E_components
+        ! to machine precision even under finite FMM asymmetry.
         do a = 1_i32, nb
           do b = a + 1_i32, nb
-            out_iqa%v_cl(a, b) = out_iqa%v_cl(a, b) + out_iqa%j_matrix(a, b)
+            out_iqa%v_cl(a, b) = out_iqa%v_cl(a, b) + &
+                                 0.5_dp * (out_iqa%j_matrix(a, b) + out_iqa%j_matrix(b, a))
             do k = 1_i32, natom
               if (out_iqa%nucleus_to_basin(k) == b) then
                 out_iqa%v_cl(a, b) = out_iqa%v_cl(a, b) + out_iqa%v_en(a, k)
@@ -228,7 +231,7 @@ contains
               end if
             end do
             out_iqa%v_cl(b, a)    = out_iqa%v_cl(a, b)
-            out_iqa%v_xc(a, b)    = out_iqa%x_matrix(a, b)
+            out_iqa%v_xc(a, b)    = 0.5_dp * (out_iqa%x_matrix(a, b) + out_iqa%x_matrix(b, a))
             out_iqa%v_xc(b, a)    = out_iqa%v_xc(a, b)
             out_iqa%e_inter(a, b) = out_iqa%v_cl(a, b) + out_iqa%v_xc(a, b)
             out_iqa%e_inter(b, a) = out_iqa%e_inter(a, b)

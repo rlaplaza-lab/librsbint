@@ -334,6 +334,11 @@ contains
         call c_xc_gga_exc(fp, np_c, rho_in, sig_in, zk)
       case (LIBXC_FAMILY_MGGA, LIBXC_FAMILY_HYB_MGGA)
         call c_xc_mgga_exc(fp, np_c, rho_in, sig_in, lap_in, tau_in, zk)
+      case default
+        call c_xc_func_end(fp)
+        call c_xc_func_free(fp)
+        call err%set(LIBRSBINT_ERR_UNSUPPORTED, "Unsupported Libxc functional family")
+        return
       end select
 
       eps_xc = eps_xc + xc%weights(k) * real(zk, dp)

@@ -138,6 +138,7 @@ contains
     bmin(3) = minval(pts(3, 1:npts)); bmax(3) = maxval(pts(3, 1:npts))
 
     do s = 1_i32, basis%nshell
+      ang_fac = 1.0_dp
       l   = basis%shells(s)%ang_mom
       nc  = ncart_for_l(l)
       ns  = nsph_for_l(l)
@@ -151,12 +152,27 @@ contains
 
       ! Minimum squared distance from shell center to batch AABB
       dist2_box = 0.0_dp
-      if (rcx < bmin(1)) then; d = bmin(1) - rcx; dist2_box = dist2_box + d*d
-      else if (rcx > bmax(1)) then; d = rcx - bmax(1); dist2_box = dist2_box + d*d; end if
-      if (rcy < bmin(2)) then; d = bmin(2) - rcy; dist2_box = dist2_box + d*d
-      else if (rcy > bmax(2)) then; d = rcy - bmax(2); dist2_box = dist2_box + d*d; end if
-      if (rcz < bmin(3)) then; d = bmin(3) - rcz; dist2_box = dist2_box + d*d
-      else if (rcz > bmax(3)) then; d = rcz - bmax(3); dist2_box = dist2_box + d*d; end if
+      if (rcx < bmin(1)) then
+        d = bmin(1) - rcx
+        dist2_box = dist2_box + d * d
+      else if (rcx > bmax(1)) then
+        d = rcx - bmax(1)
+        dist2_box = dist2_box + d * d
+      end if
+      if (rcy < bmin(2)) then
+        d = bmin(2) - rcy
+        dist2_box = dist2_box + d * d
+      else if (rcy > bmax(2)) then
+        d = rcy - bmax(2)
+        dist2_box = dist2_box + d * d
+      end if
+      if (rcz < bmin(3)) then
+        d = bmin(3) - rcz
+        dist2_box = dist2_box + d * d
+      else if (rcz > bmax(3)) then
+        d = rcz - bmax(3)
+        dist2_box = dist2_box + d * d
+      end if
       if (dist2_box > rmax2) cycle
 
       call get_cart_exponents(l, ijk(:, 1:nc))

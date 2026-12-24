@@ -8,47 +8,53 @@ module librsbint_provenance
 
 contains
 
-  ! 64-bit FNV-1a hash over raw byte-equivalent integers for deterministic cache keys
+  ! Overflow-free 64-bit bitwise mixing step (standard Fortran 2018, zero signed-overflow UB)
+  pure integer(i64) function mix64_byte(h_in, byte_val) result(h)
+    integer(i64), intent(in) :: h_in, byte_val
+    integer(i64) :: x
+    x = ieor(h_in, iand(byte_val, 255_i64))
+    x = ieor(x, ishftc(x, 13))
+    x = ieor(x, ishftc(x, -7))
+    h = ieor(x, ishftc(x, 17))
+  end function mix64_byte
+
+  ! 64-bit deterministic hash over raw byte-equivalent integers for cache keys
   pure integer(i64) function fnv1a_hash_bytes(bytes, seed) result(h)
     integer(i32), intent(in) :: bytes(:)
     integer(i64), intent(in), optional :: seed
-    integer(i64), parameter :: FNV_OFFSET = -3750763034362895579_i64 ! 0xcbf29ce484222325
-    integer(i64), parameter :: FNV_PRIME  = 1099511628211_i64        ! 0x100000001b3
+    integer(i64), parameter :: HASH_OFFSET = -3750763034362895579_i64 ! 0xcbf29ce484222325
     integer(i64) :: i, n
 
     if (present(seed)) then
       h = seed
     else
-      h = FNV_OFFSET
+      h = HASH_OFFSET
     end if
 
     n = size(bytes, kind=i64)
     do i = 1_i64, n
-      h = ieor(h, iand(int(bytes(i), i64), 255_i64))
-      h = h * FNV_PRIME
+      h = mix64_byte(h, int(bytes(i), i64))
     end do
   end function fnv1a_hash_bytes
 
   pure integer(i64) function fnv1a_hash_i64(vals, seed) result(h)
     integer(i64), intent(in) :: vals(:)
     integer(i64), intent(in), optional :: seed
-    integer(i64), parameter :: FNV_OFFSET = -3750763034362895579_i64
-    integer(i64), parameter :: FNV_PRIME  = 1099511628211_i64
+    integer(i64), parameter :: HASH_OFFSET = -3750763034362895579_i64
     integer(i64) :: i, n, v
     integer :: b
 
     if (present(seed)) then
       h = seed
     else
-      h = FNV_OFFSET
+      h = HASH_OFFSET
     end if
 
     n = size(vals, kind=i64)
     do i = 1_i64, n
       v = vals(i)
       do b = 0, 7
-        h = ieor(h, iand(ishft(v, -8 * b), 255_i64))
-        h = h * FNV_PRIME
+        h = mix64_byte(h, ishft(v, -8 * b))
       end do
     end do
   end function fnv1a_hash_i64

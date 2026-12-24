@@ -105,6 +105,11 @@ contains
           status     = CLASS_OUTSIDE
           confidence = 1.0_dp
         end if
+
+      case default
+        basin_id   = BASIN_INVALID
+        status     = CLASS_INVALID
+        confidence = 0.0_dp
       end select
 
     case default

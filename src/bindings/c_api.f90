@@ -3,7 +3,8 @@ module librsbint_c_api
   use librsbint_kinds,      only: dp, i32, i64
   use librsbint_build_info
   use librsbint_errors,     only: error_t, LIBRSBINT_OK, LIBRSBINT_ERR_INVALID_ARG, &
-                                  LIBRSBINT_ERR_ALLOC, record_error, clear_last_error, &
+                                  LIBRSBINT_ERR_ALLOC, LIBRSBINT_ERR_UNSUPPORTED, &
+                                  record_error, clear_last_error, &
                                   get_last_error, LIBRSBINT_ERR_MSG_LEN
   use librsbint_logging,    only: log_set_level, log_set_rank
   use librsbint_omp_utils,  only: omp_max_threads_safe, compensated_sum_dp
@@ -54,8 +55,8 @@ module librsbint_c_api
     real(dp)     :: v_nn       = 0.0_dp
   end type system_t
 
-  type(mpi_context_t), save :: global_mpi_ctx
-  logical, save :: lib_initialized = .false.
+  type(mpi_context_t) :: global_mpi_ctx
+  logical :: lib_initialized = .false.
 
   public :: system_compute_vnn, system_dtor
 
@@ -1652,6 +1653,14 @@ contains
     call c_f_pointer(sp,  sys)
     call c_f_pointer(bp,  bas)
     call c_f_pointer(stp, st)
+
+    ! 0. Fail fast on experimental non-QTAIM DFT-IQA before 1e/2e integration
+    allow_exp = (allow_experimental_non_atomic /= 0_c_int32_t)
+    if (part%kind /= PART_KIND_QTAIM .and. .not. allow_exp) then
+      call err%set(LIBRSBINT_ERR_UNSUPPORTED, &
+        "Francisco2016 DFT-IQA on non-QTAIM/ELF basins is experimental; pass allow_experimental_non_atomic=1")
+      call record_error(err); rc = int(err%code, c_int32_t); return
+    end if
 
     ! 1. Initialize & validate Libxc composite functional (rejects CAM/VV10 early!)
     allocate(fids(n_comp), fwts(n_comp))

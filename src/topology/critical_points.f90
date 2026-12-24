@@ -85,8 +85,9 @@ contains
 
     real(dp) :: gtol, delta, r(3), r_try(3), val, val_try, g(3), h6(6)
     real(dp) :: vecs(3, 3), g_eig(3), step_eig(3), step(3), gnorm, snorm, lam, damp
-    integer(i32) :: it, nmax, k
-    logical :: ok_eig
+    real(dp) :: r_st(3), v_st, v_nb_max
+    integer(i32) :: it, nmax, k, ax, sgn
+    logical :: ok_eig, is_local_max
 
     gtol  = 1.0e-8_dp; if (present(grad_tol))  gtol  = grad_tol
     delta = 0.25_dp;   if (present(trust_max)) delta = trust_max
@@ -111,6 +112,26 @@ contains
         cp_pos    = r
         cp_val    = val
         cp_type   = classify_hessian_eigs(hess_eigs)
+        ! Handle saturated ELF/single-pair maxima where ELF ~ 1 - 1e-12 has negative
+        ! eigenvalues smaller in magnitude than zero_tol = 1e-10 (e.g. hydride V(H) in LiH).
+        if (mode == CP_MODE_MAXIMUM .and. cp_type == CP_TYPE_NONE .and. &
+            val > 0.99_dp .and. maxval(hess_eigs) <= 1.0e-9_dp) then
+          is_local_max = .true.
+          v_nb_max = -huge(1.0_dp)
+          do ax = 1_i32, 3_i32
+            do sgn = -1_i32, 1_i32, 2_i32
+              r_st = r
+              r_st(ax) = r(ax) + real(sgn, dp) * 5.0e-3_dp
+              call field_eval_point(fld, r_st, v_st, err=err)
+              if (.not. err%is_ok()) return
+              v_nb_max = max(v_nb_max, v_st)
+              if (v_st > val + 1.0e-12_dp) is_local_max = .false.
+            end do
+          end do
+          if (is_local_max .and. v_nb_max < val - 1.0e-14_dp) then
+            cp_type = CP_TYPE_ATTRACTOR
+          end if
+        end if
         converged = (mode == CP_MODE_ANY) .or. (cp_type == CP_TYPE_ATTRACTOR)
         call err%clear()
         return
@@ -119,9 +140,9 @@ contains
       g_eig = matmul(transpose(vecs), g)
       if (mode == CP_MODE_MAXIMUM) then
         ! Ensure strictly uphill step: negative-definite shifted Hessian
-        damp = max(0.0_dp, maxval(hess_eigs)) + 1.0e-4_dp
+        damp = max(0.0_dp, maxval(hess_eigs)) + 1.0e-8_dp
         do k = 1_i32, 3_i32
-          lam = min(hess_eigs(k) - damp, -1.0e-4_dp)
+          lam = min(hess_eigs(k) - damp, -1.0e-8_dp)
           step_eig(k) = -g_eig(k) / lam
         end do
       else

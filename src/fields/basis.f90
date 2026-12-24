@@ -221,6 +221,9 @@ contains
       mat(9, 1)  =  c
       mat(9, 4)  = -6.0_dp * c
       mat(9, 11) =  c
+
+    case default
+      mat = 0.0_dp
     end select
   end subroutine get_cart_to_sph_matrix
 

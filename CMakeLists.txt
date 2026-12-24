@@ -10,6 +10,7 @@ option(LIBRSBINT_ENABLE_HDF5 "Enable native Fortran HDF5 I/O if found" ON)
 option(LIBRSBINT_ENABLE_FMM3D "Enable FMM3D far-field Coulomb backend if found" ON)
 option(LIBRSBINT_ENABLE_LIBXC "Enable Libxc DFT functional backend if found" ON)
 option(LIBRSBINT_MARCH_NATIVE "Opt-in architecture-specific flags in Release mode" OFF)
+option(LIBRSBINT_WARNINGS_AS_ERRORS "Treat Fortran compiler warnings as errors" OFF)
 option(LIBRSBINT_BUILD_TESTS "Build Fortran/C unit and analytic tests" ON)
 
 include(CompilerOptions)

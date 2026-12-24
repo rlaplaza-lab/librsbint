@@ -4,7 +4,7 @@ module librsbint_gradient_flow
   use librsbint_labels,    only: CLASS_OK, CLASS_OUTSIDE, CLASS_AMBIGUOUS, CLASS_INVALID, &
                                  BASIN_OUTSIDE, BASIN_AMBIGUOUS, BASIN_INVALID
   use librsbint_field_api, only: field_t, field_eval_point
-  use librsbint_partition, only: partition_t
+  use librsbint_partition, only: partition_t, PART_KIND_ELF
   implicit none
   private
 
@@ -117,10 +117,21 @@ contains
         end if
       end if
 
-      ! Zero gradient away from any attractor => saddle / separatrix => AMBIGUOUS
+      ! Zero gradient away from any attractor => saddle / separatrix => AMBIGUOUS,
+      ! EXCEPT on a saturated single-pair ELF plateau (ELF > 0.999 with tiny gradient
+      ! is never a separatrix — basin boundaries sit at ELF saddle minima well below 0.99)
+      if (part%kind == PART_KIND_ELF .and. f0 > 0.999_dp .and. gn < 1.0e-6_dp) then
+        call nearest_attractor(part, r, best_k, dmin)
+        basin_id = part%basins(best_k)%id; status = CLASS_OK; confidence = 0.9_dp
+        call err%clear(); return
+      end if
+
       if (gn < part%grad_tol) then
         if (f0 < part%min_field_val) then
           basin_id = BASIN_OUTSIDE; status = CLASS_OUTSIDE; confidence = 0.5_dp
+        else if (part%kind == PART_KIND_ELF .and. f0 > 0.99_dp) then
+          call nearest_attractor(part, r, best_k, dmin)
+          basin_id = part%basins(best_k)%id; status = CLASS_OK; confidence = 0.9_dp
         else
           basin_id = BASIN_AMBIGUOUS; status = CLASS_AMBIGUOUS; confidence = 0.0_dp
         end if

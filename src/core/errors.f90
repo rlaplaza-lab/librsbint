@@ -26,8 +26,8 @@ module librsbint_errors
   end type error_t
 
   ! Thread-local last error for C ABI retrieval (no STOP across ABI)
-  integer(i32), save :: tls_last_code = LIBRSBINT_OK
-  character(len=LIBRSBINT_ERR_MSG_LEN), save :: tls_last_msg = ""
+  integer(i32) :: tls_last_code = LIBRSBINT_OK
+  character(len=LIBRSBINT_ERR_MSG_LEN) :: tls_last_msg = ""
 #ifdef HAVE_OPENMP
   !$omp threadprivate(tls_last_code, tls_last_msg)
 #endif

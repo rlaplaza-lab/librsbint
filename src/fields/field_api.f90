@@ -128,7 +128,11 @@ contains
         deallocate(ga, gb)
       else
         call eval_density_batch(fld%basis, fld%state, pts, ra, rb)
-        if (fld%kind == FIELD_RHO_ALPHA) then; val = ra; else; val = rb; end if
+        if (fld%kind == FIELD_RHO_ALPHA) then
+          val = ra
+        else
+          val = rb
+        end if
       end if
       if (present(hess)) hess = 0.0_dp
       deallocate(ra, rb)

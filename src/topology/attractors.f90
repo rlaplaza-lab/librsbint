@@ -39,6 +39,7 @@ contains
 
     ng   = 11_i32;    if (present(ngrid_axis)) ng   = max(5_i32, ngrid_axis)
     mtol = 0.08_dp;   if (present(merge_tol))  mtol = merge_tol
+    if (is_elf .and. .not. present(merge_tol)) mtol = 0.22_dp
     fmin = 1.0e-5_dp; if (present(min_val))    fmin = min_val
     if (is_elf .and. .not. present(min_val)) fmin = 0.25_dp
 
@@ -263,9 +264,10 @@ contains
     part%disjoint   = .true.
     part%periodic   = .false.
     if (is_elf) then
-      ! Analytic ELF gradient is noise-free; cap steps on far-field flat plateaus
-      part%grad_tol       = 1.0e-6_dp
-      part%max_steps      = 300_i32
+      ! Analytic ELF gradient is exact to machine precision; keep grad_tol tighter than
+      ! generic FD while avoiding excessive wandering in flat asymptotic tails
+      part%grad_tol       = 1.0e-9_dp
+      part%max_steps      = 200_i32
       part%capture_radius = 0.08_dp
     end if
     if (present(capture_radius)) part%capture_radius = capture_radius

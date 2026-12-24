@@ -9,8 +9,8 @@ module librsbint_logging
   integer(i32), parameter, public :: LOG_INFO  = 2_i32
   integer(i32), parameter, public :: LOG_DEBUG = 3_i32
 
-  integer(i32), save :: current_level = LOG_WARN
-  integer(i32), save :: log_rank      = 0_i32
+  integer(i32) :: current_level = LOG_WARN
+  integer(i32) :: log_rank      = 0_i32
 
   public :: log_set_level, log_get_level, log_set_rank, log_msg
 

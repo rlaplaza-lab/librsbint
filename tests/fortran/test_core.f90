@@ -13,11 +13,11 @@ program test_core
     function librsbint_init() bind(C, name="librsbint_init") result(rc)
       import :: c_int32_t
       integer(c_int32_t) :: rc
-    end function
+    end function librsbint_init
     function librsbint_finalize() bind(C, name="librsbint_finalize") result(rc)
       import :: c_int32_t
       integer(c_int32_t) :: rc
-    end function
+    end function librsbint_finalize
     function librsbint_create_system(natom, z, q, coords, chg, mult, h) &
         bind(C, name="librsbint_create_system") result(rc)
       import :: c_int32_t, c_int64_t, c_double
@@ -27,19 +27,19 @@ program test_core
       real(c_double), value :: chg
       integer(c_int64_t), intent(out) :: h
       integer(c_int32_t) :: rc
-    end function
+    end function librsbint_create_system
     function librsbint_system_nuclear_repulsion(h, vnn) &
         bind(C, name="librsbint_system_nuclear_repulsion") result(rc)
       import :: c_int32_t, c_int64_t, c_double
       integer(c_int64_t), value :: h
       real(c_double), intent(out) :: vnn
       integer(c_int32_t) :: rc
-    end function
+    end function librsbint_system_nuclear_repulsion
     function librsbint_destroy_handle(h) bind(C, name="librsbint_destroy_handle") result(rc)
       import :: c_int32_t, c_int64_t
       integer(c_int64_t), value :: h
       integer(c_int32_t) :: rc
-    end function
+    end function librsbint_destroy_handle
   end interface
 
   integer(c_int32_t) :: rc, z(2)

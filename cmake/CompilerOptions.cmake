@@ -11,6 +11,11 @@ function(librsbint_apply_compiler_options target_name)
     target_compile_options(${target_name} PRIVATE
       $<$<COMPILE_LANGUAGE:Fortran>:-cpp -std=f2018 -Wall -Wextra -Wno-unused-dummy-argument -fimplicit-none>
     )
+    if(LIBRSBINT_WARNINGS_AS_ERRORS)
+      target_compile_options(${target_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:Fortran>:-Werror>
+      )
+    endif()
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
       target_compile_options(${target_name} PRIVATE
         $<$<COMPILE_LANGUAGE:Fortran>:-O0 -g -fcheck=all -fbacktrace -ffpe-trap=invalid,zero,overflow -finit-real=snan -finit-integer=-99999999>

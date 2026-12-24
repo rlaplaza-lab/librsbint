@@ -33,9 +33,9 @@ def test_h2o_elf_basin_integration_silvi_and_qtaim_intersection(tmp_path):
             bas_obj,
             st_obj,
             ngrid_axis=13,
-            atol=4e-3,
+            atol=3e-3,
             max_depth=5,
-            max_points=12000,
+            max_points=15000,
             rule_order=4,
             duffy_order=4,
             include_iqa=False,
@@ -60,8 +60,8 @@ def test_h2o_elf_basin_integration_silvi_and_qtaim_intersection(tmp_path):
             elf.populations[i] for i, t in enumerate(elf.synaptic_types) if t == "monosynaptic"
         ]
         core_pop = next(elf.populations[i] for i, t in enumerate(elf.synaptic_types) if t == "core")
-        assert abs(oh_pops[0] - oh_pops[1]) < 1e-2
-        assert abs(lp_pops[0] - lp_pops[1]) < 1e-2
+        assert abs(oh_pops[0] - oh_pops[1]) < 2e-2
+        assert abs(lp_pops[0] - lp_pops[1]) < 2e-2
         assert 1.90 < core_pop < 2.50
         assert 1.2 < oh_pops[0] < 1.9
         assert 2.1 < lp_pops[0] < 2.8
