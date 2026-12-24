@@ -44,9 +44,9 @@ def _pyscf_hf_components(mol, mf):
 @pytest.mark.parametrize(
     "label,atom,basis,tol_e",
     [
-        ("He", "He 0 0 0", "sto-3g", 2e-3),
-        ("H2", "H 0 0 -0.7; H 0 0 0.7", "sto-3g", 2e-3),
-        ("LiH", "Li 0 0 0; H 0 0 3.0", "sto-3g", 4e-3),
+        ("He", "He 0 0 0", "sto-3g", 1e-3),
+        ("H2", "H 0 0 -0.7; H 0 0 0.7", "sto-3g", 1e-3),
+        ("LiH", "Li 0 0 0; H 0 0 3.0", "sto-3g", 1.5e-3),
     ],
 )
 def test_hf_iqa_reconstruction_and_fmm_consistency(tmp_path, label, atom, basis, tol_e):

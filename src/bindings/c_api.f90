@@ -15,7 +15,7 @@ module librsbint_c_api
                                   handle_registry_init, &
                                   handle_registry_shutdown, handle_register, &
                                   handle_lookup, handle_destroy, handle_active_count
-  use librsbint_basis,      only: gaussian_basis_t, basis_build
+  use librsbint_basis,      only: gaussian_basis_t, basis_build, basis_atom_nuclear_h_targets
   use librsbint_gaussian_eval, only: eval_ao_batch
   use librsbint_orbitals,   only: electronic_state_t, state_build
   use librsbint_density,    only: eval_density_batch
@@ -972,6 +972,7 @@ contains
     type(field_t) :: rho_fld
     type(error_t) :: err
     real(dp) :: bmin(3), bmax(3)
+    real(dp), allocatable :: nuc_h(:)
     integer :: istat
 
     call clear_last_error()
@@ -1002,11 +1003,21 @@ contains
       call record_error(err); rc = int(err%code, c_int32_t); return
     end if
 
+    allocate(nuc_h(max(1_i32, bas%natom)), stat=istat)
+    if (istat /= 0) then
+      deallocate(quad)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate nuclear target spacing array")
+      call record_error(err); rc = int(err%code, c_int32_t); return
+    end if
+    if (bas%natom > 0_i32) call basis_atom_nuclear_h_targets(bas, nuc_h(1:bas%natom))
+
     call build_adaptive_quadrature(part, bmin, bmax, quad, err, &
                                    fld=rho_fld, nuc_coords=sys%coords, &
+                                   nuc_h_targets=nuc_h(1:bas%natom), &
                                    atol=real(atol, dp), rtol=real(rtol, dp), &
                                    init_level=int(init_level, i32), max_depth=int(max_depth, i32), &
                                    max_points=int(max_points, i64), rule_order=int(rule_order, i32))
+    deallocate(nuc_h)
     if (.not. err%is_ok()) then
       deallocate(quad); call record_error(err); rc = int(err%code, c_int32_t); return
     end if

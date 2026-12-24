@@ -27,6 +27,7 @@ module librsbint_cell
     integer(i64) :: component_id = 0_i64
     real(dp)     :: err_est      = 0.0_dp
     logical      :: has_nucleus  = .false.
+    real(dp)     :: nuc_h_target = 0.0_dp
     logical      :: certified    = .false.
   end type octree_cell_t
 
@@ -78,9 +79,10 @@ contains
     c%state     = CELL_STATE_UNKNOWN
     c%basin_id  = BASIN_NONE
     c%component_id = 0_i64
-    c%err_est   = 0.0_dp
-    c%has_nucleus = .false.
-    c%certified   = .false.
+    c%err_est      = 0.0_dp
+    c%has_nucleus  = .false.
+    c%nuc_h_target = 0.0_dp
+    c%certified    = .false.
   end function cell_make
 
   pure function cell_center(c) result(ctr)

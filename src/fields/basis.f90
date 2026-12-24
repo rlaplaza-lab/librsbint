@@ -37,7 +37,7 @@ module librsbint_basis
 
   public :: ncart_for_l, nsph_for_l, gto_radial_norm, double_factorial
   public :: get_cart_exponents, get_cart_to_sph_matrix, get_libcint_cart_angular_norm
-  public :: basis_build, basis_compute_screening_radius
+  public :: basis_build, basis_compute_screening_radius, basis_atom_nuclear_h_targets
 
 contains
 
@@ -366,5 +366,33 @@ contains
     basis%nao = nao_cur
     call err%clear()
   end subroutine basis_build
+
+  ! Compute basis-exponent-aware target octree cell side h_target(K) per nucleus.
+  ! Uses 2.5 / sqrt(alpha_max(K)) clamped to [0.20, 1.0] bohr so light/ECP atoms avoid
+  ! wasted refinement while tight 1s Gaussian cores (C, N, O, ...) are uniformly resolved.
+  pure subroutine basis_atom_nuclear_h_targets(basis, h_targets)
+    type(gaussian_basis_t), intent(in)  :: basis
+    real(dp),               intent(out) :: h_targets(basis%natom)
+    real(dp) :: alpha_max(basis%natom)
+    integer(i32) :: ishl, iat
+
+    alpha_max = 0.0_dp
+    if (allocated(basis%shells)) then
+      do ishl = 1_i32, basis%nshell
+        iat = basis%shells(ishl)%center_idx
+        if (iat >= 1_i32 .and. iat <= basis%natom .and. allocated(basis%shells(ishl)%exps)) then
+          alpha_max(iat) = max(alpha_max(iat), maxval(basis%shells(ishl)%exps))
+        end if
+      end do
+    end if
+
+    do iat = 1_i32, basis%natom
+      if (alpha_max(iat) > 0.0_dp) then
+        h_targets(iat) = max(0.18_dp, min(1.0_dp, 2.2_dp / sqrt(alpha_max(iat))))
+      else
+        h_targets(iat) = 0.35_dp
+      end if
+    end do
+  end subroutine basis_atom_nuclear_h_targets
 
 end module librsbint_basis

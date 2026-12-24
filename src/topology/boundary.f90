@@ -18,13 +18,14 @@ contains
   !   1. Exact 1-Lipschitz signed-distance certification for analytic implicit domains
   !   2. 27-point stencil (8 corners + 1 center + 6 face centers + 12 edge midpoints)
   !      NEVER certifies a cell from 8 corners alone!
-  subroutine classify_octree_cell(part, cell, err, nuc_coords)
+  subroutine classify_octree_cell(part, cell, err, nuc_coords, nuc_h_targets)
     type(partition_t),   intent(in)    :: part
     type(octree_cell_t), intent(inout) :: cell
     type(error_t),       intent(inout) :: err
     real(dp),            intent(in), optional :: nuc_coords(:,:)
+    real(dp),            intent(in), optional :: nuc_h_targets(:)
 
-    real(dp) :: ctr(3), half_diag, sdf_c, pt(3), conf
+    real(dp) :: ctr(3), half_diag, sdf_c, pt(3), conf, halo, hk
     integer(i32) :: ix, iy, iz, st, k, n_ok, n_out, n_amb, n_attr_in
     integer(i64) :: bid, first_bid
     logical :: mixed_basins, attr_inside
@@ -32,14 +33,24 @@ contains
     ctr = cell_center(cell)
     half_diag = 0.5_dp * sqrt(3.0_dp) * cell%side
 
-    ! Check if any nucleus lies inside (or on boundary of) this cell
-    cell%has_nucleus = .false.
+    ! Check if any nucleus lies inside or within core-scale halo of a face of this cell
+    cell%has_nucleus  = .false.
+    cell%nuc_h_target = 0.0_dp
     if (present(nuc_coords)) then
       do k = 1_i32, size(nuc_coords, 2, kind=i32)
-        if (all(nuc_coords(:, k) >= cell%xmin - 1.0e-12_dp) .and. &
-            all(nuc_coords(:, k) <= cell%xmax + 1.0e-12_dp)) then
-          cell%has_nucleus = .true.
-          exit
+        hk = 0.35_dp
+        if (present(nuc_h_targets)) then
+          if (k <= size(nuc_h_targets, kind=i32)) hk = nuc_h_targets(k)
+        end if
+        halo = max(1.0e-12_dp, min(0.15_dp * cell%side, 0.75_dp * hk))
+        if (all(nuc_coords(:, k) >= cell%xmin - halo) .and. &
+            all(nuc_coords(:, k) <= cell%xmax + halo)) then
+          if (.not. cell%has_nucleus) then
+            cell%has_nucleus  = .true.
+            cell%nuc_h_target = hk
+          else
+            cell%nuc_h_target = min(cell%nuc_h_target, hk)
+          end if
         end if
       end do
     end if

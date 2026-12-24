@@ -104,14 +104,14 @@ def test_lih_hf_iqa_exact_recovery_qtaim_elf_and_intersection(tmp_path):
             assert res.basin_ids.size >= min_nb
             assert res.all_nuclei_assigned is True
             assert res.diagnostics["assembly_residual"] < 1e-12
-            assert abs(float(np.sum(res.populations)) - ref["n_elec"]) < 2e-3
-            assert abs(res.totals["kinetic_tau"] - ref["kinetic"]) < 3e-3
-            assert abs(res.totals["v_en"] - ref["v_en"]) < 3e-3
-            assert abs(res.totals["e_hartree"] - ref["e_hartree"]) < 4e-3
-            assert abs(res.totals["e_exchange"] - ref["e_exchange"]) < 4e-3
+            assert abs(float(np.sum(res.populations)) - ref["n_elec"]) < 5e-4
+            assert abs(res.totals["kinetic_tau"] - ref["kinetic"]) < 1e-3
+            assert abs(res.totals["v_en"] - ref["v_en"]) < 1.5e-3
+            assert abs(res.totals["e_hartree"] - ref["e_hartree"]) < 1.5e-3
+            assert abs(res.totals["e_exchange"] - ref["e_exchange"]) < 1.5e-3
             assert abs(res.totals["v_nn"] - ref["v_nn"]) < 1e-12
-            assert abs(res.totals["e_total_components"] - ref["e_tot"]) < 5e-3
-            assert abs(res.totals["e_total_assembled"] - ref["e_tot"]) < 5e-3
+            assert abs(res.totals["e_total_components"] - ref["e_tot"]) < 2e-3
+            assert abs(res.totals["e_total_assembled"] - ref["e_tot"]) < 2e-3
             energies[name] = res.totals["e_total_assembled"]
 
             # On QTAIM∩ELF, verify machine-precision coarsening onto BOTH QTAIM and ELF
@@ -127,8 +127,8 @@ def test_lih_hf_iqa_exact_recovery_qtaim_elf_and_intersection(tmp_path):
                     assert np.allclose(c_x, c_x.T, atol=1e-10)
 
         # Partition invariance: total IQA energy agrees across QTAIM, ELF, and QTAIM∩ELF
-        assert abs(energies["qtaim"] - energies["elf"]) < 5e-3
-        assert abs(energies["qtaim"] - energies["qtaim_elf"]) < 5e-3
+        assert abs(energies["qtaim"] - energies["elf"]) < 2e-3
+        assert abs(energies["qtaim"] - energies["qtaim_elf"]) < 2e-3
 
 
 def test_lih_dft_pbe0_exact_recovery_qtaim_elf_and_intersection(tmp_path):
@@ -203,8 +203,8 @@ def test_lih_dft_pbe0_exact_recovery_qtaim_elf_and_intersection(tmp_path):
             assert res.all_nuclei_assigned is True
             assert res.diagnostics["dft_additivity_residual"] < 1e-12
             assert res.diagnostics["assembly_residual"] < 1e-12
-            assert abs(res.totals["e_xc_dft"] - float(mf.scf_summary["exc"])) < 6e-3
-            assert abs(res.totals["e_total_assembled"] - float(mf.e_tot)) < 1e-2
+            assert abs(res.totals["e_xc_dft"] - float(mf.scf_summary["exc"])) < 3e-3
+            assert abs(res.totals["e_total_assembled"] - float(mf.e_tot)) < 4e-3
             expected_status = "experimental_non_atomic" if exp_flag else "validated_qtaim"
             assert res.metadata["domain_status"] == expected_status, name
 
@@ -263,8 +263,8 @@ def test_h2o_hf_iqa_exact_recovery_qtaim_elf_and_intersection(tmp_path):
                     nuclear_policy=nuc_pol,
                     duffy_order=6,
                 )
-            assert abs(float(np.sum(res.populations)) - ref["n_elec"]) < 1e-2
-            assert abs(res.totals["e_total_components"] - ref["e_tot"]) < 5e-2
+            assert abs(float(np.sum(res.populations)) - ref["n_elec"]) < 2e-3
+            assert abs(res.totals["e_total_components"] - ref["e_tot"]) < 2.5e-2
             if nuc_pol == "by_basin":
                 assert res.all_nuclei_assigned is True
                 assert res.diagnostics["assembly_residual"] < 1e-12

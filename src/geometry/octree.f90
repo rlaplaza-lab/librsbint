@@ -70,12 +70,14 @@ contains
     call err%clear()
   end subroutine octree_init_uniform
 
-  subroutine octree_classify_all(tree, part, err, nuc_coords)
+  subroutine octree_classify_all(tree, part, err, nuc_coords, nuc_h_targets)
     type(octree_t),    intent(inout) :: tree
     type(partition_t), intent(in)    :: part
     type(error_t),     intent(inout) :: err
     real(dp),          intent(in), optional :: nuc_coords(:,:)
-    integer(i32) :: i
+    real(dp),          intent(in), optional :: nuc_h_targets(:)
+    integer(i32) :: i, n_nuc
+    real(dp), allocatable :: h_loc(:)
     type(error_t) :: local_err
     logical :: any_err
 
@@ -83,11 +85,20 @@ contains
     call err%clear()
 
     if (present(nuc_coords)) then
-      !$omp parallel default(none) shared(tree, part, nuc_coords, any_err) private(i, local_err)
+      n_nuc = size(nuc_coords, 2, kind=i32)
+      allocate(h_loc(max(1_i32, n_nuc)))
+      h_loc = 0.35_dp
+      if (present(nuc_h_targets)) then
+        if (size(nuc_h_targets, kind=i32) >= n_nuc .and. n_nuc > 0_i32) then
+          h_loc(1:n_nuc) = nuc_h_targets(1:n_nuc)
+        end if
+      end if
+      !$omp parallel default(none) shared(tree, part, nuc_coords, h_loc, any_err) private(i, local_err)
       call local_err%clear()
       !$omp do schedule(dynamic, 4)
       do i = 1_i32, tree%ncells
-        call classify_octree_cell(part, tree%cells(i), local_err, nuc_coords=nuc_coords)
+        call classify_octree_cell(part, tree%cells(i), local_err, &
+                                  nuc_coords=nuc_coords, nuc_h_targets=h_loc)
         if (.not. local_err%is_ok()) then
           !$omp atomic write
           any_err = .true.
@@ -95,6 +106,7 @@ contains
       end do
       !$omp end do
       !$omp end parallel
+      deallocate(h_loc)
     else
       !$omp parallel default(none) shared(tree, part, any_err) private(i, local_err)
       call local_err%clear()
@@ -116,19 +128,22 @@ contains
   end subroutine octree_classify_all
 
   ! Split every leaf with mask(i) == .true. into 8 child cubes and re-sort by Morton code
-  subroutine octree_refine_mask(tree, mask, part, err, nuc_coords, max_level_cap, drop_exterior)
+  subroutine octree_refine_mask(tree, mask, part, err, nuc_coords, nuc_h_targets, &
+                                max_level_cap, drop_exterior)
     type(octree_t),    intent(inout) :: tree
     logical,           intent(in)    :: mask(:)
     type(partition_t), intent(in)    :: part
     type(error_t),     intent(inout) :: err
     real(dp),          intent(in), optional :: nuc_coords(:,:)
+    real(dp),          intent(in), optional :: nuc_h_targets(:)
     integer(i32),      intent(in), optional :: max_level_cap
     logical,           intent(in), optional :: drop_exterior
 
-    integer(i32) :: cap, i, n_keep, n_split, new_n, pos, ox, oy, oz, clvl, istat, cstart
+    integer(i32) :: cap, i, n_keep, n_split, new_n, pos, ox, oy, oz, clvl, istat, cstart, n_nuc
     logical :: do_drop, any_err
     type(octree_cell_t), allocatable :: next_cells(:)
     integer(i32), allocatable :: new_indices(:)
+    real(dp), allocatable :: h_loc(:)
     type(error_t) :: local_err
 
     cap = OCTREE_MAX_LEVEL
@@ -187,12 +202,22 @@ contains
     ! Classify newly created child cells in parallel
     any_err = .false.
     if (present(nuc_coords)) then
-      !$omp parallel default(none) shared(next_cells, new_indices, cstart, part, nuc_coords, any_err) &
+      n_nuc = size(nuc_coords, 2, kind=i32)
+      allocate(h_loc(max(1_i32, n_nuc)))
+      h_loc = 0.35_dp
+      if (present(nuc_h_targets)) then
+        if (size(nuc_h_targets, kind=i32) >= n_nuc .and. n_nuc > 0_i32) then
+          h_loc(1:n_nuc) = nuc_h_targets(1:n_nuc)
+        end if
+      end if
+      !$omp parallel default(none) &
+      !$omp shared(next_cells, new_indices, cstart, part, nuc_coords, h_loc, any_err) &
       !$omp private(i, local_err)
       call local_err%clear()
       !$omp do schedule(dynamic, 4)
       do i = 1_i32, cstart
-        call classify_octree_cell(part, next_cells(new_indices(i)), local_err, nuc_coords=nuc_coords)
+        call classify_octree_cell(part, next_cells(new_indices(i)), local_err, &
+                                  nuc_coords=nuc_coords, nuc_h_targets=h_loc)
         if (.not. local_err%is_ok()) then
           !$omp atomic write
           any_err = .true.
@@ -200,6 +225,7 @@ contains
       end do
       !$omp end do
       !$omp end parallel
+      deallocate(h_loc)
     else
       !$omp parallel default(none) shared(next_cells, new_indices, cstart, part, any_err) &
       !$omp private(i, local_err)

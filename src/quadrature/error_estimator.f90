@@ -24,7 +24,7 @@ contains
     type(error_t),       intent(inout) :: err
     type(field_t),       intent(in), optional :: fld
 
-    real(dp) :: i_lo, abs_lo, amb_lo, i_hi, abs_hi, amb_hi, diff, nuc_boost
+    real(dp) :: i_lo, abs_lo, amb_lo, i_hi, abs_hi, amb_hi, diff
 
     integral_hi = 0.0_dp
     err_smooth  = 0.0_dp
@@ -48,18 +48,13 @@ contains
     integral_hi = i_hi
     diff = abs(i_hi - i_lo)
 
-    ! Encourage refining nucleus-containing cells until small enough to resolve sharp cusps
-    nuc_boost = 1.0_dp
-    if (cell%has_nucleus .and. cell%side > 0.35_dp) nuc_boost = 10.0_dp
-
     if (cell%state == CELL_STATE_INTERIOR) then
-      err_smooth = diff * nuc_boost
+      err_smooth = diff
       err_geom   = 0.0_dp
     else
       ! Boundary/ambiguous cell: separate geometric uncertainty (order-difference + ambiguous weight)
       err_smooth = 0.0_dp
       err_geom   = max(diff, 0.05_dp * max(abs_hi, abs_lo) / real(order_hi, dp)) + amb_hi
-      if (cell%has_nucleus .and. cell%side > 0.35_dp) err_geom = err_geom * 5.0_dp
     end if
 
     call err%clear()

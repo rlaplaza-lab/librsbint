@@ -45,7 +45,7 @@ contains
   ! Build an error-controlled adaptive quadrature point cloud on an octree over [bbox_min, bbox_max].
   ! Uses a global worst-error refinement priority strategy (separating geometric vs smooth error).
   subroutine build_adaptive_quadrature(part, bbox_min, bbox_max, quad, err, &
-                                       fld, nuc_coords, atol, rtol, &
+                                       fld, nuc_coords, nuc_h_targets, atol, rtol, &
                                        init_level, max_depth, max_points, rule_order, &
                                        field_hash)
     type(partition_t),  intent(in)  :: part
@@ -54,12 +54,14 @@ contains
     type(error_t),      intent(inout) :: err
     type(field_t),      intent(in), optional :: fld
     real(dp),           intent(in), optional :: nuc_coords(:,:)
+    real(dp),           intent(in), optional :: nuc_h_targets(:)
     real(dp),           intent(in), optional :: atol, rtol
     integer(i32),       intent(in), optional :: init_level, max_depth, rule_order
     integer(i64),       intent(in), optional :: max_points, field_hash
 
     type(octree_t) :: tree
     real(dp) :: tol_a, tol_r, tot_int, tot_es, tot_eg, tot_err, budget, thresh
+    real(dp) :: rord_scale, max_ratio, ratio_i
     integer(i32) :: lvl0, dmax, rord, ord_lo, ord_hi, i, iter, max_iter, n_active
     integer(i32) :: n_mark, k_cap, n_pts_cell, n_to_split, istat
     integer(i64) :: pmax, nq_est, offset, n_amb
@@ -88,7 +90,8 @@ contains
     if (.not. err%is_ok()) return
 
     if (present(nuc_coords)) then
-      call octree_classify_all(tree, part, err, nuc_coords=nuc_coords)
+      call octree_classify_all(tree, part, err, nuc_coords=nuc_coords, &
+                               nuc_h_targets=nuc_h_targets)
     else
       call octree_classify_all(tree, part, err)
     end if
@@ -103,6 +106,55 @@ contains
     tot_err = 0.0_dp
 
     do iter = 1_i32, max_iter
+      ! Count current active non-exterior points
+      n_active = 0_i32
+      do i = 1_i32, tree%ncells
+        if (tree%cells(i)%state /= CELL_STATE_EXTERIOR) n_active = n_active + 1_i32
+      end do
+      nq_est = int(n_active, i64) * int(rord * rord * rord, i64)
+      k_cap  = int(max(1_i64, (pmax - nq_est) / (7_i64 * int(rord * rord * rord, i64))), i32)
+
+      ! Priority 0: resolve most under-resolved nuclear-cusp tier first (ratio = side / h_target)
+      ! so heavy-atom 1s cores refine before light atoms and symmetry-equivalent tiers split together.
+      if (iter < max_iter .and. nq_est < pmax) then
+        rord_scale = real(rord, dp) / 4.0_dp
+        max_ratio = 0.0_dp
+        do i = 1_i32, tree%ncells
+          if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
+          if (tree%cells(i)%has_nucleus .and. tree%cells(i)%nuc_h_target > 0.0_dp .and. &
+              tree%cells(i)%level < dmax) then
+            ratio_i = tree%cells(i)%side / (tree%cells(i)%nuc_h_target * rord_scale)
+            if (ratio_i > 1.0_dp .and. ratio_i > max_ratio) max_ratio = ratio_i
+          end if
+        end do
+        if (max_ratio > 1.0_dp) then
+          allocate(mask(tree%ncells))
+          mask = .false.
+          n_to_split = 0_i32
+          do i = 1_i32, tree%ncells
+            if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
+            if (tree%cells(i)%has_nucleus .and. tree%cells(i)%nuc_h_target > 0.0_dp .and. &
+                tree%cells(i)%level < dmax) then
+              ratio_i = tree%cells(i)%side / (tree%cells(i)%nuc_h_target * rord_scale)
+              if (ratio_i >= 0.75_dp * max_ratio .and. ratio_i > 1.0_dp) then
+                mask(i) = .true.
+                n_to_split = n_to_split + 1_i32
+              end if
+            end if
+          end do
+          ! Only split the full symmetry tier when it fits within k_cap (never partial-split an octant)
+          if (n_to_split > 0_i32 .and. n_to_split <= k_cap) then
+            call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
+                                    nuc_h_targets=nuc_h_targets, &
+                                    max_level_cap=dmax, drop_exterior=drop_ext)
+            deallocate(mask)
+            if (.not. err%is_ok()) return
+            cycle
+          end if
+          deallocate(mask)
+        end if
+      end if
+
       allocate(cell_int(tree%ncells), cell_es(tree%ncells), cell_eg(tree%ncells), &
                cell_etot(tree%ncells), order_idx(tree%ncells), mask(tree%ncells))
       cell_int  = 0.0_dp
@@ -161,13 +213,6 @@ contains
       tot_err = tot_es + tot_eg
       budget  = max(tol_a, tol_r * abs(tot_int))
 
-      ! Count current active non-exterior points
-      n_active = 0_i32
-      do i = 1_i32, tree%ncells
-        if (tree%cells(i)%state /= CELL_STATE_EXTERIOR) n_active = n_active + 1_i32
-      end do
-      nq_est = int(n_active, i64) * int(rord * rord * rord, i64)
-
       if (tot_err <= budget .or. nq_est >= pmax .or. iter == max_iter) then
         deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
         exit
@@ -181,7 +226,6 @@ contains
 
       ! Mark worst refinable cells accounting for the error excess, respecting max_points cap
       mask = .false.
-      k_cap = int(max(1_i64, (pmax - nq_est) / (7_i64 * int(rord * rord * rord, i64))), i32)
       thresh = max(0.05_dp * cell_etot(order_idx(1)), budget / real(max(1_i32, n_active * 4_i32), dp))
 
       n_mark = 0_i32
@@ -203,6 +247,7 @@ contains
 
       if (present(nuc_coords)) then
         call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
+                                nuc_h_targets=nuc_h_targets, &
                                 max_level_cap=dmax, drop_exterior=drop_ext)
       else
         call octree_refine_mask(tree, mask, part, err, max_level_cap=dmax, drop_exterior=drop_ext)
