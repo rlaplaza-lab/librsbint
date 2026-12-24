@@ -1,0 +1,45 @@
+site_name: librsbint
+site_description: CPU-only real-space basin integration and IQA energy-decomposition engine (Fortran, C ABI, Python)
+site_url: https://rlaplaza-lab.github.io/librsbint/
+repo_url: https://github.com/rlaplaza-lab/librsbint
+repo_name: rlaplaza-lab/librsbint
+
+theme:
+  name: material
+  palette:
+    - scheme: default
+      primary: blue grey
+      accent: light blue
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - scheme: slate
+      primary: blue grey
+      accent: light blue
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - content.code.copy
+    - navigation.sections
+
+nav:
+  - Home: index.md
+  - Theory & Methods:
+      - Real-Space Integration & IQA: theory.md
+      - Conventions & Units: conventions.md
+      - Francisco 2016 DFT-IQA Equations: pendas_equations.md
+  - Usage & Engineering:
+      - API Reference: api.md
+      - HDF5 Format Specification: formats.md
+      - Parallelism & Performance: parallel.md
+      - Verification & Validation: validation.md
+
+plugins:
+  - search
+
+markdown_extensions:
+  - pymdownx.superfences
+  - tables
+  - toc:
+      permalink: true

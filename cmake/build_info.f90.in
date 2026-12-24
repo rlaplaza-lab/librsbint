@@ -1,0 +1,20 @@
+module librsbint_build_info
+  implicit none
+  private
+
+  character(len=*), parameter, public :: LIBRSBINT_VERSION_STR   = "@PROJECT_VERSION@"
+  integer,          parameter, public :: LIBRSBINT_VERSION_MAJOR = @PROJECT_VERSION_MAJOR@
+  integer,          parameter, public :: LIBRSBINT_VERSION_MINOR = @PROJECT_VERSION_MINOR@
+  integer,          parameter, public :: LIBRSBINT_VERSION_PATCH = @PROJECT_VERSION_PATCH@
+  character(len=*), parameter, public :: LIBRSBINT_BUILD_TYPE    = "@CMAKE_BUILD_TYPE@"
+  character(len=*), parameter, public :: LIBRSBINT_COMPILER_ID   = "@CMAKE_Fortran_COMPILER_ID@"
+  character(len=*), parameter, public :: LIBRSBINT_COMPILER_VER  = "@CMAKE_Fortran_COMPILER_VERSION@"
+  character(len=*), parameter, public :: LIBRSBINT_GIT_HASH      = "@LIBRSBINT_GIT_HASH@"
+  character(len=*), parameter, public :: LIBRSBINT_BLAS_BACKEND  = "@LIBRSBINT_BLAS_BACKEND@"
+
+  logical, parameter, public :: LIBRSBINT_HAS_OPENMP = (@HAVE_OPENMP@ == 1)
+  logical, parameter, public :: LIBRSBINT_HAS_MPI    = (@HAVE_MPI@ == 1)
+  logical, parameter, public :: LIBRSBINT_HAS_HDF5   = (@HAVE_HDF5@ == 1)
+  logical, parameter, public :: LIBRSBINT_HAS_FMM3D  = (@HAVE_FMM3D@ == 1)
+  logical, parameter, public :: LIBRSBINT_HAS_LIBXC  = (@HAVE_LIBXC@ == 1)
+end module librsbint_build_info

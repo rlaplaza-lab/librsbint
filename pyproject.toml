@@ -1,0 +1,84 @@
+[build-system]
+requires = ["scikit-build-core>=0.10"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "librsbint"
+version = "0.1.0"
+description = "CPU-only real-space integration and IQA energy-decomposition engine (Fortran core + C ABI + Python)"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "librsbint contributors" }]
+keywords = [
+    "iqa",
+    "qtaim",
+    "elf",
+    "real-space",
+    "quantum-chemistry",
+    "integration",
+    "fortran",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Fortran",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "h5py>=3.8",
+    "cffi>=1.15",
+]
+
+[project.urls]
+Homepage = "https://github.com/rlaplaza-lab/librsbint"
+Documentation = "https://rlaplaza-lab.github.io/librsbint/"
+Repository = "https://github.com/rlaplaza-lab/librsbint"
+Issues = "https://github.com/rlaplaza-lab/librsbint/issues"
+
+[project.optional-dependencies]
+test = ["pytest>=7.0", "pyscf>=2.4"]
+dev = ["pytest>=7.0", "pyscf>=2.4", "ruff>=0.6", "mypy>=1.10"]
+
+[tool.scikit-build]
+minimum-version = "build-system.requires"
+wheel.packages = ["python/librsbint"]
+cmake.build-type = "Release"
+build-dir = "build/{wheel_tag}"
+
+[tool.scikit-build.cmake.define]
+LIBRSBINT_BUILD_TESTS = "OFF"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/python", "tests/reference"]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "W", "SIM", "RUF"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["librsbint"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+
+[tool.mypy]
+python_version = "3.10"
+mypy_path = ["python"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+files = ["python/librsbint"]

@@ -1,0 +1,33 @@
+# Build & local dependency directories
+.deps/
+build/
+build-*/
+_skbuild/
+dist/
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+coverage-html/
+coverage-summary.json
+site/
+
+# Fortran/C artifacts
+*.o
+*.mod
+*.smod
+*.a
+*.so
+*.so.*
+*.dylib
+*.gcda
+*.gcno
+
+# Temporary & output data
+*.h5
+*.hdf5
+*.chk
+*.log
+.DS_Store

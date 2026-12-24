@@ -1,0 +1,329 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lint tools
+        run: |
+          python -m pip install --upgrade pip ruff mypy numpy scipy h5py cffi
+
+      - name: Check C ABI header syntax (C11 -pedantic)
+        run: |
+          printf '#include "librsbint.h"\nint main(void){return 0;}\n' \
+            | gcc -std=c11 -Iinclude -Wall -Wextra -Werror -pedantic -fsyntax-only -x c -
+
+      - name: ruff
+        run: |
+          ruff check python tests examples benchmarks .github/scripts
+          ruff format --check python tests examples benchmarks .github/scripts
+
+      - name: mypy
+        run: mypy
+
+  test:
+    name: test (gfortran, ${{ matrix.build_type }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Release, Reproducible, Debug]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                     /etc/apt/sources.list.d/msprod.list \
+                     /etc/apt/sources.list.d/microsoft*.list || true
+          sudo apt-get update
+          sudo apt-get install -y \
+            gfortran cmake ninja-build \
+            libopenblas-dev liblapack-dev libxc-dev \
+            libopenmpi-dev openmpi-bin
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DLIBRSBINT_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build -j
+
+      - name: Test (OMP=1)
+        if: matrix.build_type == 'Reproducible'
+        env:
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: ctest --test-dir build --output-on-failure --timeout 300
+
+      - name: Test (OMP=2)
+        env:
+          OMP_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          if [ "${{ matrix.build_type }}" = "Debug" ]; then
+            ctest --test-dir build --output-on-failure --timeout 300 -E "test_coulomb_analytic|test_hf_exchange"
+          else
+            ctest --test-dir build --output-on-failure --timeout 300
+          fi
+
+  fmm3d:
+    name: fmm3d (FMM3D + direct parity)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                     /etc/apt/sources.list.d/msprod.list \
+                     /etc/apt/sources.list.d/microsoft*.list || true
+          sudo apt-get update
+          sudo apt-get install -y \
+            gfortran g++ cmake ninja-build make \
+            libopenblas-dev liblapack-dev libxc-dev
+
+      - name: Cache Flatiron FMM3D
+        id: cache-fmm3d
+        uses: actions/cache@v4
+        with:
+          path: ~/.deps/fmm3d
+          key: fmm3d-omp-ubuntu2404-v1
+
+      - name: Build Flatiron FMM3D (on cache miss)
+        if: steps.cache-fmm3d.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/flatironinstitute/FMM3D.git /tmp/FMM3D
+          make -C /tmp/FMM3D lib OMP=ON -j
+          mkdir -p ~/.deps/fmm3d/lib
+          cp /tmp/FMM3D/lib/libfmm3d.so ~/.deps/fmm3d/lib/
+
+      - name: Configure and build librsbint with FMM3D
+        run: |
+          cmake -S . -B build-fmm -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DFMM3D_ROOT="$HOME/.deps/fmm3d" \
+            -DLIBRSBINT_BUILD_TESTS=ON
+          cmake --build build-fmm -j
+
+      - name: Run FMM3D Fortran and PySCF parity tests
+        env:
+          OMP_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "1"
+          PYTHONPATH: python
+          LIBRSBINT_LIB: ${{ github.workspace }}/build-fmm/librsbint.so
+        run: |
+          ctest --test-dir build-fmm --output-on-failure --timeout 300 \
+            -R "test_fmm_adapter|test_hf_exchange|test_rdm2|test_screening_lowrank"
+          python -m pip install --upgrade pip numpy scipy h5py cffi pytest pyscf
+          python -m pytest tests/reference/test_fmm_vs_direct.py -v
+
+  python-test:
+    name: python + PySCF reference
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install native dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                     /etc/apt/sources.list.d/msprod.list \
+                     /etc/apt/sources.list.d/microsoft*.list || true
+          sudo apt-get update
+          sudo apt-get install -y \
+            gfortran cmake ninja-build \
+            libopenblas-dev liblapack-dev libxc-dev
+
+      - name: Build and install Python package (scikit-build-core)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[test]"
+
+      - name: Run pytest suite
+        env:
+          OMP_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "1"
+        run: python -m pytest tests/python tests/reference -v
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install build dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                     /etc/apt/sources.list.d/msprod.list \
+                     /etc/apt/sources.list.d/microsoft*.list || true
+          sudo apt-get update
+          sudo apt-get install -y \
+            gfortran cmake ninja-build gcovr \
+            libopenblas-dev liblapack-dev libxc-dev
+
+      - name: Configure and build (coverage)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_Fortran_FLAGS="--coverage -O1 -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="--coverage" \
+            -DCMAKE_SHARED_LINKER_FLAGS="--coverage" \
+            -DLIBRSBINT_BUILD_TESTS=ON
+          cmake --build build -j
+
+      - name: Test
+        env:
+          OMP_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "1"
+        run: ctest --test-dir build --output-on-failure --timeout 300
+
+      - name: Coverage report
+        run: |
+          mkdir -p coverage-html
+          gcovr --root . \
+            --filter 'src/' \
+            --exclude-unreachable-branches \
+            --html-details coverage-html/index.html \
+            --json-summary coverage-summary.json \
+            --json-summary-pretty \
+            --print-summary \
+            build
+          test -s coverage-summary.json
+          test -f coverage-html/index.html
+          python3 .github/scripts/write_coverage_badge.py \
+            coverage-summary.json .github/badges/coverage.svg
+
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-html
+          path: |
+            coverage-html/
+            coverage-summary.json
+          retention-days: 30
+
+      - name: Commit coverage badge
+        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/badges/coverage.svg
+          git diff --staged --quiet && exit 0
+          git commit -m "chore: update coverage badge [skip ci]"
+          git pull --rebase origin main
+          git push
+
+  packaging:
+    name: packaging (CMake install + pkg-config + pip)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+                     /etc/apt/sources.list.d/msprod.list \
+                     /etc/apt/sources.list.d/microsoft*.list || true
+          sudo apt-get update
+          sudo apt-get install -y \
+            gfortran gcc cmake ninja-build pkg-config \
+            libopenblas-dev liblapack-dev libxc-dev
+
+      - name: Install library and verify downstream CMake + pkg-config
+        run: |
+          cmake -S . -B build-pkg -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PWD/stage" \
+            -DLIBRSBINT_BUILD_TESTS=OFF
+          cmake --build build-pkg -j
+          cmake --install build-pkg
+          mkdir -p consumer
+          cat <<'EOF' > consumer/CMakeLists.txt
+          cmake_minimum_required(VERSION 3.20)
+          project(consumer LANGUAGES C)
+          find_package(librsbint REQUIRED)
+          add_executable(smoke main.c)
+          target_link_libraries(smoke PRIVATE librsbint::librsbint)
+          EOF
+          cat <<'EOF' > consumer/main.c
+          #include "librsbint.h"
+          int main(void) {
+            int32_t maj = 0, min = 0, pat = 0;
+            if (librsbint_init() != LIBRSBINT_OK) return 1;
+            if (librsbint_version(&maj, &min, &pat) != LIBRSBINT_OK) return 2;
+            librsbint_finalize();
+            return (maj == 0 && min == 1) ? 0 : 3;
+          }
+          EOF
+          cmake -S consumer -B consumer/build -G Ninja -DCMAKE_PREFIX_PATH="$PWD/stage"
+          cmake --build consumer/build -j
+          ./consumer/build/smoke
+          export PKG_CONFIG_PATH="$PWD/stage/lib/pkgconfig:$PWD/stage/lib/x86_64-linux-gnu/pkgconfig"
+          gcc -std=c11 consumer/main.c -o consumer/smoke_pc \
+            $(pkg-config --cflags --libs librsbint) \
+            -Wl,-rpath,"$PWD/stage/lib" -Wl,-rpath,"$PWD/stage/lib/x86_64-linux-gnu"
+          ./consumer/smoke_pc
+
+      - name: Verify scikit-build-core Python wheel install + smoke tests
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pytest
+          python -m pytest tests/python -q
+
+  ci:
+    name: CI gate
+    runs-on: ubuntu-24.04
+    needs: [lint, test, fmm3d, python-test, coverage, packaging]
+    if: always()
+    steps:
+      - name: Require all jobs succeeded
+        run: |
+          echo "lint=${{ needs.lint.result }}"
+          echo "test=${{ needs.test.result }}"
+          echo "fmm3d=${{ needs.fmm3d.result }}"
+          echo "python-test=${{ needs.python-test.result }}"
+          echo "coverage=${{ needs.coverage.result }}"
+          echo "packaging=${{ needs.packaging.result }}"
+          test "${{ needs.lint.result }}" = "success"
+          test "${{ needs.test.result }}" = "success"
+          test "${{ needs.fmm3d.result }}" = "success"
+          test "${{ needs.python-test.result }}" = "success"
+          test "${{ needs.coverage.result }}" = "success"
+          test "${{ needs.packaging.result }}" = "success"

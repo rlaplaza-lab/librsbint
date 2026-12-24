@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "librsbint Fixed-Accuracy Benchmark Report",
+  "type": "object",
+  "required": ["library_version", "build_summary", "features", "cases"],
+  "properties": {
+    "library_version": { "type": "string" },
+    "build_summary": { "type": "string" },
+    "features": { "type": "object" },
+    "cases": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "name", "method", "backend", "nq", "nbasins",
+          "wall_time_s", "peak_rss_mb", "e_total_assembled",
+          "e_total_reference", "abs_energy_error", "assembly_residual"
+        ],
+        "properties": {
+          "name": { "type": "string" },
+          "method": { "type": "string" },
+          "backend": { "type": "string" },
+          "nq": { "type": "integer" },
+          "nbasins": { "type": "integer" },
+          "wall_time_s": { "type": "number" },
+          "peak_rss_mb": { "type": "number" },
+          "e_total_assembled": { "type": "number" },
+          "e_total_reference": { "type": "number" },
+          "abs_energy_error": { "type": "number" },
+          "assembly_residual": { "type": "number" }
+        }
+      }
+    }
+  }
+}

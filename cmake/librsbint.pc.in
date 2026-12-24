@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBRSBINT_PC_LIBDIR@
+includedir=@LIBRSBINT_PC_INCLUDEDIR@
+
+Name: librsbint
+Description: CPU-only real-space integration and IQA energy-decomposition library
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lrsbint
+Cflags: -I${includedir}

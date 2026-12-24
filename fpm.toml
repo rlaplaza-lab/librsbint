@@ -1,0 +1,13 @@
+name = "librsbint"
+version = "0.1.0"
+license = "MIT"
+description = "CPU-only real-space integration and IQA engine"
+
+[library]
+source-dir = "src"
+
+[build]
+auto-executables = false
+auto-tests = false
+auto-examples = false
+link = ["openblas", "lapack"]
