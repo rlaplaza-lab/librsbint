@@ -48,6 +48,9 @@ class Results:
     # Optional correlated 2-RDM fields (M8)
     w_matrix: np.ndarray | None = None
     corr_matrix: np.ndarray | None = None
+    # Partition metadata & chemical labels
+    partition_kind: str = ""
+    basin_labels: list[str] = field(default_factory=list)
 
     @property
     def populations(self) -> np.ndarray:
@@ -116,6 +119,96 @@ class Results:
             out["ref_energy_diff"] = abs(out["total_e_components"] - float(reference_e_total))
         return out
 
+    def summary_table(self) -> str:
+        """Format a human-readable summary table of basin populations and IQA energies."""
+        pops = self.populations
+        nb = self.basin_ids.size
+        labels = (
+            self.basin_labels
+            if len(self.basin_labels) == nb
+            else [f"B{int(b)}" for b in self.basin_ids]
+        )
+        header = (
+            f"Partition: {self.partition_kind or 'generic'} | Method: {self.method} | "
+            f"Backend: {self.backend}"
+        )
+        col_hdr = (
+            f"{'Basin':<18s} {'N_a':>8s} {'N_b':>8s} {'N':>8s} "
+            f"{'T_A (Eh)':>11s} {'E_self (Eh)':>13s}"
+        )
+        lines = [header, col_hdr, "-" * 72]
+        for i in range(nb):
+            es = f"{self.e_self[i]:13.6f}" if self.all_nuclei_assigned else f"{'--':>13s}"
+            lines.append(
+                f"{labels[i]:<18s} {self.pop_alpha[i]:8.4f} {self.pop_beta[i]:8.4f} "
+                f"{pops[i]:8.4f} {self.kinetic_tau[i]:11.6f} {es}"
+            )
+        lines.append("-" * 72)
+        e_comp = self.totals.get("e_total_components", 0.0)
+        e_asm = self.totals.get("e_total_assembled", 0.0)
+        res_asm = self.diagnostics.get("assembly_residual", 0.0)
+        lines.append(
+            f"Total N = {float(np.sum(pops)):.5f} e | E_components = {e_comp:.6f} Eh | "
+            f"E_assembled = {e_asm:.6f} Eh | residual = {res_asm:.2e}"
+        )
+        return "\n".join(lines)
+
+    def coarsen(self, axis: str = "first") -> dict[str, np.ndarray]:
+        """Coarsen common-refinement ``(b1 << 31) | b2`` results onto a parent partition axis.
+
+        Parameters
+        ----------
+        axis
+            ``"first"`` / ``"aim"`` / ``"qtaim"`` projects onto the high 31-bit parent ID;
+            ``"second"`` / ``"elf"`` projects onto the low 31-bit parent ID.
+        """
+        key = axis.strip().lower()
+        if key in ("first", "aim", "qtaim", "1"):
+            keys = [int(cid) >> 31 for cid in self.basin_ids]
+        elif key in ("second", "elf", "2"):
+            keys = [int(cid) & 0x7FFFFFFF for cid in self.basin_ids]
+        else:
+            raise ValueError(f"Unknown coarsen axis {axis!r}; use 'aim'/'first' or 'elf'/'second'")
+
+        if any(k <= 0 for k in keys):
+            raise ValueError(
+                "Results basin_ids do not appear to encode a common-refinement intersection"
+            )
+
+        uniq = sorted(set(keys))
+        slot = {k: idx for idx, k in enumerate(uniq)}
+        m = len(uniq)
+        natom = self.v_en.shape[1]
+
+        pop_a = np.zeros(m, dtype=np.float64)
+        pop_b = np.zeros(m, dtype=np.float64)
+        kin = np.zeros(m, dtype=np.float64)
+        ven = np.zeros((m, natom), dtype=np.float64)
+        j_mat = np.zeros((m, m), dtype=np.float64)
+        x_mat = np.zeros((m, m), dtype=np.float64)
+
+        for i, ki in enumerate(keys):
+            si = slot[ki]
+            pop_a[si] += self.pop_alpha[i]
+            pop_b[si] += self.pop_beta[i]
+            kin[si] += self.kinetic_tau[i]
+            ven[si, :] += self.v_en[i, :]
+            for j, kj in enumerate(keys):
+                sj = slot[kj]
+                j_mat[si, sj] += self.j_matrix[i, j]
+                x_mat[si, sj] += self.x_matrix[i, j]
+
+        return {
+            "basin_ids": np.array(uniq, dtype=np.int64),
+            "pop_alpha": pop_a,
+            "pop_beta": pop_b,
+            "populations": pop_a + pop_b,
+            "kinetic_tau": kin,
+            "v_en": ven,
+            "j_matrix": j_mat,
+            "x_matrix": x_mat,
+        }
+
     def to_hdf5(self, path: str | Path) -> Path:
         """Write structured /results, /errors, and /provenance groups atomically to HDF5."""
         dest = Path(path)
@@ -132,7 +225,10 @@ class Results:
             gres.attrs["method"] = self.method
             gres.attrs["backend"] = self.backend
             gres.attrs["nuclear_policy"] = self.nuclear_policy
+            gres.attrs["partition_kind"] = self.partition_kind
             gres.attrs["all_nuclei_assigned"] = bool(self.all_nuclei_assigned)
+            if self.basin_labels:
+                gres.create_dataset("basin_labels", data=np.asarray(self.basin_labels, dtype="S48"))
             gres.attrs["matrix_convention"] = "raw_ordered"
             gres.attrs["diagonal_includes_half"] = False
             gres.attrs["inter_convention"] = "unordered_pair_sum"

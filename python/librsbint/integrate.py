@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+from typing import Any
 
 import numpy as np
 
 from ._ffi import check_status, get_ffi_and_lib
-from .basins import Partition
-from .model import ElectronicState, GaussianBasis, System
+from .basins import Partition, _unpack_wf_or_sbs
+from .model import ElectronicState, GaussianBasis
 
 
 def compensated_sum(values: np.ndarray) -> float:
@@ -35,10 +36,10 @@ class Grid:
     @classmethod
     def build(
         cls,
-        system: System,
-        basis: GaussianBasis,
-        state: ElectronicState,
-        partition: Partition,
+        wf_or_system: Any,
+        basis_or_partition: Any,
+        state: ElectronicState | None = None,
+        partition: Partition | None = None,
         *,
         atol: float = 1e-4,
         rtol: float = 1e-5,
@@ -47,14 +48,27 @@ class Grid:
         max_points: int = 300000,
         rule_order: int = 4,
     ) -> Grid:
+        """Build an adaptive octree quadrature grid for a partition.
+
+        Accepts either ``Grid.build(wf, partition, ...)`` or legacy
+        ``Grid.build(system, basis, state, partition, ...)``.
+        """
+        if hasattr(wf_or_system, "system") and hasattr(wf_or_system, "basis"):
+            system, basis, st = wf_or_system.system, wf_or_system.basis, wf_or_system.state
+            part = basis_or_partition if isinstance(basis_or_partition, Partition) else partition
+        else:
+            system, basis, st = _unpack_wf_or_sbs(wf_or_system, basis_or_partition, state)
+            part = partition
+        if part is None:
+            raise TypeError("Missing Partition argument in Grid.build")
         ffi, lib = get_ffi_and_lib()
         h_out = ffi.new("librsbint_handle_t *")
         check_status(
             lib.librsbint_build_quadrature_electronic(
                 system.handle,
                 basis.handle,
-                state.handle,
-                partition.handle,
+                st.handle,
+                part.handle,
                 float(atol),
                 float(rtol),
                 int(init_level),
@@ -112,14 +126,15 @@ class Grid:
 def integrate_1e(
     grid: Grid,
     partition: Partition,
-    system: System,
-    basis: GaussianBasis,
-    state: ElectronicState,
+    wf_or_system: Any,
+    basis: GaussianBasis | None = None,
+    state: ElectronicState | None = None,
     *,
     duffy_order: int = 6,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float]:
     """Integrate 1e observables (N_A, T_A(tau), T_A(lap), V_en(A,K), dipoles) + tail audit."""
+    system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
     ffi, lib = get_ffi_and_lib()
     natom = system.natom
     out_nb = ffi.new("int32_t *")
@@ -138,8 +153,8 @@ def integrate_1e(
             grid.handle,
             partition.handle,
             system.handle,
-            basis.handle,
-            state.handle,
+            bas.handle,
+            st.handle,
             int(duffy_order),
             int(max_basins),
             out_nb,

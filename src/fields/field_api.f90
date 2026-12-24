@@ -16,6 +16,7 @@ module librsbint_field_api
   integer(i32), parameter, public :: FIELD_LAP_RHO          = 5_i32
   integer(i32), parameter, public :: FIELD_ELF              = 6_i32
   integer(i32), parameter, public :: FIELD_ANALYTIC_GAUSS   = 7_i32  ! sum_k w_k exp(-a_k |r - c_k|^2)
+  integer(i32), parameter, public :: FIELD_NEG_LAP_RHO      = 8_i32  ! -lap(rho): Bader VSCC maxima
 
   type, public :: field_t
     integer(i32) :: kind        = FIELD_NONE
@@ -44,7 +45,7 @@ contains
     type(field_t), intent(out) :: fld
     type(error_t), intent(inout) :: err
 
-    if (kind_id < FIELD_RHO .or. kind_id > FIELD_ELF) then
+    if ((kind_id < FIELD_RHO .or. kind_id > FIELD_ELF) .and. kind_id /= FIELD_NEG_LAP_RHO) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid electronic field kind")
       return
     end if
@@ -85,7 +86,7 @@ contains
     type(error_t), intent(inout) :: err
 
     integer(i32) :: npts, q, k
-    real(dp), allocatable :: ra(:), rb(:), ga(:,:), gb(:,:), ta(:), tb(:), la(:), lb(:)
+    real(dp), allocatable :: ra(:), rb(:), ga(:,:), gb(:,:)
     real(dp) :: dx, dy, dz, r2, a, gval, f2a, f4a2
 
     npts = size(pts, 2, kind=i32)
@@ -121,9 +122,11 @@ contains
         allocate(ga(3, npts), gb(3, npts))
         call eval_density_batch(fld%basis, fld%state, pts, ra, rb, grad_a=ga, grad_b=gb)
         if (fld%kind == FIELD_RHO_ALPHA) then
-          val = ra; grad = ga
+          val = ra
+          grad = ga
         else
-          val = rb; grad = gb
+          val = rb
+          grad = gb
         end if
         deallocate(ga, gb)
       else
@@ -134,24 +137,13 @@ contains
           val = rb
         end if
       end if
-      if (present(hess)) hess = 0.0_dp
+      if (present(hess)) call fd_hess_spin_rho(fld, pts, hess)
       deallocate(ra, rb)
 
-    case (FIELD_TAU)
-      allocate(ra(npts), rb(npts), ta(npts), tb(npts))
-      call eval_density_batch(fld%basis, fld%state, pts, ra, rb, tau_a=ta, tau_b=tb)
-      val = ta + tb
-      if (present(grad)) grad = 0.0_dp
-      if (present(hess)) hess = 0.0_dp
-      deallocate(ra, rb, ta, tb)
-
-    case (FIELD_LAP_RHO)
-      allocate(ra(npts), rb(npts), la(npts), lb(npts))
-      call eval_density_batch(fld%basis, fld%state, pts, ra, rb, lap_a=la, lap_b=lb)
-      val = la + lb
-      if (present(grad)) grad = 0.0_dp
-      if (present(hess)) hess = 0.0_dp
-      deallocate(ra, rb, la, lb)
+    case (FIELD_TAU, FIELD_LAP_RHO, FIELD_NEG_LAP_RHO)
+      call eval_scalar_derived(fld, pts, val)
+      if (present(grad)) call fd_grad_scalar(fld, pts, grad)
+      if (present(hess)) call fd_hess_scalar(fld, pts, hess)
 
     case (FIELD_ELF)
       if (present(grad) .and. present(hess)) then
@@ -207,6 +199,126 @@ contains
 
     call err%clear()
   end subroutine field_eval_batch
+
+  subroutine eval_scalar_derived(fld, pts, val)
+    type(field_t), intent(in)  :: fld
+    real(dp),      intent(in)  :: pts(:,:)
+    real(dp),      intent(out) :: val(:)
+    integer(i32) :: npts
+    real(dp), allocatable :: ra(:), rb(:), aux_a(:), aux_b(:)
+
+    npts = size(pts, 2, kind=i32)
+    allocate(ra(npts), rb(npts), aux_a(npts), aux_b(npts))
+    if (fld%kind == FIELD_TAU) then
+      call eval_density_batch(fld%basis, fld%state, pts, ra, rb, tau_a=aux_a, tau_b=aux_b)
+      val = aux_a + aux_b
+    else if (fld%kind == FIELD_LAP_RHO) then
+      call eval_density_batch(fld%basis, fld%state, pts, ra, rb, lap_a=aux_a, lap_b=aux_b)
+      val = aux_a + aux_b
+    else
+      call eval_density_batch(fld%basis, fld%state, pts, ra, rb, lap_a=aux_a, lap_b=aux_b)
+      val = -(aux_a + aux_b)
+    end if
+    deallocate(ra, rb, aux_a, aux_b)
+  end subroutine eval_scalar_derived
+
+  subroutine fd_grad_scalar(fld, pts, grad)
+    type(field_t), intent(in)  :: fld
+    real(dp),      intent(in)  :: pts(:,:)
+    real(dp),      intent(out) :: grad(:,:)
+    real(dp), parameter :: H = 1.0e-4_dp
+    integer(i32) :: npts, d
+    real(dp), allocatable :: p_shift(:,:), vp(:), vm(:)
+
+    npts = size(pts, 2, kind=i32)
+    allocate(p_shift(3, npts), vp(npts), vm(npts))
+    do d = 1_i32, 3_i32
+      p_shift = pts
+      p_shift(d, :) = pts(d, :) + H
+      call eval_scalar_derived(fld, p_shift, vp)
+      p_shift(d, :) = pts(d, :) - H
+      call eval_scalar_derived(fld, p_shift, vm)
+      grad(d, :) = (vp - vm) / (2.0_dp * H)
+    end do
+    deallocate(p_shift, vp, vm)
+  end subroutine fd_grad_scalar
+
+  subroutine fd_hess_scalar(fld, pts, hess)
+    type(field_t), intent(in)  :: fld
+    real(dp),      intent(in)  :: pts(:,:)
+    real(dp),      intent(out) :: hess(:,:)
+    real(dp), parameter :: H = 5.0e-4_dp
+    integer(i32) :: npts, d
+    real(dp), allocatable :: p_shift(:,:), gp(:,:), gm(:,:)
+
+    npts = size(pts, 2, kind=i32)
+    allocate(p_shift(3, npts), gp(3, npts), gm(3, npts))
+    do d = 1_i32, 3_i32
+      p_shift = pts
+      p_shift(d, :) = pts(d, :) + H
+      call fd_grad_scalar(fld, p_shift, gp)
+      p_shift(d, :) = pts(d, :) - H
+      call fd_grad_scalar(fld, p_shift, gm)
+      if (d == 1_i32) then
+        hess(1, :) = (gp(1, :) - gm(1, :)) / (2.0_dp * H)
+        hess(2, :) = (gp(2, :) - gm(2, :)) / (2.0_dp * H)
+        hess(3, :) = (gp(3, :) - gm(3, :)) / (2.0_dp * H)
+      else if (d == 2_i32) then
+        hess(2, :) = 0.5_dp * (hess(2, :) + (gp(1, :) - gm(1, :)) / (2.0_dp * H))
+        hess(4, :) = (gp(2, :) - gm(2, :)) / (2.0_dp * H)
+        hess(5, :) = (gp(3, :) - gm(3, :)) / (2.0_dp * H)
+      else
+        hess(3, :) = 0.5_dp * (hess(3, :) + (gp(1, :) - gm(1, :)) / (2.0_dp * H))
+        hess(5, :) = 0.5_dp * (hess(5, :) + (gp(2, :) - gm(2, :)) / (2.0_dp * H))
+        hess(6, :) = (gp(3, :) - gm(3, :)) / (2.0_dp * H)
+      end if
+    end do
+    deallocate(p_shift, gp, gm)
+  end subroutine fd_hess_scalar
+
+  subroutine fd_hess_spin_rho(fld, pts, hess)
+    type(field_t), intent(in)  :: fld
+    real(dp),      intent(in)  :: pts(:,:)
+    real(dp),      intent(out) :: hess(:,:)
+    real(dp), parameter :: H = 1.0e-4_dp
+    integer(i32) :: npts, d
+    real(dp), allocatable :: p_shift(:,:), ra(:), rb(:), ga(:,:), gb(:,:), gp(:,:), gm(:,:)
+
+    npts = size(pts, 2, kind=i32)
+    allocate(p_shift(3, npts), ra(npts), rb(npts), ga(3, npts), gb(3, npts), &
+             gp(3, npts), gm(3, npts))
+    do d = 1_i32, 3_i32
+      p_shift = pts
+      p_shift(d, :) = pts(d, :) + H
+      call eval_density_batch(fld%basis, fld%state, p_shift, ra, rb, grad_a=ga, grad_b=gb)
+      if (fld%kind == FIELD_RHO_ALPHA) then
+        gp = ga
+      else
+        gp = gb
+      end if
+      p_shift(d, :) = pts(d, :) - H
+      call eval_density_batch(fld%basis, fld%state, p_shift, ra, rb, grad_a=ga, grad_b=gb)
+      if (fld%kind == FIELD_RHO_ALPHA) then
+        gm = ga
+      else
+        gm = gb
+      end if
+      if (d == 1_i32) then
+        hess(1, :) = (gp(1, :) - gm(1, :)) / (2.0_dp * H)
+        hess(2, :) = (gp(2, :) - gm(2, :)) / (2.0_dp * H)
+        hess(3, :) = (gp(3, :) - gm(3, :)) / (2.0_dp * H)
+      else if (d == 2_i32) then
+        hess(2, :) = 0.5_dp * (hess(2, :) + (gp(1, :) - gm(1, :)) / (2.0_dp * H))
+        hess(4, :) = (gp(2, :) - gm(2, :)) / (2.0_dp * H)
+        hess(5, :) = (gp(3, :) - gm(3, :)) / (2.0_dp * H)
+      else
+        hess(3, :) = 0.5_dp * (hess(3, :) + (gp(1, :) - gm(1, :)) / (2.0_dp * H))
+        hess(5, :) = 0.5_dp * (hess(5, :) + (gp(2, :) - gm(2, :)) / (2.0_dp * H))
+        hess(6, :) = (gp(3, :) - gm(3, :)) / (2.0_dp * H)
+      end if
+    end do
+    deallocate(p_shift, ra, rb, ga, gb, gp, gm)
+  end subroutine fd_hess_spin_rho
 
   subroutine field_eval_point(fld, r, val, grad, hess, err)
     type(field_t), intent(in) :: fld

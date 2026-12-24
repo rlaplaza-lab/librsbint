@@ -20,8 +20,11 @@ module librsbint_c_api
   use librsbint_orbitals,   only: electronic_state_t, state_build
   use librsbint_density,    only: eval_density_batch
   use librsbint_elf,        only: eval_elf_batch
-  use librsbint_field_api,  only: field_t, FIELD_RHO, FIELD_ELF, field_make_electronic
+  use librsbint_field_api,  only: field_t, FIELD_RHO, FIELD_RHO_ALPHA, FIELD_RHO_BETA, &
+                                  FIELD_TAU, FIELD_LAP_RHO, FIELD_ELF, FIELD_NEG_LAP_RHO, &
+                                  field_make_electronic
   use librsbint_partition,  only: partition_t, PART_KIND_QTAIM, PART_KIND_ELF, &
+                                  PART_KIND_GRADIENT_FIELD, &
                                   partition_make_implicit, partition_make_boolean
   use librsbint_attractors, only: partition_from_field
   use librsbint_classifier, only: classify_points_batch
@@ -66,7 +69,8 @@ module librsbint_c_api
             librsbint_system_natom, librsbint_compensated_sum, librsbint_create_basis, &
             librsbint_basis_nao, librsbint_create_state, librsbint_eval_ao, &
             librsbint_eval_density_fields, librsbint_create_partition_qtaim, &
-            librsbint_create_partition_elf, librsbint_create_partition_implicit, &
+            librsbint_create_partition_elf, librsbint_create_partition_field, &
+            librsbint_create_partition_implicit, &
             librsbint_create_partition_boolean, librsbint_partition_nbasins, &
             librsbint_partition_attractors, librsbint_classify_points, &
             librsbint_build_quadrature_electronic, librsbint_quadrature_info, &
@@ -745,6 +749,36 @@ contains
     rc = create_electronic_partition(PART_KIND_ELF, FIELD_ELF, sys_handle, basis_handle, &
                                      state_handle, bbox_min, bbox_max, ngrid_axis, out_handle)
   end function librsbint_create_partition_elf
+
+  integer(c_int32_t) function librsbint_create_partition_field(field_kind, sys_handle, &
+      basis_handle, state_handle, bbox_min, bbox_max, ngrid_axis, out_handle) &
+      bind(C, name="librsbint_create_partition_field") result(rc)
+    integer(c_int32_t), value, intent(in) :: field_kind
+    integer(c_int64_t), value, intent(in) :: sys_handle, basis_handle, state_handle
+    real(c_double), intent(in) :: bbox_min(3), bbox_max(3)
+    integer(c_int32_t), value, intent(in) :: ngrid_axis
+    integer(c_int64_t), intent(out) :: out_handle
+    integer(i32) :: fk, pk
+    type(error_t) :: err
+
+    fk = int(field_kind, i32)
+    select case (fk)
+    case (FIELD_RHO)
+      pk = PART_KIND_QTAIM
+    case (FIELD_ELF)
+      pk = PART_KIND_ELF
+    case (FIELD_RHO_ALPHA, FIELD_RHO_BETA, FIELD_TAU, FIELD_LAP_RHO, FIELD_NEG_LAP_RHO)
+      pk = PART_KIND_GRADIENT_FIELD
+    case default
+      out_handle = 0_c_int64_t
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unsupported scalar field kind for partition")
+      call record_error(err)
+      rc = int(err%code, c_int32_t)
+      return
+    end select
+    rc = create_electronic_partition(pk, fk, sys_handle, basis_handle, &
+                                     state_handle, bbox_min, bbox_max, ngrid_axis, out_handle)
+  end function librsbint_create_partition_field
 
   integer(c_int32_t) function librsbint_create_partition_implicit(implicit_kind, &
       bbox_min, bbox_max, center1, radii, center2_ptr, normal_ptr, plane_offset, &

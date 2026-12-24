@@ -132,6 +132,16 @@ int32_t librsbint_eval_density_fields(
 );
 
 /* M2: Partitions, attractor discovery, and point classification */
+enum librsbint_field_kind_e {
+    LIBRSBINT_FIELD_RHO         = 1,
+    LIBRSBINT_FIELD_RHO_ALPHA   = 2,
+    LIBRSBINT_FIELD_RHO_BETA    = 3,
+    LIBRSBINT_FIELD_TAU         = 4,
+    LIBRSBINT_FIELD_LAP_RHO     = 5,
+    LIBRSBINT_FIELD_ELF         = 6,
+    LIBRSBINT_FIELD_NEG_LAP_RHO = 8
+};
+
 int32_t librsbint_create_partition_qtaim(
     librsbint_handle_t sys_handle,
     librsbint_handle_t basis_handle,
@@ -143,6 +153,17 @@ int32_t librsbint_create_partition_qtaim(
 );
 
 int32_t librsbint_create_partition_elf(
+    librsbint_handle_t sys_handle,
+    librsbint_handle_t basis_handle,
+    librsbint_handle_t state_handle,
+    const double *bbox_min,
+    const double *bbox_max,
+    int32_t ngrid_axis,
+    librsbint_handle_t *out_handle
+);
+
+int32_t librsbint_create_partition_field(
+    int32_t field_kind,               /* LIBRSBINT_FIELD_* */
     librsbint_handle_t sys_handle,
     librsbint_handle_t basis_handle,
     librsbint_handle_t state_handle,

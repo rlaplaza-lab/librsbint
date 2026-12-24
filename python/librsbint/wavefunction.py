@@ -106,6 +106,34 @@ class Wavefunction:
             "reference_e_total", float(s.get("reference_e_total", float("nan")))
         )
 
+    def partition(self, field: str = "aim", **kwargs: Any) -> Any:
+        """Build a real-space :class:`Partition` for this wavefunction from any scalar field.
+
+        Supports ``"aim"`` (``"qtaim"``/``"rho"``), ``"elf"``, ``"aim+elf"``, ``"rho_alpha"``,
+        ``"rho_beta"``, ``"tau"``, and ``"neg_lap_rho"`` (VSCC).
+        """
+        from .basins import Partition
+
+        return Partition.from_field(self, field, **kwargs)
+
+    def grid(self, partition: Any, **kwargs: Any) -> Any:
+        """Build an adaptive octree :class:`Grid` for ``partition``."""
+        from .integrate import Grid
+
+        return Grid.build(self, partition, **kwargs)
+
+    def run_iqa(self, partition: Any, **kwargs: Any) -> Any:
+        """Run IQA decomposition on ``partition`` (AIM, ELF, AIM+ELF, or any scalar field)."""
+        from .iqa import run_iqa
+
+        return run_iqa(self, partition, **kwargs)
+
+    def integrate_elf(self, **kwargs: Any) -> Any:
+        """Run specialized ELF basin integration with Silvi population-variance analysis."""
+        from .elf import integrate_elf
+
+        return integrate_elf(self, **kwargs)
+
     def to_hdf5(self, path: str | Path) -> Path:
         """Write this wavefunction to a canonical ``librsbint`` HDF5 v0.1 file."""
         s = self._data["system"]

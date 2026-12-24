@@ -24,19 +24,16 @@ pip install .
 
 ## Python
 
-### Supported Inputs (`.wfn`, `.wfx`, `.fchk`, `.molden`, PySCF, Psi4, Density Matrices)
+### Partition-First IQA (AIM, ELF, AIM+ELF, & Arbitrary Scalar Fields)
 ```python
 import librsbint as lr
 
-# Load directly from files (.wfn, .wfx, .fchk, .molden, .molden.input, .h5):
-with lr.load("h2o.wfx") as wf:  # or from_wfn / from_fchk / from_molden / from_hdf5
-    with lr.Partition.qtaim(wf.system, wf.basis, wf.state) as qtaim:
-        res = lr.run_iqa(wf.system, wf.basis, wf.state, qtaim, method="hf")
-
-# Or directly in memory from PySCF, Psi4, or raw NumPy density matrices:
-#   lr.from_pyscf(mol, mf)              # RHF/UHF/RKS/UKS/CASSCF/MP2 or raw AO dm
-#   lr.from_psi4(psi4_wfn)              # Psi4 Wavefunction or raw AO dm override
-#   lr.from_density_matrix(z, xyz, basis, dm)
+# Load from .wfn, .wfx, .fchk, .molden, .h5, PySCF, Psi4, or raw NumPy density matrices:
+with lr.load("h2o.wfx") as wf:  # or from_pyscf / from_psi4 / from_fchk / from_molden / from_density_matrix
+    for field in ("aim", "elf", "aim+elf"):  # also "rho_alpha", "rho_beta", "tau", "neg_lap_rho"
+        with wf.partition(field) as part:    # or compose booleans directly: aim & elf
+            res = wf.run_iqa(part, method="hf")
+            print(res.summary_table())
 ```
 
 ### QTAIM HF / DFT-IQA & Correlated 2-RDM
@@ -47,15 +44,9 @@ import librsbint as lr
 mol = gto.M(atom="H 0 0 -0.7; H 0 0 0.7", basis="sto-3g", unit="Bohr", verbose=0)
 mf = dft.RKS(mol, xc="406").run()  # Libxc PBE0 (ID 406)
 
-with (
-    lr.from_pyscf(mol, mf) as wf,
-    lr.Partition.qtaim(wf.system, wf.basis, wf.state) as qtaim,
-):
-    res = lr.run_iqa(
-        wf.system, wf.basis, wf.state, qtaim,
-        method="dft_pendas2016", functional="pbe0", backend="fmm",
-    )
-    print(res.totals)
+with lr.from_pyscf(mol, mf) as wf, wf.partition("aim") as part:
+    res = wf.run_iqa(part, method="dft_pendas2016", functional="pbe0", backend="fmm")
+    print(res.summary_table())
     res.to_hdf5("h2_pbe0_iqa.h5")
 ```
 

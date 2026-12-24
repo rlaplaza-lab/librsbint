@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 
 from ._ffi import check_status, get_ffi_and_lib
-from .basins import Partition
+from .basins import Partition, _unpack_wf_or_sbs
 from .integrate import Grid
 from .model import ElectronicState, GaussianBasis, System
 from .results import Results
 
 BACKEND_MAP = {"direct": 0, "fmm": 1}
-NUCLEAR_POLICY_MAP = {"separate": 0, "by_basin": 1}
+NUCLEAR_POLICY_MAP = {"separate": 0, "by_basin": 1, "auto": 1}
 RDM_ORDER_MAP = {"chemist": 1, "physicist": 2}
 
 # Canonical Libxc functional presets (docs/pendas_equations.md)
@@ -88,10 +90,10 @@ def hf_exchange(
 
 
 def run_iqa(
-    system: System,
-    basis: GaussianBasis,
-    state: ElectronicState,
-    partition: Partition,
+    wf_or_system: Any,
+    basis_or_partition: Any,
+    state: ElectronicState | None = None,
+    partition: Partition | None = None,
     *,
     grid: Grid | None = None,
     method: str = "hf",
@@ -115,7 +117,33 @@ def run_iqa(
     rule_order: int = 4,
     max_basins: int = 256,
 ) -> Results:
-    """Run full real-space IQA energy decomposition (method='hf', 'dft_pendas2016', or 'rdm')."""
+    """Run full real-space IQA energy decomposition on ANY real-space Partition.
+
+    Call forms (identical regardless of whether ``partition`` is AIM, ELF, AIM+ELF, or
+    another scalar-field / boolean partition)::
+
+        res = lr.run_iqa(wf, partition, method="hf" | "dft_pendas2016" | "rdm", ...)
+        res = lr.run_iqa(system, basis, state, partition, ...)
+    """
+    wf_obj: Any = None
+    if hasattr(wf_or_system, "system") and hasattr(wf_or_system, "basis"):
+        wf_obj = wf_or_system
+        system: System = wf_or_system.system
+        basis: GaussianBasis = wf_or_system.basis
+        st: ElectronicState = wf_or_system.state
+        part = basis_or_partition if isinstance(basis_or_partition, Partition) else partition
+    else:
+        system, basis, st = _unpack_wf_or_sbs(wf_or_system, basis_or_partition, state)
+        part = partition
+    if part is None:
+        raise TypeError("Missing Partition argument in run_iqa")
+
+    if method.lower() == "rdm" and wf_obj is not None:
+        if dm1_mo is None:
+            dm1_mo = getattr(wf_obj, "dm1_mo", None)
+        if dm2_mo is None:
+            dm2_mo = getattr(wf_obj, "dm2_mo", None)
+
     method_key = method.lower()
     if method_key not in ("hf", "dft_pendas2016", "rdm"):
         raise NotImplementedError(
@@ -125,7 +153,7 @@ def run_iqa(
         raise ValueError(f"Unknown backend {backend!r}; expected 'direct' or 'fmm'")
     if nuclear_policy not in NUCLEAR_POLICY_MAP:
         raise ValueError(
-            f"Unknown nuclear_policy {nuclear_policy!r}; expected 'by_basin' or 'separate'"
+            f"Unknown nuclear_policy {nuclear_policy!r}; expected 'by_basin', 'separate', or 'auto'"
         )
 
     resolved_fids: np.ndarray | None = None
@@ -156,8 +184,8 @@ def run_iqa(
         Grid.build(
             system,
             basis,
-            state,
-            partition,
+            st,
+            part,
             atol=atol,
             max_depth=max_depth,
             max_points=max_points,
@@ -167,6 +195,9 @@ def run_iqa(
         else grid
     )
     assert active_grid is not None
+
+    state = st
+    partition = part
 
     try:
         ffi, lib = get_ffi_and_lib()
@@ -267,6 +298,8 @@ def run_iqa(
                     "ncells": float(ginfo["ncells"]),
                 },
                 metadata={"eps_fmm": float(eps_fmm), "duffy_order": int(duffy_order)},
+                partition_kind=partition.kind,
+                basin_labels=partition.basin_labels(system, bids[:nb]),
             )
 
         if method_key == "rdm":
@@ -387,6 +420,8 @@ def run_iqa(
                     "eps_fmm": float(eps_fmm),
                     "duffy_order": int(duffy_order),
                 },
+                partition_kind=partition.kind,
+                basin_labels=partition.basin_labels(system, bids[:nb]),
             )
 
         # DFT-IQA (Francisco et al., 2016)
@@ -499,6 +534,8 @@ def run_iqa(
                 "eps_fmm": float(eps_fmm),
                 "duffy_order": int(duffy_order),
             },
+            partition_kind=partition.kind,
+            basin_labels=partition.basin_labels(system, bids[:nb]),
         )
     finally:
         if owns_grid:

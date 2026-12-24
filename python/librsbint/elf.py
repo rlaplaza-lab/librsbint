@@ -11,7 +11,7 @@ import h5py
 import numpy as np
 
 from ._ffi import build_summary, version
-from .basins import Partition
+from .basins import Partition, _unpack_wf_or_sbs
 from .integrate import Grid, basin_overlaps, integrate_1e
 from .io import SCHEMA_NAME, SCHEMA_VERSION
 from .iqa import run_iqa
@@ -273,9 +273,9 @@ class ELFResults:
 
 
 def integrate_elf(
-    system: System,
-    basis: GaussianBasis,
-    state: ElectronicState,
+    wf_or_system: Any,
+    basis: GaussianBasis | None = None,
+    state: ElectronicState | None = None,
     *,
     partition: Partition | None = None,
     grid: Grid | None = None,
@@ -299,6 +299,9 @@ def integrate_elf(
     max_basins: int = 256,
 ) -> ELFResults:
     """Integrate 1e properties, Silvi variances/covariances, and optional IQA on ELF basins."""
+    system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
+    basis = bas
+    state = st
     owns_part = partition is None
     elf_part = (
         Partition.elf(system, basis, state, ngrid_axis=ngrid_axis) if owns_part else partition
