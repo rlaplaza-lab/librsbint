@@ -86,8 +86,17 @@ if(GIT_FOUND)
   endif()
 endif()
 
-set(LIBRSBINT_BLAS_BACKEND "${BLAS_LIBRARIES}")
-string(REPLACE ";" "," LIBRSBINT_BLAS_BACKEND "${LIBRSBINT_BLAS_BACKEND}")
+set(_blas_names "")
+foreach(_blas_lib IN LISTS BLAS_LIBRARIES)
+  get_filename_component(_blas_name "${_blas_lib}" NAME)
+  list(APPEND _blas_names "${_blas_name}")
+endforeach()
+list(REMOVE_DUPLICATES _blas_names)
+string(JOIN "," LIBRSBINT_BLAS_BACKEND ${_blas_names})
+string(LENGTH "${LIBRSBINT_BLAS_BACKEND}" _blas_len)
+if(_blas_len GREATER 60)
+  string(SUBSTRING "${LIBRSBINT_BLAS_BACKEND}" 0 60 LIBRSBINT_BLAS_BACKEND)
+endif()
 
 configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_info.f90.in"
