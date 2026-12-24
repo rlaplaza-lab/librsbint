@@ -24,6 +24,21 @@ pip install .
 
 ## Python
 
+### Supported Inputs (`.wfn`, `.wfx`, `.fchk`, `.molden`, PySCF, Psi4, Density Matrices)
+```python
+import librsbint as lr
+
+# Load directly from files (.wfn, .wfx, .fchk, .molden, .molden.input, .h5):
+with lr.load("h2o.wfx") as wf:  # or from_wfn / from_fchk / from_molden / from_hdf5
+    with lr.Partition.qtaim(wf.system, wf.basis, wf.state) as qtaim:
+        res = lr.run_iqa(wf.system, wf.basis, wf.state, qtaim, method="hf")
+
+# Or directly in memory from PySCF, Psi4, or raw NumPy density matrices:
+#   lr.from_pyscf(mol, mf)              # RHF/UHF/RKS/UKS/CASSCF/MP2 or raw AO dm
+#   lr.from_psi4(psi4_wfn)              # Psi4 Wavefunction or raw AO dm override
+#   lr.from_density_matrix(z, xyz, basis, dm)
+```
+
 ### QTAIM HF / DFT-IQA & Correlated 2-RDM
 ```python
 from pyscf import dft, gto
@@ -31,16 +46,13 @@ import librsbint as lr
 
 mol = gto.M(atom="H 0 0 -0.7; H 0 0 0.7", basis="sto-3g", unit="Bohr", verbose=0)
 mf = dft.RKS(mol, xc="406").run()  # Libxc PBE0 (ID 406)
-lr.export_pyscf_state(mol, mf, "h2_pbe0.h5")
 
 with (
-    lr.System.from_hdf5("h2_pbe0.h5") as sys_obj,
-    lr.GaussianBasis.from_hdf5("h2_pbe0.h5") as bas_obj,
-    lr.ElectronicState.from_hdf5("h2_pbe0.h5") as st_obj,
-    lr.Partition.qtaim(sys_obj, bas_obj, st_obj) as qtaim,
+    lr.from_pyscf(mol, mf) as wf,
+    lr.Partition.qtaim(wf.system, wf.basis, wf.state) as qtaim,
 ):
     res = lr.run_iqa(
-        sys_obj, bas_obj, st_obj, qtaim,
+        wf.system, wf.basis, wf.state, qtaim,
         method="dft_pendas2016", functional="pbe0", backend="fmm",
     )
     print(res.totals)

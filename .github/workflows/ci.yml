@@ -165,12 +165,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.deps/fmm3d
-          key: fmm3d-omp-ubuntu2404-v1
+          key: fmm3d-omp-ubuntu2404-x86_64v2-v2
 
       - name: Build Flatiron FMM3D (on cache miss)
         if: steps.cache-fmm3d.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 https://github.com/flatironinstitute/FMM3D.git /tmp/FMM3D
+          cat <<'EOF' > /tmp/FMM3D/make.inc
+          FFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=legacy -w
+          CFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=gnu17
+          CXXFLAGS= -std=c++11 -DSCTL_PROFILE=-1 -fPIC -O3 -march=x86-64-v2 -funroll-loops
+          EOF
           make -C /tmp/FMM3D lib OMP=ON -j
           mkdir -p ~/.deps/fmm3d/lib
           cp /tmp/FMM3D/lib/libfmm3d.so ~/.deps/fmm3d/lib/
@@ -222,12 +227,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.deps/fmm3d
-          key: fmm3d-omp-ubuntu2404-v1
+          key: fmm3d-omp-ubuntu2404-x86_64v2-v2
 
       - name: Build Flatiron FMM3D (on cache miss)
         if: steps.cache-fmm3d.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 https://github.com/flatironinstitute/FMM3D.git /tmp/FMM3D
+          cat <<'EOF' > /tmp/FMM3D/make.inc
+          FFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=legacy -w
+          CFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=gnu17
+          CXXFLAGS= -std=c++11 -DSCTL_PROFILE=-1 -fPIC -O3 -march=x86-64-v2 -funroll-loops
+          EOF
           make -C /tmp/FMM3D lib OMP=ON -j
           mkdir -p ~/.deps/fmm3d/lib
           cp /tmp/FMM3D/lib/libfmm3d.so ~/.deps/fmm3d/lib/
@@ -274,12 +284,17 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.deps/fmm3d
-          key: fmm3d-omp-ubuntu2404-v1
+          key: fmm3d-omp-ubuntu2404-x86_64v2-v2
 
       - name: Build Flatiron FMM3D (on cache miss)
         if: steps.cache-fmm3d.outputs.cache-hit != 'true'
         run: |
           git clone --depth 1 https://github.com/flatironinstitute/FMM3D.git /tmp/FMM3D
+          cat <<'EOF' > /tmp/FMM3D/make.inc
+          FFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=legacy -w
+          CFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=gnu17
+          CXXFLAGS= -std=c++11 -DSCTL_PROFILE=-1 -fPIC -O3 -march=x86-64-v2 -funroll-loops
+          EOF
           make -C /tmp/FMM3D lib OMP=ON -j
           mkdir -p ~/.deps/fmm3d/lib
           cp /tmp/FMM3D/lib/libfmm3d.so ~/.deps/fmm3d/lib/

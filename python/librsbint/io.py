@@ -194,8 +194,8 @@ def read_state_hdf5(path: str | Path) -> dict[str, Any]:
     return out
 
 
-def extract_pyscf_data(mol, mf) -> dict[str, Any]:
-    """Extract canonical system, segmented Gaussian basis, and electronic state dicts from PySCF."""
+def _extract_pyscf_mol_and_basis(mol) -> tuple[dict[str, Any], dict[str, Any], np.ndarray]:
+    """Extract canonical system, segmented Gaussian basis, and AO overlap from PySCF mol."""
     from pyscf import gto
 
     natom = mol.natm
@@ -230,19 +230,161 @@ def extract_pyscf_data(mol, mf) -> dict[str, Any]:
             shell_prim_offsets.append(len(prim_exps))
 
     ovlp = np.ascontiguousarray(mol.intor("int1e_ovlp"), dtype=np.float64)
-    dm = mf.make_rdm1()
-    if isinstance(dm, tuple) or (isinstance(dm, np.ndarray) and dm.ndim == 3):
-        dm_a = np.ascontiguousarray(dm[0], dtype=np.float64)
-        dm_b = np.ascontiguousarray(dm[1], dtype=np.float64)
+    sys_dict: dict[str, Any] = {
+        "atomic_numbers": z_int,
+        "nuclear_charges": z_chg,
+        "coords_bohr": coords,
+        "net_charge": float(mol.charge),
+        "spin_mult": int(mol.spin + 1),
+        "nuclear_repulsion": float(mol.energy_nuc()),
+        "method": "pyscf",
+        "reference_e_total": float("nan"),
+        "reference_e_xc": float("nan"),
+    }
+    bas_dict: dict[str, Any] = {
+        "shell_centers": np.array(shell_centers, dtype=np.int32),
+        "shell_ang_mom": np.array(shell_ang_mom, dtype=np.int32),
+        "shell_is_spherical": np.array(shell_is_sph, dtype=np.int8),
+        "shell_prim_offsets": np.array(shell_prim_offsets, dtype=np.int32),
+        "prim_exponents": np.array(prim_exps, dtype=np.float64),
+        "prim_coeffs": np.array(prim_coeffs, dtype=np.float64),
+        "ao_ordering": "pyscf_cart",
+        "spherical_convention": "pyscf_sph",
+        "normalization_convention": "pyscf_radial",
+        "nao": int(mol.nao),
+    }
+    return sys_dict, bas_dict, ovlp
+
+
+def extract_pyscf_data(
+    mol,
+    mf_or_dm=None,
+    *,
+    dm: Any | None = None,
+    dm_alpha: np.ndarray | None = None,
+    dm_beta: np.ndarray | None = None,
+    derive_natural_orbitals: bool = True,
+    allow_non_idempotent_mos: bool = False,
+) -> dict[str, Any]:
+    """Extract canonical dicts from a PySCF mean-field, CASSCF/MP2, or raw AO density matrix.
+
+    Accepts:
+      - ``extract_pyscf_data(mol, mf)`` for RHF/UHF/ROHF/RKS/UKS/ROKS
+      - ``extract_pyscf_data(mol, mc)`` for CASSCF/CASCI (attaches ``pairdensity``)
+      - ``extract_pyscf_data(mol, pt)`` for RMP2 (attaches ``pairdensity``)
+      - ``extract_pyscf_data(mol, dm)`` or ``dm_alpha=...``, ``dm_beta=...`` for raw AO DMs
+    """
+    from .adapters._overlap import recover_natural_orbitals
+
+    # Route correlated PySCF objects automatically when passed directly
+    if mf_or_dm is not None and not isinstance(mf_or_dm, (np.ndarray, tuple, list)):
+        if hasattr(mf_or_dm, "fcisolver") and hasattr(mf_or_dm, "ncas"):
+            return extract_pyscf_casscf_data(mol, mf_or_dm)
+        if hasattr(mf_or_dm, "t2") and hasattr(mf_or_dm, "make_rdm2"):
+            return extract_pyscf_mp2_data(mol, mf_or_dm)
+
+    sys_dict, bas_dict, ovlp = _extract_pyscf_mol_and_basis(mol)
+    n_a, n_b = mol.nelec
+
+    # Raw density-matrix pathway
+    dm_input = (
+        dm
+        if dm is not None
+        else (mf_or_dm if isinstance(mf_or_dm, (np.ndarray, tuple, list)) else None)
+    )
+    if dm_input is not None or dm_alpha is not None or dm_beta is not None:
+        if dm_alpha is not None and dm_beta is not None:
+            dm_a = np.ascontiguousarray(dm_alpha, dtype=np.float64)
+            dm_b = np.ascontiguousarray(dm_beta, dtype=np.float64)
+            is_restricted = False
+        elif dm_input is not None:
+            if isinstance(dm_input, (tuple, list)):
+                dm_a = np.ascontiguousarray(dm_input[0], dtype=np.float64)
+                dm_b = np.ascontiguousarray(dm_input[1], dtype=np.float64)
+                is_restricted = False
+            else:
+                dm_arr = np.ascontiguousarray(dm_input, dtype=np.float64)
+                if dm_arr.ndim == 3 and dm_arr.shape[0] == 2:
+                    dm_a, dm_b = dm_arr[0].copy(), dm_arr[1].copy()
+                    is_restricted = False
+                elif dm_arr.ndim == 2:
+                    dm_a = np.ascontiguousarray(0.5 * dm_arr, dtype=np.float64)
+                    dm_b = dm_a.copy()
+                    is_restricted = True
+                else:
+                    raise ValueError(f"Unsupported PySCF density matrix shape: {dm_arr.shape}")
+        else:
+            raise ValueError("Provide both dm_alpha and dm_beta, or a single dm")
+
+        tr_a = float(np.einsum("ij,ij->", dm_a, ovlp))
+        tr_b = float(np.einsum("ij,ij->", dm_b, ovlp))
+
+        mo_ca: np.ndarray | None = None
+        mo_cb: np.ndarray | None = None
+        mo_oa: np.ndarray | None = None
+        mo_ob: np.ndarray | None = None
+        is_idemp = False
+        if derive_natural_orbitals:
+            ca_no, oa_no, idemp_a, _ = recover_natural_orbitals(ovlp, dm_a)
+            if is_restricted:
+                cb_no, ob_no, idemp_b = ca_no.copy(), oa_no.copy(), idemp_a
+            else:
+                cb_no, ob_no, idemp_b, _ = recover_natural_orbitals(ovlp, dm_b)
+            is_idemp = bool(idemp_a and idemp_b)
+            if is_idemp or allow_non_idempotent_mos:
+                mo_ca, mo_oa = ca_no, oa_no
+                mo_cb, mo_ob = cb_no, ob_no
+
+        sys_dict["method"] = "pyscf_dm"
+        return {
+            "system": sys_dict,
+            "basis": bas_dict,
+            "electronic": {
+                "overlap": ovlp,
+                "dm_alpha": dm_a,
+                "dm_beta": dm_b,
+                "mo_coeff_alpha": mo_ca,
+                "mo_coeff_beta": mo_cb,
+                "mo_occ_alpha": mo_oa,
+                "mo_occ_beta": mo_ob,
+                "n_alpha": tr_a,
+                "n_beta": tr_b,
+                "is_restricted": is_restricted,
+                "is_complex": False,
+                "method": "pyscf_dm",
+                "functional_id": "",
+            },
+            "metadata": {
+                "source_format": "pyscf_dm",
+                "is_idempotent": is_idemp,
+            },
+        }
+
+    if mf_or_dm is None:
+        raise ValueError("Provide a PySCF mean-field/correlated object or AO density matrix")
+
+    mf = mf_or_dm
+    dm_mf = mf.make_rdm1()
+    if isinstance(dm_mf, tuple) or (isinstance(dm_mf, np.ndarray) and dm_mf.ndim == 3):
+        dm_a = np.ascontiguousarray(dm_mf[0], dtype=np.float64)
+        dm_b = np.ascontiguousarray(dm_mf[1], dtype=np.float64)
         is_restricted = False
         mo_c = mf.mo_coeff
         mo_o = mf.mo_occ
-        mo_ca = np.ascontiguousarray(mo_c[0], dtype=np.float64)
-        mo_cb = np.ascontiguousarray(mo_c[1], dtype=np.float64)
-        mo_oa = np.ascontiguousarray(mo_o[0], dtype=np.float64)
-        mo_ob = np.ascontiguousarray(mo_o[1], dtype=np.float64)
+        if isinstance(mo_c, tuple) or (isinstance(mo_c, np.ndarray) and mo_c.ndim == 3):
+            mo_ca = np.ascontiguousarray(mo_c[0], dtype=np.float64)
+            mo_cb = np.ascontiguousarray(mo_c[1], dtype=np.float64)
+            mo_oa = np.ascontiguousarray(mo_o[0], dtype=np.float64)
+            mo_ob = np.ascontiguousarray(mo_o[1], dtype=np.float64)
+        else:
+            # ROHF/ROKS: shared mo_coeff, mo_occ in {0, 1, 2}
+            mo_ca = np.ascontiguousarray(mo_c, dtype=np.float64)
+            mo_cb = mo_ca.copy()
+            mo_o_arr = np.asarray(mo_o, dtype=np.float64)
+            mo_oa = np.ascontiguousarray(np.minimum(1.0, mo_o_arr), dtype=np.float64)
+            mo_ob = np.ascontiguousarray(np.maximum(0.0, mo_o_arr - 1.0), dtype=np.float64)
     else:
-        dm_a = np.ascontiguousarray(0.5 * dm, dtype=np.float64)
+        dm_a = np.ascontiguousarray(0.5 * dm_mf, dtype=np.float64)
         dm_b = dm_a.copy()
         is_restricted = True
         mo_ca = np.ascontiguousarray(mf.mo_coeff, dtype=np.float64)
@@ -250,30 +392,11 @@ def extract_pyscf_data(mol, mf) -> dict[str, Any]:
         mo_oa = np.ascontiguousarray(0.5 * mf.mo_occ, dtype=np.float64)
         mo_ob = mo_oa.copy()
 
-    n_a, n_b = mol.nelec
+    sys_dict["method"] = type(mf).__name__.lower()
+    sys_dict["reference_e_total"] = float(mf.e_tot)
     return {
-        "system": {
-            "atomic_numbers": z_int,
-            "nuclear_charges": z_chg,
-            "coords_bohr": coords,
-            "net_charge": float(mol.charge),
-            "spin_mult": int(mol.spin + 1),
-            "nuclear_repulsion": float(mol.energy_nuc()),
-            "method": type(mf).__name__.lower(),
-            "reference_e_total": float(mf.e_tot),
-        },
-        "basis": {
-            "shell_centers": np.array(shell_centers, dtype=np.int32),
-            "shell_ang_mom": np.array(shell_ang_mom, dtype=np.int32),
-            "shell_is_spherical": np.array(shell_is_sph, dtype=np.int8),
-            "shell_prim_offsets": np.array(shell_prim_offsets, dtype=np.int32),
-            "prim_exponents": np.array(prim_exps, dtype=np.float64),
-            "prim_coeffs": np.array(prim_coeffs, dtype=np.float64),
-            "ao_ordering": "pyscf_cart",
-            "spherical_convention": "pyscf_sph",
-            "normalization_convention": "pyscf_radial",
-            "nao": int(mol.nao),
-        },
+        "system": sys_dict,
+        "basis": bas_dict,
         "electronic": {
             "overlap": ovlp,
             "dm_alpha": dm_a,
@@ -289,6 +412,7 @@ def extract_pyscf_data(mol, mf) -> dict[str, Any]:
             "method": type(mf).__name__.lower(),
             "functional_id": str(getattr(mf, "xc", "")),
         },
+        "metadata": {"source_format": "pyscf"},
     }
 
 

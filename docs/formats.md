@@ -1,4 +1,25 @@
-# Canonical HDF5 File Schema (`librsbint` v0.1)
+# Supported Wavefunction Formats & Canonical HDF5 Schema
+
+## 1. Supported Input Formats & AO Convention Audits
+
+`librsbint` uses canonical PySCF/libcint Gaussian AO ordering and normalization internally ($l = 0 \dots 4$: $s, p, d, f, g$). All external formats and in-memory adapters convert source ordering, spherical/Cartesian normalization, and phase conventions automatically, compute the exact analytic Gaussian overlap $S_{\mu\nu} = \langle \chi_\mu | \chi_\nu \rangle$ via pure-NumPy Obara-Saika recurrences when needed, and verify $\mathrm{Tr}(D_\sigma S) = N_\sigma$ and $C_{\text{occ}}^T S C_{\text{occ}} = I$ before integration.
+
+| Format / Source | Loader(s) | Supported Shells ($l \le 4$) | Spin & Density Support | Notes |
+|---|---|---|---|---|
+| **Canonical HDF5 v0.1** | `from_hdf5`, `load` | Spherical & Cartesian | RHF/UHF/ROHF/KS + 2-RDM | Authoritative archive & checkpoint format |
+| **AIMPAC `.wfn`** | `from_wfn`, `read_wfn`, `write_wfn`, `load` | Uncontracted Cartesian (types 1–35) | Restricted & unrestricted (`n_alpha=` / `spin_types=`) | Primitives sharing `(center, l, alpha)` grouped into compact shells |
+| **AIMAll `.wfx`** | `from_wfx`, `read_wfx`, `write_wfx`, `load` | Uncontracted Cartesian (types 1–35) | Explicit `Alpha`, `Beta`, `Alpha and Beta` | Rejects ECP core `<Additional Electron Density Function>` unless `ignore_edf=True` |
+| **Gaussian `.fchk`** | `from_fchk`, `read_fchk`, `write_fchk`, `load` | `S, P, SP (-1), 5D/7F/9G, 6D/10F/15G` | RHF/UHF/ROHF MOs + `Total`/`Spin` SCF, MP2, CI, CC densities | Splits `SP` shells; converts Gaussian spherical/Cartesian ordering & norms |
+| **Molden `.molden` / `.molden.input`** | `from_molden`, `read_molden`, `load` | `s, p, sp, d, f, g` + `[5D]/[7F]/[9G]/[6D]/[10F]/[15G]` | Closed- and open-shell `[MO]` | Supports PySCF, ORCA (`orca_2mkl -molden`), Psi4, Molpro (`dialect="auto"\|"standard"\|"orca"`) |
+| **PySCF (in-memory)** | `from_pyscf`, `load(mol, mf_or_dm)` | Spherical & Cartesian | `RHF`/`UHF`/`ROHF`/`RKS`/`UKS`/`ROKS`, `CASSCF`/`MP2`, raw `dm` | Zero disk I/O; idempotent raw DMs auto-recover natural orbitals |
+| **Psi4 (in-memory)** | `from_psi4`, `load(wfn)` | CCA pure spherical & Cartesian | `Wavefunction` (`Ca/Cb/Da/Db`) or raw `dm` override | Duck-typed against `psi4.core.Wavefunction` (no hard `psi4` dependency) |
+| **Direct NumPy DM** | `from_density_matrix` | Canonical basis dict | Total `(nao, nao)` or `(dm_alpha, dm_beta)` | Analytic $S$ computed automatically if omitted |
+
+> **ORCA Users**: Export `.gbw` files to Molden via `orca_2mkl basename -molden` and load the resulting `basename.molden.input` with `lr.from_molden("basename.molden.input", dialect="orca")` (or `lr.load(...)`, which auto-detects ORCA headers).
+
+---
+
+## 2. Canonical HDF5 File Schema (`librsbint` v0.1)
 
 Every HDF5 file produced or consumed by `librsbint` carries root attributes:
 - `schema_name = "librsbint"`
@@ -7,7 +28,7 @@ Every HDF5 file produced or consumed by `librsbint` carries root attributes:
 - `units_energy = "hartree"`
 - `units_charge = "e"`
 
-## Required & Optional Groups
+### Required & Optional Groups
 
 | Group | Datasets & Attributes |
 |---|---|

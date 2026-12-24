@@ -155,11 +155,16 @@ contains
     end if
 
     nc = quad%ncells
-    nt = omp_max_threads_safe()
-    allocate(slot_of_pt(quad%nq), cell_active(nc), wf(quad%nq), wg(quad%nq), &
-             j_fmm(nb, nb), j_cont_tl(nb, nb, nt), j_disc_tl(nb, nb, nt), stat=istat)
+    nt = max(1_i32, omp_max_threads_safe())
+    allocate(slot_of_pt(quad%nq), cell_active(nc), wf(quad%nq), wg(quad%nq), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate FMM Coulomb workspace")
+      return
+    end if
+    allocate(j_fmm(nb, nb), j_cont_tl(nb, nb, nt), j_disc_tl(nb, nb, nt), stat=istat)
+    if (istat /= 0) then
+      deallocate(slot_of_pt, cell_active, wf, wg)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate FMM Coulomb matrices")
       return
     end if
 
@@ -307,15 +312,20 @@ contains
     end if
 
     nc = quad%ncells
-    nt = omp_max_threads_safe()
+    nt = max(1_i32, omp_max_threads_safe())
     total_vecs = n_pairs * nb
     nd = choose_fmm_batch_nd(quad%nq, total_vecs, mem_mb, b_cap)
 
     allocate(slot_of_pt(quad%nq), vec_pair(total_vecs), vec_basin(total_vecs), &
-             charges(nd, quad%nq), pots(nd, quad%nq), &
-             j_cont_tl(nb, nb, nt), j_disc_tl(nb, nb, nt), stat=istat)
+             charges(nd, quad%nq), pots(nd, quad%nq), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate FMM pair-batch workspace")
+      return
+    end if
+    allocate(j_cont_tl(nb, nb, nt), j_disc_tl(nb, nb, nt), stat=istat)
+    if (istat /= 0) then
+      deallocate(slot_of_pt, vec_pair, vec_basin, charges, pots)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate FMM pair-batch matrices")
       return
     end if
 
