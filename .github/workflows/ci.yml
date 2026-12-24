@@ -255,7 +255,7 @@ jobs:
         run: |
           export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           python -m pytest -n 2 --cov=librsbint --cov-report=term-missing \
-            --cov-fail-under=75 tests/python tests/reference -v
+            --cov-fail-under=85 tests/python tests/reference -v
 
   coverage:
     name: coverage (ctest + pytest)
@@ -448,41 +448,40 @@ jobs:
 
   cross-platform:
     name: cross-platform (macOS gfortran)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install gfortran (if needed) and OpenBLAS
+      - name: Locate preinstalled gfortran (avoid source builds)
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
-          if ! command -v gfortran >/dev/null 2>&1 \
-             && ! command -v gfortran-15 >/dev/null 2>&1 \
-             && ! command -v gfortran-14 >/dev/null 2>&1 \
-             && ! command -v gfortran-13 >/dev/null 2>&1; then
+          GFORTRAN="$(command -v gfortran || command -v gfortran-15 || command -v gfortran-14 || command -v gfortran-13 || true)"
+          if [ -z "$GFORTRAN" ]; then
             brew install gcc
+            GFORTRAN="$(command -v gfortran || command -v gfortran-15 || command -v gfortran-14 || command -v gfortran-13)"
           fi
-          brew install openblas ninja
+          echo "GFORTRAN=$GFORTRAN" >> "$GITHUB_ENV"
+          "$GFORTRAN" --version
 
-      - name: Configure, build, and test (macOS Release -Werror)
+      - name: Configure, build, and test (macOS Release -Werror, Accelerate BLAS)
         env:
           OMP_NUM_THREADS: "2"
           OPENBLAS_NUM_THREADS: "1"
         run: |
-          GFORTRAN="$(command -v gfortran || command -v gfortran-15 || command -v gfortran-14 || command -v gfortran-13)"
           echo "Using Fortran compiler: $GFORTRAN"
-          cmake -S . -B build -G Ninja \
+          cmake -S . -B build \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_Fortran_COMPILER="$GFORTRAN" \
-            -DCMAKE_PREFIX_PATH="$(brew --prefix openblas)" \
+            -DBLA_VENDOR=Apple \
             -DLIBRSBINT_ENABLE_MPI=OFF \
             -DLIBRSBINT_ENABLE_FMM3D=OFF \
             -DLIBRSBINT_ENABLE_LIBXC=OFF \
             -DLIBRSBINT_WARNINGS_AS_ERRORS=ON \
             -DLIBRSBINT_BUILD_TESTS=ON
-          cmake --build build -j
+          cmake --build build -j "$(sysctl -n hw.ncpu)"
           ctest --test-dir build --output-on-failure --timeout 300
 
   ci:
