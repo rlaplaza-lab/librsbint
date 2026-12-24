@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="111" height="20"
-     role="img" aria-label="coverage: 85.4%">
-  <title>coverage: 85.4%</title>
+     role="img" aria-label="coverage: 81.1%">
+  <title>coverage: 81.1%</title>
   <linearGradient id="s" x2="0" y2="100%">
     <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
     <stop offset="1" stop-opacity=".1"/>
@@ -14,7 +14,7 @@
   <g fill="#fff" text-anchor="middle" font-family="DejaVu Sans,Verdana,Geneva,sans-serif" font-size="11">
     <text x="33.0" y="15" fill="#010101" fill-opacity=".3">coverage</text>
     <text x="33.0" y="14">coverage</text>
-    <text x="88.5" y="15" fill="#010101" fill-opacity=".3">85.4%</text>
-    <text x="88.5" y="14">85.4%</text>
+    <text x="88.5" y="15" fill="#010101" fill-opacity=".3">81.1%</text>
+    <text x="88.5" y="14">81.1%</text>
   </g>
 </svg>
