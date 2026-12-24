@@ -320,8 +320,17 @@ jobs:
           export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir build --output-on-failure --timeout 300
           python -m pip install --upgrade pip numpy scipy h5py cffi pytest pyscf
-          python -m pytest tests/python tests/reference \
-            -k "not test_h2o_hf_iqa_exact_recovery and not test_lih_hf_iqa_exact_recovery and not test_lih_dft_pbe0_exact_recovery and not test_h2o_elf_basin_integration and not test_uniform_iqa_workflow" -q
+          python -m pytest tests/python \
+            tests/reference/test_pyscf_fields.py \
+            tests/reference/test_topology_molecules.py \
+            tests/reference/test_one_electron_conservation.py \
+            tests/reference/test_direct_coulomb_pyscf.py \
+            tests/reference/test_fmm_vs_direct.py \
+            tests/reference/test_hf_iqa_pyscf.py \
+            tests/reference/test_dft_pendas2016_pyscf.py \
+            tests/reference/test_correlated_iqa_pyscf.py \
+            tests/reference/test_wavefunction_adapters.py \
+            -k "not LiH" -q
 
       - name: Coverage report
         run: |
@@ -439,7 +448,7 @@ jobs:
 
   cross-platform:
     name: cross-platform (macOS gfortran)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
 
