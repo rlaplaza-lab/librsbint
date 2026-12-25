@@ -112,9 +112,11 @@ contains
           end do
         end if
         do j = i + 1_i32, natom
-          if (nseeds < max_seeds) then
-            nseeds = nseeds + 1_i32
-            seeds(:, nseeds) = 0.5_dp * (nuc_coords(:, i) + nuc_coords(:, j))
+          if (sum((nuc_coords(:, i) - nuc_coords(:, j))**2) <= 64.0_dp) then
+            if (nseeds < max_seeds) then
+              nseeds = nseeds + 1_i32
+              seeds(:, nseeds) = 0.5_dp * (nuc_coords(:, i) + nuc_coords(:, j))
+            end if
           end if
         end do
       end do

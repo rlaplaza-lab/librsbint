@@ -36,7 +36,7 @@ contains
   ! and exact point-pair quadrature for well-separated far-field leaf pairs.
   ! Convention: returns raw ordered matrix J(A, B); total E_H = 0.5 * sum_{A,B} J(A,B).
   subroutine compute_direct_coulomb_matrix(quad, f_vals, g_vals, basin_ids, nb, j_matrix, err, &
-                                           kern_in, charge_screen_tol)
+                                           kern_in, charge_screen_tol, slot_of_pt_in)
     type(quadrature_t), intent(in) :: quad
     real(dp),           intent(in) :: f_vals(:), g_vals(:)
     integer(i64),       intent(in) :: basin_ids(:)
@@ -45,6 +45,7 @@ contains
     type(error_t),      intent(inout) :: err
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     real(dp),                 intent(in), optional :: charge_screen_tol
+    integer(i32),             intent(in), optional :: slot_of_pt_in(:)
 
     type(nearfield_kernel_t), target  :: local_kern
     type(nearfield_kernel_t), pointer :: kern_ptr
@@ -83,15 +84,23 @@ contains
       return
     end if
 
-    do q = 1_i64, quad%nq
-      if (quad%status(q) == CLASS_OK .and. quad%basin_id(q) > 0_i64) then
-        slot_of_pt(q) = find_slot(basin_ids, nb, quad%basin_id(q))
-      else
-        slot_of_pt(q) = 0_i32
-      end if
-      wf(q) = quad%w(q) * f_vals(q)
-      wg(q) = quad%w(q) * g_vals(q)
-    end do
+    if (present(slot_of_pt_in)) then
+      do q = 1_i64, quad%nq
+        slot_of_pt(q) = slot_of_pt_in(q)
+        wf(q) = quad%w(q) * f_vals(q)
+        wg(q) = quad%w(q) * g_vals(q)
+      end do
+    else
+      do q = 1_i64, quad%nq
+        if (quad%status(q) == CLASS_OK .and. quad%basin_id(q) > 0_i64) then
+          slot_of_pt(q) = find_slot(basin_ids, nb, quad%basin_id(q))
+        else
+          slot_of_pt(q) = 0_i32
+        end if
+        wf(q) = quad%w(q) * f_vals(q)
+        wg(q) = quad%w(q) * g_vals(q)
+      end do
+    end if
 
     ! Mark cells with non-negligible charge to avoid wasting work on empty far-tail cubes
     do ic = 1_i32, nc

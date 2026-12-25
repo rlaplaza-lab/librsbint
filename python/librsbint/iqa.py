@@ -1,4 +1,4 @@
-"""High-level IQA decomposition runner (M6 HF-IQA; M7 DFT / M8 RDM plug in here)."""
+"""High-level IQA runner (HF, Francisco 2016 DFT-IQA, full & active-space CAS 2-RDM)."""
 
 from __future__ import annotations
 
@@ -37,6 +37,79 @@ def libxc_version() -> tuple[int, int, int]:
     return int(mj[0]), int(mn[0]), int(mc[0])
 
 
+def _fetch_last_perf(ffi: Any, lib: Any) -> dict[str, float]:
+    timings = np.zeros(8, dtype=np.float64)
+    counts = np.zeros(3, dtype=np.int64)
+    check_status(
+        lib.librsbint_get_last_perf(
+            ffi.from_buffer("double *", timings),
+            ffi.from_buffer("int64_t *", counts),
+        )
+    )
+    return {
+        "t_1e_s": float(timings[0]),
+        "t_coulomb_s": float(timings[1]),
+        "t_fmm_solve_s": float(timings[2]),
+        "t_nearfield_s": float(timings[3]),
+        "t_localize_s": float(timings[4]),
+        "t_exchange_s": float(timings[5]),
+        "t_xc_s": float(timings[6]),
+        "n_fmm_calls": float(counts[0]),
+        "n_pairs_total": float(counts[1]),
+        "n_pairs_kept": float(counts[2]),
+    }
+
+
+def _configure_basin_groups(
+    ffi: Any,
+    lib: Any,
+    basin_groups: dict[int, int] | list[list[int]] | None,
+) -> tuple[bool, list[str] | None]:
+    if basin_groups is None:
+        check_status(lib.librsbint_set_basin_groups(0, ffi.NULL, ffi.NULL, 0))
+        return False, None
+
+    raw_ids_list: list[int] = []
+    raw_map_list: list[int] = []
+    group_labels: list[str] | None = None
+
+    if isinstance(basin_groups, dict):
+        uniq_g = sorted({int(v) for v in basin_groups.values()})
+        g_to_slot = {g: idx + 1 for idx, g in enumerate(uniq_g)}
+        for bid, g in sorted(basin_groups.items()):
+            raw_ids_list.append(int(bid))
+            raw_map_list.append(int(g_to_slot[int(g)]))
+        n_groups = len(uniq_g)
+        group_labels = [f"G{g}" for g in uniq_g]
+    else:
+        seen: set[int] = set()
+        for g_idx, members in enumerate(basin_groups, start=1):
+            for bid in members:
+                ib = int(bid)
+                if ib in seen:
+                    raise ValueError(f"Duplicate basin id {ib} in basin_groups")
+                seen.add(ib)
+                raw_ids_list.append(ib)
+                raw_map_list.append(g_idx)
+        n_groups = len(basin_groups)
+        group_labels = [f"G{i}" for i in range(1, n_groups + 1)]
+
+    if n_groups <= 0 or not raw_ids_list:
+        raise ValueError("basin_groups must map at least one basin to one group")
+
+    raw_ids = np.ascontiguousarray(raw_ids_list, dtype=np.int64)
+    raw_map = np.ascontiguousarray(raw_map_list, dtype=np.int32)
+    check_status(
+        lib.librsbint_set_basin_groups(
+            int(raw_ids.size),
+            ffi.from_buffer("int64_t *", raw_ids),
+            ffi.from_buffer("int32_t *", raw_map),
+            int(n_groups),
+        )
+    )
+    return True, group_labels
+
+
 def hf_exchange(
     grid: Grid,
     basis: GaussianBasis,
@@ -44,12 +117,25 @@ def hf_exchange(
     *,
     backend: str = "fmm",
     eps_fmm: float = 1e-7,
+    localize_mos: bool = True,
+    eps_screen: float = 1e-6,
+    max_memory_mb: int = 4096,
+    fmm_batch_cap: int = 32,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float | str | bool]:
     """Compute exact HF/KS exchange matrix X_AB and localization/delocalization indices."""
     ffi, lib = get_ffi_and_lib()
     if backend not in BACKEND_MAP:
         raise ValueError(f"Unknown backend {backend!r}; expected 'direct' or 'fmm'")
+
+    check_status(
+        lib.librsbint_set_iqa_options(
+            1 if localize_mos else 0,
+            float(eps_screen),
+            int(max_memory_mb),
+            int(fmm_batch_cap),
+        )
+    )
 
     out_nb = ffi.new("int32_t *")
     bids = np.empty(max_basins, dtype=np.int64)
@@ -104,11 +190,17 @@ def run_iqa(
     allow_experimental_non_atomic: bool = False,
     dm1_mo: np.ndarray | None = None,
     dm2_mo: np.ndarray | None = None,
+    n_core: int = 0,
     rdm_ordering: str = "chemist",
     eig_tol: float = 1e-12,
     tol_invariant: float = 1e-6,
     backend: str = "fmm",
     eps_fmm: float = 1e-7,
+    localize_mos: bool = True,
+    eps_screen: float = 1e-6,
+    max_memory_mb: int = 4096,
+    fmm_batch_cap: int = 32,
+    basin_groups: dict[int, int] | list[list[int]] | None = None,
     duffy_order: int = 6,
     nuclear_policy: str = "by_basin",
     atol: float = 1e-4,
@@ -124,6 +216,16 @@ def run_iqa(
 
         res = lr.run_iqa(wf, partition, method="hf" | "dft_pendas2016" | "rdm", ...)
         res = lr.run_iqa(system, basis, state, partition, ...)
+
+    Scaling controls:
+      - ``localize_mos``: built-in Löwdin Pipek-Mezey orthogonal localization of occupied MOs
+        (set ``False`` if you already pre-localized orbitals in PySCF or want canonical MOs).
+      - ``eps_screen``: energy-audited Young L1-L2 screening budget in Eh (``0.0`` disables).
+      - ``max_memory_mb`` / ``fmm_batch_cap``: FMM3D workspace budget and batch width ``nd``.
+      - ``basin_groups``: optional mapping ``{raw_basin_id: group_id}`` or list of basin-ID lists
+        to run exact fragment/group IQA (IQF) with reduced 2e cost.
+      - ``n_core`` (for ``method='rdm'``): number of doubly-occupied inactive orbitals when passing
+        compact active-space ``(n_act, n_act)`` / ``(n_act, n_act, n_act, n_act)`` RDMs.
     """
     wf_obj: Any = None
     if hasattr(wf_or_system, "system") and hasattr(wf_or_system, "basis"):
@@ -199,8 +301,20 @@ def run_iqa(
     state = st
     partition = part
 
+    ffi, lib = get_ffi_and_lib()
+    grouped = False
+    group_labels: list[str] | None = None
     try:
-        ffi, lib = get_ffi_and_lib()
+        check_status(
+            lib.librsbint_set_iqa_options(
+                1 if localize_mos else 0,
+                float(eps_screen),
+                int(max_memory_mb),
+                int(fmm_batch_cap),
+            )
+        )
+        grouped, group_labels = _configure_basin_groups(ffi, lib, basin_groups)
+
         natom = system.natom
         out_nb = ffi.new("int32_t *")
         out_all_nuc = ffi.new("int32_t *")
@@ -258,6 +372,12 @@ def run_iqa(
             )
             nb = min(int(out_nb[0]), max_basins)
             ginfo = active_grid.info()
+            perf = _fetch_last_perf(ffi, lib)
+            labels = (
+                group_labels[:nb]
+                if (grouped and group_labels is not None)
+                else partition.basin_labels(system, bids[:nb])
+            )
             return Results(
                 method="hf",
                 backend=backend,
@@ -296,10 +416,17 @@ def run_iqa(
                     "peak_rss_mb": float(scalars[11]),
                     "nq": float(ginfo["nq"]),
                     "ncells": float(ginfo["ncells"]),
+                    **perf,
                 },
-                metadata={"eps_fmm": float(eps_fmm), "duffy_order": int(duffy_order)},
+                metadata={
+                    "eps_fmm": float(eps_fmm),
+                    "duffy_order": int(duffy_order),
+                    "localize_mos": bool(localize_mos),
+                    "eps_screen": float(eps_screen),
+                    "grouped_fragments": bool(grouped),
+                },
                 partition_kind=partition.kind,
-                basin_labels=partition.basin_labels(system, bids[:nb]),
+                basin_labels=labels,
             )
 
         if method_key == "rdm":
@@ -325,47 +452,95 @@ def run_iqa(
             w_full_buf = np.zeros((max_basins, max_basins), dtype=np.float64)
             scalars18 = np.zeros(18, dtype=np.float64)
 
-            check_status(
-                lib.librsbint_run_rdm2_iqa(
-                    active_grid.handle,
-                    partition.handle,
-                    system.handle,
-                    basis.handle,
-                    state.handle,
-                    nmo,
-                    ffi.from_buffer("double *", d1),
-                    ffi.from_buffer("double *", d2),
-                    RDM_ORDER_MAP[rdm_ordering],
-                    float(eig_tol),
-                    float(tol_invariant),
-                    BACKEND_MAP[backend],
-                    float(eps_fmm),
-                    int(duffy_order),
-                    NUCLEAR_POLICY_MAP[nuclear_policy],
-                    int(max_basins),
-                    out_nb,
-                    out_all_nuc,
-                    out_rank,
-                    ffi.from_buffer("int64_t *", bids),
-                    ffi.from_buffer("int32_t *", nuc_map),
-                    ffi.from_buffer("double *", pa),
-                    ffi.from_buffer("double *", pb),
-                    ffi.from_buffer("double *", kt),
-                    ffi.from_buffer("double *", kl),
-                    ffi.from_buffer("double *", ven),
-                    ffi.from_buffer("double *", vnn),
-                    ffi.from_buffer("double *", j_buf),
-                    ffi.from_buffer("double *", w_xc_buf),
-                    ffi.from_buffer("double *", w_full_buf),
-                    ffi.from_buffer("double *", e_self),
-                    ffi.from_buffer("double *", v_cl),
-                    ffi.from_buffer("double *", v_xc),
-                    ffi.from_buffer("double *", e_inter),
-                    ffi.from_buffer("double *", scalars18),
+            if n_core > 0:
+                check_status(
+                    lib.librsbint_run_cas_rdm2_iqa(
+                        active_grid.handle,
+                        partition.handle,
+                        system.handle,
+                        basis.handle,
+                        state.handle,
+                        int(n_core),
+                        nmo,
+                        ffi.from_buffer("double *", d1),
+                        ffi.from_buffer("double *", d2),
+                        RDM_ORDER_MAP[rdm_ordering],
+                        float(eig_tol),
+                        float(tol_invariant),
+                        BACKEND_MAP[backend],
+                        float(eps_fmm),
+                        int(duffy_order),
+                        NUCLEAR_POLICY_MAP[nuclear_policy],
+                        int(max_basins),
+                        out_nb,
+                        out_all_nuc,
+                        out_rank,
+                        ffi.from_buffer("int64_t *", bids),
+                        ffi.from_buffer("int32_t *", nuc_map),
+                        ffi.from_buffer("double *", pa),
+                        ffi.from_buffer("double *", pb),
+                        ffi.from_buffer("double *", kt),
+                        ffi.from_buffer("double *", kl),
+                        ffi.from_buffer("double *", ven),
+                        ffi.from_buffer("double *", vnn),
+                        ffi.from_buffer("double *", j_buf),
+                        ffi.from_buffer("double *", w_xc_buf),
+                        ffi.from_buffer("double *", w_full_buf),
+                        ffi.from_buffer("double *", e_self),
+                        ffi.from_buffer("double *", v_cl),
+                        ffi.from_buffer("double *", v_xc),
+                        ffi.from_buffer("double *", e_inter),
+                        ffi.from_buffer("double *", scalars18),
+                    )
                 )
-            )
+            else:
+                check_status(
+                    lib.librsbint_run_rdm2_iqa(
+                        active_grid.handle,
+                        partition.handle,
+                        system.handle,
+                        basis.handle,
+                        state.handle,
+                        nmo,
+                        ffi.from_buffer("double *", d1),
+                        ffi.from_buffer("double *", d2),
+                        RDM_ORDER_MAP[rdm_ordering],
+                        float(eig_tol),
+                        float(tol_invariant),
+                        BACKEND_MAP[backend],
+                        float(eps_fmm),
+                        int(duffy_order),
+                        NUCLEAR_POLICY_MAP[nuclear_policy],
+                        int(max_basins),
+                        out_nb,
+                        out_all_nuc,
+                        out_rank,
+                        ffi.from_buffer("int64_t *", bids),
+                        ffi.from_buffer("int32_t *", nuc_map),
+                        ffi.from_buffer("double *", pa),
+                        ffi.from_buffer("double *", pb),
+                        ffi.from_buffer("double *", kt),
+                        ffi.from_buffer("double *", kl),
+                        ffi.from_buffer("double *", ven),
+                        ffi.from_buffer("double *", vnn),
+                        ffi.from_buffer("double *", j_buf),
+                        ffi.from_buffer("double *", w_xc_buf),
+                        ffi.from_buffer("double *", w_full_buf),
+                        ffi.from_buffer("double *", e_self),
+                        ffi.from_buffer("double *", v_cl),
+                        ffi.from_buffer("double *", v_xc),
+                        ffi.from_buffer("double *", e_inter),
+                        ffi.from_buffer("double *", scalars18),
+                    )
+                )
             nb = min(int(out_nb[0]), max_basins)
             ginfo = active_grid.info()
+            perf = _fetch_last_perf(ffi, lib)
+            labels = (
+                group_labels[:nb]
+                if (grouped and group_labels is not None)
+                else partition.basin_labels(system, bids[:nb])
+            )
             return Results(
                 method="rdm",
                 backend=backend,
@@ -412,16 +587,19 @@ def run_iqa(
                     "factor_rank": float(out_rank[0]),
                     "nq": float(ginfo["nq"]),
                     "ncells": float(ginfo["ncells"]),
+                    **perf,
                 },
                 metadata={
                     "rdm_ordering": rdm_ordering,
+                    "n_core": int(n_core),
                     "eig_tol": float(eig_tol),
                     "tol_invariant": float(tol_invariant),
                     "eps_fmm": float(eps_fmm),
                     "duffy_order": int(duffy_order),
+                    "grouped_fragments": bool(grouped),
                 },
                 partition_kind=partition.kind,
-                basin_labels=partition.basin_labels(system, bids[:nb]),
+                basin_labels=labels,
             )
 
         # DFT-IQA (Francisco et al., 2016)
@@ -477,8 +655,14 @@ def run_iqa(
         )
         nb = min(int(out_nb[0]), max_basins)
         ginfo = active_grid.info()
+        perf = _fetch_last_perf(ffi, lib)
         domain_status = (
             "validated_qtaim" if not allow_experimental_non_atomic else "experimental_non_atomic"
+        )
+        labels = (
+            group_labels[:nb]
+            if (grouped and group_labels is not None)
+            else partition.basin_labels(system, bids[:nb])
         )
         return Results(
             method="dft_pendas2016",
@@ -525,6 +709,7 @@ def run_iqa(
                 "n_guarded_basins": float(out_n_guarded[0]),
                 "nq": float(ginfo["nq"]),
                 "ncells": float(ginfo["ncells"]),
+                **perf,
             },
             metadata={
                 "partition_method": "Francisco2016",
@@ -533,10 +718,15 @@ def run_iqa(
                 "hyb_exx_frac": float(scalars[14]),
                 "eps_fmm": float(eps_fmm),
                 "duffy_order": int(duffy_order),
+                "localize_mos": bool(localize_mos),
+                "eps_screen": float(eps_screen),
+                "grouped_fragments": bool(grouped),
             },
             partition_kind=partition.kind,
-            basin_labels=partition.basin_labels(system, bids[:nb]),
+            basin_labels=labels,
         )
     finally:
+        if grouped:
+            lib.librsbint_set_basin_groups(0, ffi.NULL, ffi.NULL, 0)
         if owns_grid:
             active_grid.close()

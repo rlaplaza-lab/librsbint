@@ -143,6 +143,7 @@ set(LIBRSBINT_SOURCES
   src/electrostatics/fmm_adapter.f90
   src/pairdensity/pair_api.f90
   src/pairdensity/orbital_products.f90
+  src/pairdensity/localization.f90
   src/pairdensity/screening.f90
   src/pairdensity/hf_exchange.f90
   src/pairdensity/rdm.f90

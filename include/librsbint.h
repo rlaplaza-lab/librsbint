@@ -441,6 +441,65 @@ int32_t librsbint_basin_overlaps(
     double *volumes                   /* length max_basins: basin volume in bohr^3 */
 );
 
+/* Runtime scaling options, performance diagnostics, fragment grouping, and active-space CAS 2-RDM */
+int32_t librsbint_set_iqa_options(
+    int32_t localize_mos,             /* 1=enable built-in PM localization, 0=keep input MOs */
+    double eps_screen,                /* energy-audited pair screening budget (Eh; 0.0 => unscreened) */
+    int64_t max_memory_mb,            /* FMM3D workspace budget in MiB (e.g. 4096) */
+    int32_t fmm_batch_cap             /* max simultaneous FMM3D density vectors nd (e.g. 32) */
+);
+
+int32_t librsbint_get_last_perf(
+    double *timings_out,              /* length 8: [t_1e, t_coulomb, t_fmm, t_near, t_loc, t_exch, t_xc, t_tot] */
+    int64_t *counts_out               /* length 3: [n_fmm_calls, n_pairs_total, n_pairs_kept] */
+);
+
+int32_t librsbint_set_basin_groups(
+    int32_t n_raw,                    /* number of raw basin IDs; <=0 clears grouping */
+    const int64_t *raw_basin_ids,     /* sorted raw basin IDs */
+    const int32_t *raw_to_group,      /* 1-based group slot in 1..n_groups for each raw basin */
+    int32_t n_groups                  /* number of logical fragment groups; <=0 clears grouping */
+);
+
+int32_t librsbint_run_cas_rdm2_iqa(
+    librsbint_handle_t quad_handle,
+    librsbint_handle_t part_handle,
+    librsbint_handle_t sys_handle,
+    librsbint_handle_t basis_handle,
+    librsbint_handle_t state_handle,
+    int32_t n_core,
+    int32_t n_act,
+    const double *dm1_act,            /* (n_act, n_act) C-order spin-summed active 1-RDM */
+    const double *dm2_act,            /* (n_act, n_act, n_act, n_act) C-order spin-summed active 2-RDM */
+    int32_t ordering,                 /* 1=chemist, 2=physicist */
+    double eig_tol,
+    double tol_invariant,
+    int32_t backend,                  /* 0=direct, 1=fmm3d */
+    double eps_fmm,
+    int32_t duffy_order,
+    int32_t nuclear_policy,           /* 0=separate, 1=by_basin */
+    int32_t max_basins,
+    int32_t *out_nbasins,
+    int32_t *out_all_nuclei_assigned,
+    int32_t *out_factor_rank,
+    int64_t *basin_ids,
+    int32_t *nucleus_to_basin,
+    double *pop_alpha,
+    double *pop_beta,
+    double *kinetic_tau,
+    double *kinetic_lap,
+    double *v_en,
+    double *v_nn,
+    double *j_matrix,
+    double *w_xc_matrix,
+    double *w_full_matrix,
+    double *e_self,
+    double *v_cl,
+    double *v_xc,
+    double *e_inter,
+    double *scalars_out               /* length 18 */
+);
+
 #ifdef __cplusplus
 }
 #endif

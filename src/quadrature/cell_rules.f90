@@ -5,7 +5,7 @@ module librsbint_cell_rules
   use librsbint_cell,        only: octree_cell_t, CELL_STATE_INTERIOR, CELL_STATE_EXTERIOR, &
                                    CELL_STATE_BOUNDARY, CELL_STATE_AMBIGUOUS
   use librsbint_partition,   only: partition_t
-  use librsbint_classifier,  only: classify_point
+  use librsbint_classifier,  only: classify_points_cell_batch
   use librsbint_field_api,   only: field_t, field_eval_batch
   use librsbint_gauss_rules, only: box_tensor_rule
   implicit none
@@ -27,8 +27,7 @@ contains
     integer(i32),        intent(out) :: statuses(order*order*order)
     type(error_t),       intent(inout) :: err
 
-    integer(i32) :: q
-    real(dp) :: conf
+    real(dp) :: confs(order*order*order)
 
     if (cell%state == CELL_STATE_EXTERIOR) then
       npts = 0_i32
@@ -46,11 +45,9 @@ contains
       return
     end if
 
-    ! BOUNDARY or AMBIGUOUS cell: classify every quadrature point
-    do q = 1_i32, npts
-      call classify_point(part, pts(:, q), bids(q), conf, statuses(q), err)
-      if (.not. err%is_ok()) return
-    end do
+    ! BOUNDARY or AMBIGUOUS cell: classify all quadrature points in a single vectorized batch
+    call classify_points_cell_batch(part, pts(:, 1:npts), bids(1:npts), confs(1:npts), statuses(1:npts), err)
+    if (.not. err%is_ok()) return
     call err%clear()
   end subroutine eval_cell_points_classified
 

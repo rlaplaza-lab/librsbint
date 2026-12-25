@@ -25,6 +25,8 @@ librsbint_add_fortran_test(test_hf_exchange test_hf_exchange.f90)
 librsbint_add_fortran_test(test_dft_pendas2016 test_dft_pendas2016.f90)
 librsbint_add_fortran_test(test_rdm2 test_rdm2.f90)
 librsbint_add_fortran_test(test_screening_lowrank test_screening_lowrank.f90)
+librsbint_add_fortran_test(test_nearfield_graph test_nearfield_graph.f90)
+librsbint_add_fortran_test(test_localization test_localization.f90)
 
 if(HAVE_MPI AND MPIEXEC_EXECUTABLE)
   add_test(

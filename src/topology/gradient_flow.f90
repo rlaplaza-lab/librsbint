@@ -3,16 +3,15 @@ module librsbint_gradient_flow
   use librsbint_errors,    only: error_t
   use librsbint_labels,    only: CLASS_OK, CLASS_OUTSIDE, CLASS_AMBIGUOUS, CLASS_INVALID, &
                                  BASIN_OUTSIDE, BASIN_AMBIGUOUS, BASIN_INVALID
-  use librsbint_field_api, only: field_t, field_eval_point
+  use librsbint_field_api, only: field_t, field_eval_point, field_eval_batch
   use librsbint_partition, only: partition_t, PART_KIND_ELF
   implicit none
   private
 
-  public :: trace_gradient_ascent
+  public :: trace_gradient_ascent, trace_gradient_ascent_batch
 
 contains
 
-  ! Normalized steepest-ascent RHS: dr/ds = grad(F) / ||grad(F)||
   subroutine eval_unit_grad(fld, r, fval, ugrad, gnorm, err)
     type(field_t), intent(in)  :: fld
     real(dp),      intent(in)  :: r(3)
@@ -32,7 +31,31 @@ contains
     end if
   end subroutine eval_unit_grad
 
-  ! Adaptive Dormand-Prince RK45 (DOPRI5) steepest-ascent trajectory integrator
+  subroutine eval_unit_grad_batch(fld, pts, npts, fvals, ugrads, gnorms, err)
+    type(field_t), intent(in)  :: fld
+    integer(i32),  intent(in)  :: npts
+    real(dp),      intent(in)  :: pts(3, npts)
+    real(dp),      intent(out) :: fvals(npts), ugrads(3, npts), gnorms(npts)
+    type(error_t), intent(inout) :: err
+    real(dp) :: g(3, npts), gn
+    integer(i32) :: q
+
+    call field_eval_batch(fld, pts, fvals, grad=g, err=err)
+    if (.not. err%is_ok()) then
+      ugrads = 0.0_dp; gnorms = 0.0_dp; return
+    end if
+    do q = 1_i32, npts
+      gn = sqrt(g(1, q)**2 + g(2, q)**2 + g(3, q)**2)
+      gnorms(q) = gn
+      if (gn > 1.0e-30_dp) then
+        ugrads(:, q) = g(:, q) / gn
+      else
+        ugrads(:, q) = 0.0_dp
+      end if
+    end do
+  end subroutine eval_unit_grad_batch
+
+  ! Single-point steepest-ascent wrapper delegating to the unified RK45 batch engine
   subroutine trace_gradient_ascent(part, r0, basin_id, confidence, status, err, nsteps_out)
     type(partition_t), intent(in)  :: part
     real(dp),          intent(in)  :: r0(3)
@@ -42,7 +65,35 @@ contains
     type(error_t),     intent(inout) :: err
     integer(i32),      intent(out), optional :: nsteps_out
 
-    ! Dormand-Prince 5(4) coefficients
+    real(dp)     :: pts(3, 1), confs(1)
+    integer(i64) :: bids(1)
+    integer(i32) :: sts(1), nsteps(1)
+
+    pts(:, 1) = r0
+    if (present(nsteps_out)) then
+      call trace_gradient_ascent_batch(part, pts, 1_i32, bids, confs, sts, err, nsteps_out=nsteps)
+      nsteps_out = nsteps(1)
+    else
+      call trace_gradient_ascent_batch(part, pts, 1_i32, bids, confs, sts, err)
+    end if
+    basin_id   = bids(1)
+    confidence = confs(1)
+    status     = sts(1)
+  end subroutine trace_gradient_ascent
+
+  ! Vectorized batch Dormand-Prince RK45 steepest-ascent integrator for a spatially compact
+  ! batch of points (e.g. a cell 27-point stencil or p^3 quadrature nodes).
+  subroutine trace_gradient_ascent_batch(part, pts, npts, basin_ids, confidences, statuses, err, &
+                                         nsteps_out)
+    type(partition_t), intent(in)  :: part
+    integer(i32),      intent(in)  :: npts
+    real(dp),          intent(in)  :: pts(3, npts)
+    integer(i64),      intent(out) :: basin_ids(npts)
+    real(dp),          intent(out) :: confidences(npts)
+    integer(i32),      intent(out) :: statuses(npts)
+    type(error_t),     intent(inout) :: err
+    integer(i32),      intent(out), optional :: nsteps_out(npts)
+
     real(dp), parameter :: A21 = 1.0_dp / 5.0_dp
     real(dp), parameter :: A31 = 3.0_dp / 40.0_dp,       A32 = 9.0_dp / 40.0_dp
     real(dp), parameter :: A41 = 44.0_dp / 45.0_dp,      A42 = -56.0_dp / 15.0_dp,     A43 = 32.0_dp / 9.0_dp
@@ -56,151 +107,215 @@ contains
     real(dp), parameter :: E4  = 71.0_dp / 1920.0_dp,    E5  = -17253.0_dp / 339200.0_dp
     real(dp), parameter :: E6  = 22.0_dp / 525.0_dp,     E7  = -1.0_dp / 40.0_dp
 
-    real(dp) :: r(3), r_next(3), k1(3), k2(3), k3(3), k4(3), k5(3), k6(3), k7(3)
-    real(dp) :: f0, f_try, gn, gn_try, h, err_rk, tol_rk, dmin, dot_to_attr
-    real(dp) :: bmin_pad(3), bmax_pad(3), cap2, rcap
-    integer(i32) :: step, best_k, stall_cnt
+    real(dp) :: r(3, npts), k1(3, npts), f0(npts), gn(npts), h(npts)
+    real(dp) :: bmin_pad(3, npts), bmax_pad(3, npts)
+    integer(i32) :: stall_cnt(npts), act(npts), next_act(npts), n_act, n_next, ia, q, step, best_k
+    real(dp) :: rcap, cap2, tol_rk, dmin, dot_to_attr, err_rk, gnm, f_eu, gn_eu, k_eu(3)
+    real(dp), allocatable :: p_stage(:,:), v_stage(:), g_stage(:,:)
+    real(dp), allocatable :: k2(:,:), k3(:,:), k4(:,:), k5(:,:), k6(:,:), k7(:,:), r_next(:,:), f_try(:), gn_try(:)
 
-    basin_id   = BASIN_AMBIGUOUS
-    confidence = 0.0_dp
-    status     = CLASS_AMBIGUOUS
+    basin_ids   = BASIN_AMBIGUOUS
+    confidences = 0.0_dp
+    statuses    = CLASS_AMBIGUOUS
     if (present(nsteps_out)) nsteps_out = 0_i32
-
+    if (npts <= 0_i32) then
+      call err%clear(); return
+    end if
     if (.not. associated(part%field) .or. part%nbasins <= 0_i32) then
-      basin_id = BASIN_INVALID; status = CLASS_INVALID
+      basin_ids = BASIN_INVALID; statuses = CLASS_INVALID
       call err%clear(); return
     end if
 
-    r = r0
-    rcap = part%capture_radius
-    cap2 = rcap * rcap
-    bmin_pad = min(part%bbox_min, r0) - 4.0_dp
-    bmax_pad = max(part%bbox_max, r0) + 4.0_dp
-    tol_rk   = 1.0e-4_dp
-
-    ! Fast check if already inside an attractor capture ball
-    call eval_unit_grad(part%field, r, f0, k1, gn, err)
-    if (.not. err%is_ok()) return
-
-    if (f0 < part%min_field_val .and. gn < part%grad_tol) then
-      basin_id = BASIN_OUTSIDE; status = CLASS_OUTSIDE; confidence = 1.0_dp
-      call err%clear(); return
-    end if
-
-    call nearest_attractor(part, r, best_k, dmin)
-    if (dmin <= 0.5_dp * rcap) then
-      basin_id = part%basins(best_k)%id; status = CLASS_OK; confidence = 1.0_dp
-      call err%clear(); return
-    end if
-
-    h = min(part%step_max, max(part%step_min, 0.25_dp * dmin))
+    rcap   = part%capture_radius
+    cap2   = rcap * rcap
+    tol_rk = 1.0e-4_dp
+    r      = pts
     stall_cnt = 0_i32
 
-    do step = 1_i32, part%max_steps
-      if (present(nsteps_out)) nsteps_out = step
+    allocate(p_stage(3, npts), v_stage(npts), g_stage(3, npts), &
+             k2(3, npts), k3(3, npts), k4(3, npts), k5(3, npts), k6(3, npts), k7(3, npts), &
+             r_next(3, npts), f_try(npts), gn_try(npts))
 
-      ! Check domain exit
-      if (any(r < bmin_pad) .or. any(r > bmax_pad)) then
-        basin_id = BASIN_OUTSIDE; status = CLASS_OUTSIDE; confidence = 1.0_dp
-        call err%clear(); return
-      end if
+    call field_eval_batch(part%field, r, f0, grad=g_stage, err=err)
+    if (.not. err%is_ok()) then
+      deallocate(p_stage, v_stage, g_stage, k2, k3, k4, k5, k6, k7, r_next, f_try, gn_try)
+      return
+    end if
 
-      ! Check capture into attractor (verify approaching maximum, not stuck at saddle)
-      call nearest_attractor(part, r, best_k, dmin)
-      if (dmin * dmin <= cap2) then
-        dot_to_attr = dot_product(part%basins(best_k)%attractor_pos - r, k1)
-        if (dmin <= 0.35_dp * rcap .or. dot_to_attr > 0.2_dp * dmin) then
-          basin_id   = part%basins(best_k)%id
-          status     = CLASS_OK
-          confidence = 1.0_dp
-          call err%clear(); return
-        end if
-      end if
-
-      ! Zero gradient away from any attractor => saddle / separatrix => AMBIGUOUS,
-      ! EXCEPT on a saturated single-pair ELF plateau (ELF > 0.999 with tiny gradient
-      ! is never a separatrix — basin boundaries sit at ELF saddle minima well below 0.99)
-      if (part%kind == PART_KIND_ELF .and. f0 > 0.999_dp .and. gn < 1.0e-6_dp) then
-        call nearest_attractor(part, r, best_k, dmin)
-        basin_id = part%basins(best_k)%id; status = CLASS_OK; confidence = 0.9_dp
-        call err%clear(); return
-      end if
-
-      if (gn < part%grad_tol) then
-        if (f0 < part%min_field_val) then
-          basin_id = BASIN_OUTSIDE; status = CLASS_OUTSIDE; confidence = 0.5_dp
-        else if (part%kind == PART_KIND_ELF .and. f0 > 0.99_dp) then
-          call nearest_attractor(part, r, best_k, dmin)
-          basin_id = part%basins(best_k)%id; status = CLASS_OK; confidence = 0.9_dp
-        else
-          basin_id = BASIN_AMBIGUOUS; status = CLASS_AMBIGUOUS; confidence = 0.0_dp
-        end if
-        call err%clear(); return
-      end if
-
-      ! Cap step to avoid overshooting nearest attractor
-      h = min(h, part%step_max, max(part%step_min, 0.5_dp * dmin))
-
-      ! Dormand-Prince stages
-      call eval_unit_grad(part%field, r + h * A21 * k1, f_try, k2, gn_try, err)
-      call eval_unit_grad(part%field, r + h * (A31*k1 + A32*k2), f_try, k3, gn_try, err)
-      call eval_unit_grad(part%field, r + h * (A41*k1 + A42*k2 + A43*k3), f_try, k4, gn_try, err)
-      call eval_unit_grad(part%field, r + h * (A51*k1 + A52*k2 + A53*k3 + A54*k4), f_try, k5, gn_try, err)
-      call eval_unit_grad(part%field, r + h * (A61*k1 + A62*k2 + A63*k3 + A64*k4 + A65*k5), f_try, k6, gn_try, err)
-
-      r_next = r + h * (B1*k1 + B3*k3 + B4*k4 + B5*k5 + B6*k6)
-      call eval_unit_grad(part%field, r_next, f_try, k7, gn_try, err)
-      if (.not. err%is_ok()) return
-
-      err_rk = h * sqrt(sum((E1*k1 + E3*k3 + E4*k4 + E5*k5 + E6*k6 + E7*k7)**2))
-
-      ! Accept step only if RK error is controlled and field does not drop significantly
-      if ((err_rk <= tol_rk .and. f_try >= f0 - 1.0e-12_dp * max(1.0_dp, abs(f0))) .or. h <= part%step_min) then
-        if (f_try < f0 - 1.0e-10_dp * max(1.0_dp, abs(f0))) then
-          ! Downhill even at step_min -> fallback tiny Euler step along k1
-          r_next = r + part%step_min * k1
-          call eval_unit_grad(part%field, r_next, f_try, k7, gn_try, err)
-          if (f_try <= f0) then
-            stall_cnt = stall_cnt + 1_i32
-            if (stall_cnt >= 5_i32) then
-              ! Re-check proximity to any attractor before marking ambiguous
-              call nearest_attractor(part, r, best_k, dmin)
-              if (dmin <= 1.5_dp * rcap) then
-                basin_id = part%basins(best_k)%id; status = CLASS_OK; confidence = 0.8_dp
-              else
-                basin_id = BASIN_AMBIGUOUS; status = CLASS_AMBIGUOUS; confidence = 0.0_dp
-              end if
-              call err%clear(); return
-            end if
-          else
-            stall_cnt = 0_i32
-          end if
-        else
-          stall_cnt = 0_i32
-        end if
-
-        r  = r_next
-        f0 = f_try
-        k1 = k7
-        gn = gn_try
-
-        ! Step growth controller
-        if (err_rk < 0.1_dp * tol_rk) then
-          h = min(part%step_max, h * 1.5_dp)
-        else
-          h = min(part%step_max, h * max(0.5_dp, min(1.5_dp, 0.9_dp * (tol_rk / max(err_rk, 1.0e-30_dp))**0.2_dp)))
-        end if
+    n_act = 0_i32
+    do q = 1_i32, npts
+      bmin_pad(:, q) = min(part%bbox_min, pts(:, q)) - 4.0_dp
+      bmax_pad(:, q) = max(part%bbox_max, pts(:, q)) + 4.0_dp
+      gnm = sqrt(g_stage(1, q)**2 + g_stage(2, q)**2 + g_stage(3, q)**2)
+      gn(q) = gnm
+      if (gnm > 1.0e-30_dp) then
+        k1(:, q) = g_stage(:, q) / gnm
       else
-        h = max(part%step_min, h * max(0.2_dp, min(0.5_dp, 0.9_dp * (tol_rk / max(err_rk, 1.0e-30_dp))**0.25_dp)))
+        k1(:, q) = 0.0_dp
       end if
+
+      if (f0(q) < part%min_field_val .and. gn(q) < part%grad_tol) then
+        basin_ids(q) = BASIN_OUTSIDE; statuses(q) = CLASS_OUTSIDE; confidences(q) = 1.0_dp
+        cycle
+      end if
+      call nearest_attractor(part, r(:, q), best_k, dmin)
+      if (dmin <= 0.5_dp * rcap) then
+        basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 1.0_dp
+        cycle
+      end if
+      h(q) = min(part%step_max, max(part%step_min, 0.25_dp * dmin))
+      n_act = n_act + 1_i32
+      act(n_act) = q
     end do
 
-    ! Max steps reached without capture => AMBIGUOUS
-    basin_id   = BASIN_AMBIGUOUS
-    status     = CLASS_AMBIGUOUS
-    confidence = 0.0_dp
-    call err%clear()
-  end subroutine trace_gradient_ascent
+    do step = 1_i32, part%max_steps
+      if (n_act == 0_i32) exit
+
+      n_next = 0_i32
+      do ia = 1_i32, n_act
+        q = act(ia)
+        if (present(nsteps_out)) nsteps_out(q) = step
+        if (any(r(:, q) < bmin_pad(:, q)) .or. any(r(:, q) > bmax_pad(:, q))) then
+          basin_ids(q) = BASIN_OUTSIDE; statuses(q) = CLASS_OUTSIDE; confidences(q) = 1.0_dp
+          cycle
+        end if
+
+        call nearest_attractor(part, r(:, q), best_k, dmin)
+        if (dmin * dmin <= cap2) then
+          dot_to_attr = dot_product(part%basins(best_k)%attractor_pos - r(:, q), k1(:, q))
+          if (dmin <= 0.35_dp * rcap .or. dot_to_attr > 0.2_dp * dmin) then
+            basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 1.0_dp
+            cycle
+          end if
+        end if
+
+        if (part%kind == PART_KIND_ELF .and. f0(q) > 0.999_dp .and. gn(q) < 1.0e-6_dp) then
+          basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 0.9_dp
+          cycle
+        end if
+
+        if (gn(q) < part%grad_tol) then
+          if (f0(q) < part%min_field_val) then
+            basin_ids(q) = BASIN_OUTSIDE; statuses(q) = CLASS_OUTSIDE; confidences(q) = 0.5_dp
+          else if (part%kind == PART_KIND_ELF .and. f0(q) > 0.99_dp) then
+            basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 0.9_dp
+          else
+            basin_ids(q) = BASIN_AMBIGUOUS; statuses(q) = CLASS_AMBIGUOUS; confidences(q) = 0.0_dp
+          end if
+          cycle
+        end if
+
+        h(q) = min(h(q), part%step_max, max(part%step_min, 0.5_dp * dmin))
+        n_next = n_next + 1_i32
+        next_act(n_next) = q
+      end do
+      n_act = n_next
+      if (n_act == 0_i32) exit
+      act(1:n_act) = next_act(1:n_act)
+
+      do ia = 1_i32, n_act
+        q = act(ia)
+        p_stage(:, ia) = r(:, q) + h(q) * A21 * k1(:, q)
+      end do
+      call eval_unit_grad_batch(part%field, p_stage(:, 1:n_act), n_act, v_stage(1:n_act), k2(:, 1:n_act), gn_try(1:n_act), err)
+      if (.not. err%is_ok()) exit
+
+      do ia = 1_i32, n_act
+        q = act(ia)
+        p_stage(:, ia) = r(:, q) + h(q) * (A31 * k1(:, q) + A32 * k2(:, ia))
+      end do
+      call eval_unit_grad_batch(part%field, p_stage(:, 1:n_act), n_act, v_stage(1:n_act), k3(:, 1:n_act), gn_try(1:n_act), err)
+      if (.not. err%is_ok()) exit
+
+      do ia = 1_i32, n_act
+        q = act(ia)
+        p_stage(:, ia) = r(:, q) + h(q) * (A41 * k1(:, q) + A42 * k2(:, ia) + A43 * k3(:, ia))
+      end do
+      call eval_unit_grad_batch(part%field, p_stage(:, 1:n_act), n_act, v_stage(1:n_act), k4(:, 1:n_act), gn_try(1:n_act), err)
+      if (.not. err%is_ok()) exit
+
+      do ia = 1_i32, n_act
+        q = act(ia)
+        p_stage(:, ia) = r(:, q) + h(q) * (A51 * k1(:, q) + A52 * k2(:, ia) + A53 * k3(:, ia) + A54 * k4(:, ia))
+      end do
+      call eval_unit_grad_batch(part%field, p_stage(:, 1:n_act), n_act, v_stage(1:n_act), k5(:, 1:n_act), gn_try(1:n_act), err)
+      if (.not. err%is_ok()) exit
+
+      do ia = 1_i32, n_act
+        q = act(ia)
+        p_stage(:, ia) = r(:, q) + h(q) * (A61 * k1(:, q) + A62 * k2(:, ia) + A63 * k3(:, ia) + &
+                                           A64 * k4(:, ia) + A65 * k5(:, ia))
+      end do
+      call eval_unit_grad_batch(part%field, p_stage(:, 1:n_act), n_act, v_stage(1:n_act), k6(:, 1:n_act), gn_try(1:n_act), err)
+      if (.not. err%is_ok()) exit
+
+      do ia = 1_i32, n_act
+        q = act(ia)
+        r_next(:, ia) = r(:, q) + h(q) * (B1 * k1(:, q) + B3 * k3(:, ia) + B4 * k4(:, ia) + &
+                                          B5 * k5(:, ia) + B6 * k6(:, ia))
+      end do
+      call eval_unit_grad_batch(part%field, r_next(:, 1:n_act), n_act, f_try(1:n_act), k7(:, 1:n_act), gn_try(1:n_act), err)
+      if (.not. err%is_ok()) exit
+
+      n_next = 0_i32
+      do ia = 1_i32, n_act
+        q = act(ia)
+        err_rk = h(q) * sqrt(sum((E1 * k1(:, q) + E3 * k3(:, ia) + E4 * k4(:, ia) + &
+                                  E5 * k5(:, ia) + E6 * k6(:, ia) + E7 * k7(:, ia))**2))
+        if ((err_rk <= tol_rk .and. f_try(ia) >= f0(q) - 1.0e-12_dp * max(1.0_dp, abs(f0(q)))) .or. &
+            h(q) <= part%step_min) then
+          if (f_try(ia) < f0(q) - 1.0e-10_dp * max(1.0_dp, abs(f0(q)))) then
+            r_next(:, ia) = r(:, q) + part%step_min * k1(:, q)
+            call eval_unit_grad(part%field, r_next(:, ia), f_eu, k_eu, gn_eu, err)
+            if (.not. err%is_ok()) exit
+            f_try(ia)  = f_eu
+            k7(:, ia)  = k_eu
+            gn_try(ia) = gn_eu
+            if (f_try(ia) <= f0(q)) then
+              stall_cnt(q) = stall_cnt(q) + 1_i32
+              if (stall_cnt(q) >= 5_i32) then
+                call nearest_attractor(part, r(:, q), best_k, dmin)
+                if (dmin <= 1.5_dp * rcap) then
+                  basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 0.8_dp
+                else
+                  basin_ids(q) = BASIN_AMBIGUOUS; statuses(q) = CLASS_AMBIGUOUS; confidences(q) = 0.0_dp
+                end if
+                cycle
+              end if
+            else
+              stall_cnt(q) = 0_i32
+            end if
+          else
+            stall_cnt(q) = 0_i32
+          end if
+
+          r(:, q)  = r_next(:, ia)
+          f0(q)    = f_try(ia)
+          k1(:, q) = k7(:, ia)
+          gn(q)    = gn_try(ia)
+
+          if (err_rk < 0.1_dp * tol_rk) then
+            h(q) = min(part%step_max, h(q) * 1.5_dp)
+          else
+            h(q) = min(part%step_max, h(q) * max(0.5_dp, min(1.5_dp, &
+                       0.9_dp * (tol_rk / max(err_rk, 1.0e-30_dp))**0.2_dp)))
+          end if
+        else
+          h(q) = max(part%step_min, h(q) * max(0.2_dp, min(0.5_dp, &
+                     0.9_dp * (tol_rk / max(err_rk, 1.0e-30_dp))**0.25_dp)))
+        end if
+
+        n_next = n_next + 1_i32
+        next_act(n_next) = q
+      end do
+      if (.not. err%is_ok()) exit
+      n_act = n_next
+      act(1:n_act) = next_act(1:n_act)
+    end do
+
+    deallocate(p_stage, v_stage, g_stage, k2, k3, k4, k5, k6, k7, r_next, f_try, gn_try)
+    if (err%is_ok()) call err%clear()
+  end subroutine trace_gradient_ascent_batch
 
   pure subroutine nearest_attractor(part, r, best_k, dmin)
     type(partition_t), intent(in)  :: part

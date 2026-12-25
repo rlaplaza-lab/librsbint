@@ -329,6 +329,7 @@ jobs:
             tests/reference/test_hf_iqa_pyscf.py \
             tests/reference/test_dft_pendas2016_pyscf.py \
             tests/reference/test_correlated_iqa_pyscf.py \
+            tests/reference/test_scaling_features_pyscf.py \
             tests/reference/test_wavefunction_adapters.py \
             -k "not LiH" -q
 

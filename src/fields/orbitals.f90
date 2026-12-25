@@ -13,6 +13,9 @@ module librsbint_orbitals
     logical      :: is_restricted = .true.
     logical      :: is_complex    = .false.
     logical      :: has_mo        = .false.
+    logical      :: mo_matches_dm = .false.
+    integer(i32) :: n_occ_alpha   = 0_i32
+    integer(i32) :: n_occ_beta    = 0_i32
     character(len=64) :: method        = "unknown"
     character(len=64) :: functional_id = ""
     real(dp), allocatable :: overlap(:,:)       ! (nao, nao)
@@ -22,6 +25,8 @@ module librsbint_orbitals
     real(dp), allocatable :: mo_coeff_beta(:,:) ! (nao, nmo)
     real(dp), allocatable :: mo_occ_alpha(:)    ! (nmo)
     real(dp), allocatable :: mo_occ_beta(:)     ! (nmo)
+    real(dp), allocatable :: c_occ_alpha(:,:)   ! (nao, n_occ_alpha), scaled by sqrt(occ)
+    real(dp), allocatable :: c_occ_beta(:,:)    ! (nao, n_occ_beta),  scaled by sqrt(occ)
   end type electronic_state_t
 
   interface
@@ -35,7 +40,7 @@ module librsbint_orbitals
     end subroutine dgemm
   end interface
 
-  public :: state_build, eval_mo_batch
+  public :: state_build, state_cache_occ_mos, eval_mo_batch
 
 contains
 
@@ -158,10 +163,82 @@ contains
         state%mo_coeff_beta = mo_coeff_alpha
         state%mo_occ_beta   = mo_occ_alpha
       end if
+      call state_cache_occ_mos(state)
     end if
 
     call err%clear()
   end subroutine state_build
+
+  ! Build sqrt(occ)-scaled occupied MO factors c_occ_alpha / c_occ_beta and verify whether
+  ! C_occ * C_occ^T reproduces dm_alpha / dm_beta to < 1e-9 (enabling fast O(n_act * n_occ) density eval).
+  subroutine state_cache_occ_mos(state)
+    type(electronic_state_t), intent(inout) :: state
+    integer(i32) :: nao, nmo, i, na, nb
+    real(dp), allocatable :: dm_chk(:,:)
+    real(dp) :: err_a, err_b
+    logical :: ok_a, ok_b
+
+    state%mo_matches_dm = .false.
+    state%n_occ_alpha   = 0_i32
+    state%n_occ_beta    = 0_i32
+    if (allocated(state%c_occ_alpha)) deallocate(state%c_occ_alpha)
+    if (allocated(state%c_occ_beta))  deallocate(state%c_occ_beta)
+
+    if (.not. state%has_mo .or. state%nmo <= 0_i32 .or. state%nao <= 0_i32) return
+    nao = state%nao
+    nmo = state%nmo
+
+    if (any(state%mo_occ_alpha < -1.0e-12_dp) .or. any(state%mo_occ_beta < -1.0e-12_dp)) return
+
+    na = count(state%mo_occ_alpha > 1.0e-12_dp)
+    nb = count(state%mo_occ_beta  > 1.0e-12_dp)
+    state%n_occ_alpha = na
+    state%n_occ_beta  = nb
+
+    allocate(state%c_occ_alpha(nao, max(1_i32, na)), state%c_occ_beta(nao, max(1_i32, nb)))
+    state%c_occ_alpha = 0.0_dp
+    state%c_occ_beta  = 0.0_dp
+
+    na = 0_i32
+    do i = 1_i32, nmo
+      if (state%mo_occ_alpha(i) > 1.0e-12_dp) then
+        na = na + 1_i32
+        state%c_occ_alpha(:, na) = sqrt(state%mo_occ_alpha(i)) * state%mo_coeff_alpha(:, i)
+      end if
+    end do
+
+    nb = 0_i32
+    do i = 1_i32, nmo
+      if (state%mo_occ_beta(i) > 1.0e-12_dp) then
+        nb = nb + 1_i32
+        state%c_occ_beta(:, nb) = sqrt(state%mo_occ_beta(i)) * state%mo_coeff_beta(:, i)
+      end if
+    end do
+
+    allocate(dm_chk(nao, nao))
+    dm_chk = 0.0_dp
+    if (state%n_occ_alpha > 0_i32) then
+      call dgemm('N', 'T', int(nao), int(nao), int(state%n_occ_alpha), 1.0_dp, &
+                 state%c_occ_alpha, int(nao), state%c_occ_alpha, int(nao), 0.0_dp, dm_chk, int(nao))
+    end if
+    err_a = maxval(abs(dm_chk - state%dm_alpha))
+    ok_a  = (err_a < 1.0e-8_dp)
+
+    if (state%is_restricted) then
+      ok_b = ok_a
+    else
+      dm_chk = 0.0_dp
+      if (state%n_occ_beta > 0_i32) then
+        call dgemm('N', 'T', int(nao), int(nao), int(state%n_occ_beta), 1.0_dp, &
+                   state%c_occ_beta, int(nao), state%c_occ_beta, int(nao), 0.0_dp, dm_chk, int(nao))
+      end if
+      err_b = maxval(abs(dm_chk - state%dm_beta))
+      ok_b  = (err_b < 1.0e-8_dp)
+    end if
+    deallocate(dm_chk)
+
+    state%mo_matches_dm = (ok_a .and. ok_b)
+  end subroutine state_cache_occ_mos
 
   ! Evaluate MO values at batch of points: mo_val(nmo, npts) = C^T * ao_val(nao, npts)
   subroutine eval_mo_batch(state, ao_val, spin, mo_val)

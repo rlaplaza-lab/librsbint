@@ -90,7 +90,8 @@ contains
   end function find_slot
 
   subroutine assemble_hf_iqa(res1e, part, natom, nuc_charges, nuc_coords, &
-                             j_mat, x_mat, loc_idx, deloc_mat, nuclear_policy, out_iqa, err)
+                             j_mat, x_mat, loc_idx, deloc_mat, nuclear_policy, out_iqa, err, &
+                             raw_basin_ids_in, raw_to_group_in)
     type(one_electron_results_t), intent(in)  :: res1e
     type(partition_t),            intent(in)  :: part
     integer(i32),                 intent(in)  :: natom, nuclear_policy
@@ -98,10 +99,13 @@ contains
     real(dp),                     intent(in)  :: j_mat(:,:), x_mat(:,:), loc_idx(:), deloc_mat(:,:)
     type(iqa_results_t),          intent(out) :: out_iqa
     type(error_t),                intent(inout) :: err
+    integer(i64),                 intent(in), optional :: raw_basin_ids_in(:)
+    integer(i32),                 intent(in), optional :: raw_to_group_in(:)
 
-    integer(i32) :: nb, a, b, k, l, st_k, slot_k, ba, bb
+    integer(i32) :: nb, nb_raw, a, b, k, l, st_k, slot_k, raw_slot, ba, bb
     integer(i64) :: bid_k
     real(dp) :: conf_k, r_kl
+    logical :: use_groups
 
     nb = res1e%nbasins
     out_iqa%nbasins        = nb
@@ -172,6 +176,10 @@ contains
     out_iqa%v_xc    = 0.0_dp
     out_iqa%e_inter = 0.0_dp
 
+    use_groups = present(raw_basin_ids_in) .and. present(raw_to_group_in)
+    nb_raw = 0_i32
+    if (use_groups) nb_raw = size(raw_basin_ids_in, kind=i32)
+
     if (nuclear_policy == NUC_POLICY_BY_BASIN .and. nb > 0_i32) then
       out_iqa%all_nuclei_assigned = .true.
       do k = 1_i32, natom
@@ -179,13 +187,23 @@ contains
         if (.not. err%is_ok()) return
         slot_k = 0_i32
         if (st_k == CLASS_OK .and. bid_k > 0_i64) then
-          slot_k = find_slot(out_iqa%basin_ids, nb, bid_k)
+          if (use_groups) then
+            raw_slot = find_slot(raw_basin_ids_in, nb_raw, bid_k)
+            if (raw_slot > 0_i32) slot_k = raw_to_group_in(raw_slot)
+          else
+            slot_k = find_slot(out_iqa%basin_ids, nb, bid_k)
+          end if
         end if
         ! Fallback for Gaussian-shifted QTAIM attractors: check nearest nuclear-tagged attractor
         if (slot_k == 0_i32 .and. allocated(part%basins)) then
           do a = 1_i32, part%nbasins
             if (part%basins(a)%is_nuclear .and. part%basins(a)%nucleus_idx == k) then
-              slot_k = find_slot(out_iqa%basin_ids, nb, part%basins(a)%id)
+              if (use_groups) then
+                raw_slot = find_slot(raw_basin_ids_in, nb_raw, part%basins(a)%id)
+                if (raw_slot > 0_i32) slot_k = raw_to_group_in(raw_slot)
+              else
+                slot_k = find_slot(out_iqa%basin_ids, nb, part%basins(a)%id)
+              end if
               exit
             end if
           end do
@@ -247,7 +265,8 @@ contains
   end subroutine assemble_hf_iqa
 
   subroutine assemble_dft_iqa(res1e, part, natom, nuc_charges, nuc_coords, &
-                              j_mat, x_ks, dft_xc, loc_idx, deloc_mat, nuclear_policy, out_iqa, err)
+                              j_mat, x_ks, dft_xc, loc_idx, deloc_mat, nuclear_policy, out_iqa, err, &
+                              raw_basin_ids_in, raw_to_group_in)
     type(one_electron_results_t), intent(in)  :: res1e
     type(partition_t),            intent(in)  :: part
     integer(i32),                 intent(in)  :: natom, nuclear_policy
@@ -256,12 +275,15 @@ contains
     type(dft_iqa_xc_t),           intent(in)  :: dft_xc
     type(iqa_results_t),          intent(out) :: out_iqa
     type(error_t),                intent(inout) :: err
+    integer(i64),                 intent(in), optional :: raw_basin_ids_in(:)
+    integer(i32),                 intent(in), optional :: raw_to_group_in(:)
 
     integer(i32) :: nb, a, b, k, l, ba, bb
 
     ! First assemble 1e + classical Coulomb + nuclear mapping via HF helper
     call assemble_hf_iqa(res1e, part, natom, nuc_charges, nuc_coords, &
-                         j_mat, x_ks, loc_idx, deloc_mat, nuclear_policy, out_iqa, err)
+                         j_mat, x_ks, loc_idx, deloc_mat, nuclear_policy, out_iqa, err, &
+                         raw_basin_ids_in=raw_basin_ids_in, raw_to_group_in=raw_to_group_in)
     if (.not. err%is_ok()) return
 
     nb = out_iqa%nbasins
@@ -322,7 +344,8 @@ contains
   ! Assemble correlated 2-RDM IQA given raw classical J_AB and correlated XC pair matrix W_xc(A,B).
   ! Raw ordered full pair matrix W_AB = J_AB + W_xc(A,B); E_ee = 0.5 * sum_{A,B} W_AB.
   subroutine assemble_rdm2_iqa(res1e, part, natom, nuc_charges, nuc_coords, &
-                               j_mat, w_xc, nuclear_policy, out_iqa, err)
+                               j_mat, w_xc, nuclear_policy, out_iqa, err, &
+                               raw_basin_ids_in, raw_to_group_in)
     type(one_electron_results_t), intent(in)  :: res1e
     type(partition_t),            intent(in)  :: part
     integer(i32),                 intent(in)  :: natom, nuclear_policy
@@ -330,6 +353,8 @@ contains
     real(dp),                     intent(in)  :: j_mat(:,:), w_xc(:,:)
     type(iqa_results_t),          intent(out) :: out_iqa
     type(error_t),                intent(inout) :: err
+    integer(i64),                 intent(in), optional :: raw_basin_ids_in(:)
+    integer(i32),                 intent(in), optional :: raw_to_group_in(:)
 
     real(dp), allocatable :: zero_loc(:), zero_deloc(:,:)
     integer(i32) :: nb
@@ -343,7 +368,8 @@ contains
     !   V_xc(A,B) = W_xc(A,B)  (A /= B)
     !   E_total   = T + V_en + 0.5*sum(J) + 0.5*sum(W_xc) + V_nn = T + V_en + E_ee + V_nn
     call assemble_hf_iqa(res1e, part, natom, nuc_charges, nuc_coords, &
-                         j_mat, w_xc, zero_loc, zero_deloc, nuclear_policy, out_iqa, err)
+                         j_mat, w_xc, zero_loc, zero_deloc, nuclear_policy, out_iqa, err, &
+                         raw_basin_ids_in=raw_basin_ids_in, raw_to_group_in=raw_to_group_in)
     deallocate(zero_loc, zero_deloc)
     if (.not. err%is_ok()) return
 

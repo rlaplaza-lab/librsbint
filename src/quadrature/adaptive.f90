@@ -142,8 +142,10 @@ contains
               end if
             end if
           end do
-          ! Only split the full symmetry tier when it fits within k_cap (never partial-split an octant)
-          if (n_to_split > 0_i32 .and. n_to_split <= k_cap) then
+          ! Only split the full symmetry tier when it fits within k_cap and <= 40% of max_points
+          if (n_to_split > 0_i32 .and. n_to_split <= k_cap .and. &
+              nq_est + int(7_i64 * int(n_to_split, i64) * int(rord * rord * rord, i64), i64) <= &
+              max(nq_est, int(0.40_dp * real(pmax, dp), i64) + int(n_active, i64) * int(rord * rord * rord, i64))) then
             call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
                                     nuc_h_targets=nuc_h_targets, &
                                     max_level_cap=dmax, drop_exterior=drop_ext)

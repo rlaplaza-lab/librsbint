@@ -14,6 +14,8 @@ module librsbint_one_electron
   use librsbint_gauss_rules, only: gauss_legendre_01, box_duffy_point_rule
   use librsbint_adaptive,    only: quadrature_t
   use librsbint_omp_utils,   only: omp_max_threads_safe, omp_thread_num_safe
+  use librsbint_mpi_context, only: mpi_context_t, mpi_allreduce_sum_1d_dp, &
+                                   mpi_allreduce_sum_2d_dp, mpi_allreduce_sum_scalar_dp
   implicit none
   private
 
@@ -38,7 +40,7 @@ module librsbint_one_electron
     real(dp) :: total_v_en            = 0.0_dp
   end type one_electron_results_t
 
-  public :: select_molecular_domain, audit_domain_tail
+  public :: select_molecular_domain, audit_domain_tail, collect_unique_basins
   public :: integrate_scalar_over_quad, integrate_one_electron
 
 contains
@@ -242,7 +244,8 @@ contains
   ! Single-traversal 1e integration for populations, kinetic (tau & Laplacian gauge),
   ! dipoles, and singularity-corrected electron-nuclear attraction V_en(A, K)
   subroutine integrate_one_electron(quad, part, basis, state, natom, nuc_charges, nuc_coords, &
-                                    res, err, duffy_order)
+                                    res, err, duffy_order, raw_basin_ids_in, raw_to_group_in, &
+                                    n_groups_in, mpi_ctx)
     type(quadrature_t),       intent(in)  :: quad
     type(partition_t),        intent(in)  :: part
     type(gaussian_basis_t),   intent(in)  :: basis
@@ -252,8 +255,12 @@ contains
     type(one_electron_results_t), intent(out) :: res
     type(error_t),            intent(inout) :: err
     integer(i32),             intent(in), optional :: duffy_order
+    integer(i64),             intent(in), optional :: raw_basin_ids_in(:)
+    integer(i32),             intent(in), optional :: raw_to_group_in(:), n_groups_in
+    type(mpi_context_t),      intent(in), optional :: mpi_ctx
 
-    integer(i32) :: nb, nt, tid, ic, k, q_loc, npts_c, slot, dord, n_duffy, st_d
+    integer(i32) :: nb, nb_raw, nt, tid, ic, k, q_loc, npts_c, slot, dord, n_duffy, st_d
+    integer(i32) :: rank, nprocs, raw_slot
     integer(i64) :: q0, q1, bid_d
     real(dp) :: w_q, rho_tot, tau_tot, lap_tot, k_tot, dist, r_cut, conf_d
     real(dp), allocatable :: pa_tl(:,:), pb_tl(:,:), kt_tl(:,:), kl_tl(:,:), dip_tl(:,:,:)
@@ -261,14 +268,48 @@ contains
     real(dp), allocatable :: ven_tl(:,:,:), unass_tl(:)
     real(dp), allocatable :: ra(:), rb(:), ta(:), tb(:), la(:), lb(:)
     real(dp), allocatable :: dpts(:,:), dwts(:), dra(:), drb(:)
-    logical :: near_nuc, any_err
+    integer(i64), allocatable :: lookup_ids(:)
+    integer(i32), allocatable :: lookup_map(:)
+    logical :: near_nuc, any_err, use_groups
     type(error_t) :: local_err
+    real(dp) :: unass_glob
 
     dord = 6_i32; if (present(duffy_order)) dord = duffy_order
 
-    call collect_unique_basins(quad, res%basin_ids, nb)
+    use_groups = present(raw_basin_ids_in) .and. present(raw_to_group_in) .and. present(n_groups_in)
+    if (use_groups) then
+      nb_raw = size(raw_basin_ids_in, kind=i32)
+      nb     = n_groups_in
+      allocate(res%basin_ids(max(1_i32, nb)), lookup_ids(max(1_i32, nb_raw)), lookup_map(max(1_i32, nb_raw)))
+      do k = 1_i32, nb
+        res%basin_ids(k) = int(k, i64)
+      end do
+      if (nb_raw > 0_i32) then
+        lookup_ids(1:nb_raw) = raw_basin_ids_in(1:nb_raw)
+        lookup_map(1:nb_raw) = raw_to_group_in(1:nb_raw)
+      end if
+    else
+      call collect_unique_basins(quad, res%basin_ids, nb)
+      nb_raw = nb
+      allocate(lookup_ids(max(1_i32, nb)), lookup_map(max(1_i32, nb)))
+      if (nb > 0_i32) then
+        lookup_ids(1:nb) = res%basin_ids(1:nb)
+        do k = 1_i32, nb
+          lookup_map(k) = k
+        end do
+      end if
+    end if
     res%nbasins = nb
     res%natom   = natom
+
+    rank   = 0_i32
+    nprocs = 1_i32
+    if (present(mpi_ctx)) then
+      if (mpi_ctx%enabled .and. mpi_ctx%nprocs > 1_i32) then
+        rank   = mpi_ctx%rank
+        nprocs = mpi_ctx%nprocs
+      end if
+    end if
 
     allocate(res%pop_alpha(max(1_i32, nb)), res%pop_beta(max(1_i32, nb)), &
              res%populations(max(1_i32, nb)), res%kinetic_tau(max(1_i32, nb)), &
@@ -283,6 +324,7 @@ contains
     res%unassigned_electrons = 0.0_dp
 
     if (quad%ncells <= 0_i32 .or. nb == 0_i32) then
+      deallocate(lookup_ids, lookup_map)
       call audit_domain_tail(basis, state, quad%root_min, quad%root_side, res%tail_electrons)
       call err%clear(); return
     end if
@@ -296,16 +338,17 @@ contains
     any_err = .false.
 
     !$omp parallel default(none) &
-    !$omp shared(quad, part, basis, state, natom, nuc_charges, nuc_coords, nb, dord, &
-    !$omp        res, pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, vol_tl, bvol_tl, ven_tl, unass_tl, any_err) &
-    !$omp private(tid, ic, q0, q1, npts_c, ra, rb, ta, tb, la, lb, q_loc, slot, w_q, &
+    !$omp shared(quad, part, basis, state, natom, nuc_charges, nuc_coords, nb, nb_raw, dord, &
+    !$omp        lookup_ids, lookup_map, rank, nprocs, &
+    !$omp        pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, vol_tl, bvol_tl, ven_tl, unass_tl, any_err) &
+    !$omp private(tid, ic, q0, q1, npts_c, ra, rb, ta, tb, la, lb, q_loc, raw_slot, slot, w_q, &
     !$omp         rho_tot, tau_tot, lap_tot, k_tot, k, dist, r_cut, near_nuc, &
     !$omp         n_duffy, dpts, dwts, dra, drb, bid_d, conf_d, st_d, local_err)
     tid = omp_thread_num_safe() + 1_i32
     call local_err%clear()
 
     !$omp do schedule(dynamic, 4)
-    do ic = 1_i32, quad%ncells
+    do ic = rank + 1_i32, quad%ncells, nprocs
       q0 = quad%cell_offsets(ic)
       q1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       npts_c = int(q1 - q0 + 1_i64, i32)
@@ -324,8 +367,10 @@ contains
         k_tot   = kinetic_lap_from_tau(tau_tot, lap_tot)
 
         if (quad%status(q0 + q_loc - 1_i64) == CLASS_OK .and. quad%basin_id(q0 + q_loc - 1_i64) > 0_i64) then
-          slot = find_basin_slot(res%basin_ids, nb, quad%basin_id(q0 + q_loc - 1_i64))
-          if (slot > 0_i32) then
+          raw_slot = find_basin_slot(lookup_ids, nb_raw, quad%basin_id(q0 + q_loc - 1_i64))
+          slot = 0_i32
+          if (raw_slot > 0_i32) slot = lookup_map(raw_slot)
+          if (slot > 0_i32 .and. slot <= nb) then
             pa_tl(slot, tid) = pa_tl(slot, tid) + w_q * ra(q_loc)
             pb_tl(slot, tid) = pb_tl(slot, tid) + w_q * rb(q_loc)
             kt_tl(slot, tid) = kt_tl(slot, tid) + w_q * tau_tot
@@ -367,8 +412,10 @@ contains
                 end if
               end if
               if (st_d == CLASS_OK .and. bid_d > 0_i64) then
-                slot = find_basin_slot(res%basin_ids, nb, bid_d)
-                if (slot > 0_i32) then
+                raw_slot = find_basin_slot(lookup_ids, nb_raw, bid_d)
+                slot = 0_i32
+                if (raw_slot > 0_i32) slot = lookup_map(raw_slot)
+                if (slot > 0_i32 .and. slot <= nb) then
                   ven_tl(slot, k, tid) = ven_tl(slot, k, tid) - &
                     nuc_charges(k) * dwts(q_loc) * (dra(q_loc) + drb(q_loc)) / dist
                 end if
@@ -381,8 +428,10 @@ contains
           ! Far cell: smooth integrand on existing quadrature nodes
           do q_loc = 1_i32, npts_c
             if (quad%status(q0 + q_loc - 1_i64) == CLASS_OK .and. quad%basin_id(q0 + q_loc - 1_i64) > 0_i64) then
-              slot = find_basin_slot(res%basin_ids, nb, quad%basin_id(q0 + q_loc - 1_i64))
-              if (slot > 0_i32) then
+              raw_slot = find_basin_slot(lookup_ids, nb_raw, quad%basin_id(q0 + q_loc - 1_i64))
+              slot = 0_i32
+              if (raw_slot > 0_i32) slot = lookup_map(raw_slot)
+              if (slot > 0_i32 .and. slot <= nb) then
                 dist = sqrt(sum((quad%x(:, q0 + q_loc - 1_i64) - nuc_coords(:, k))**2))
                 if (dist > 1.0e-15_dp) then
                   ven_tl(slot, k, tid) = ven_tl(slot, k, tid) - &
@@ -400,7 +449,7 @@ contains
     !$omp end parallel
 
     if (any_err) then
-      deallocate(pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, vol_tl, bvol_tl, ven_tl, unass_tl)
+      deallocate(pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, vol_tl, bvol_tl, ven_tl, unass_tl, lookup_ids, lookup_map)
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Error during Duffy nuclear singularity classification")
       return
     end if
@@ -417,13 +466,27 @@ contains
       res%v_en                 = res%v_en                 + ven_tl(:, :, tid)
       res%unassigned_electrons = res%unassigned_electrons + unass_tl(tid)
     end do
+    deallocate(pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, vol_tl, bvol_tl, ven_tl, unass_tl, lookup_ids, lookup_map)
+
+    if (present(mpi_ctx)) then
+      call mpi_allreduce_sum_1d_dp(mpi_ctx, res%pop_alpha, err);   if (.not. err%is_ok()) return
+      call mpi_allreduce_sum_1d_dp(mpi_ctx, res%pop_beta, err);    if (.not. err%is_ok()) return
+      call mpi_allreduce_sum_1d_dp(mpi_ctx, res%kinetic_tau, err); if (.not. err%is_ok()) return
+      call mpi_allreduce_sum_1d_dp(mpi_ctx, res%kinetic_lap, err); if (.not. err%is_ok()) return
+      call mpi_allreduce_sum_2d_dp(mpi_ctx, res%dipoles, err);     if (.not. err%is_ok()) return
+      call mpi_allreduce_sum_1d_dp(mpi_ctx, res%volumes, err);     if (.not. err%is_ok()) return
+      call mpi_allreduce_sum_1d_dp(mpi_ctx, res%box_volumes, err); if (.not. err%is_ok()) return
+      call mpi_allreduce_sum_2d_dp(mpi_ctx, res%v_en, err);        if (.not. err%is_ok()) return
+      call mpi_allreduce_sum_scalar_dp(mpi_ctx, res%unassigned_electrons, unass_glob, err)
+      if (.not. err%is_ok()) return
+      res%unassigned_electrons = unass_glob
+    end if
+
     res%populations       = res%pop_alpha + res%pop_beta
     res%total_electrons   = sum(res%populations)
     res%total_kinetic_tau = sum(res%kinetic_tau)
     res%total_kinetic_lap = sum(res%kinetic_lap)
     res%total_v_en        = sum(res%v_en)
-
-    deallocate(pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, vol_tl, bvol_tl, ven_tl, unass_tl)
 
     ! A posteriori finite-domain tail audit
     call audit_domain_tail(basis, state, quad%root_min, quad%root_side, res%tail_electrons)

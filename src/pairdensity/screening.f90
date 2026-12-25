@@ -55,7 +55,7 @@ contains
     type(screening_report_t), intent(out) :: report
 
     integer(i32), allocatable :: order(:)
-    integer(i32) :: i, j, k, tmp
+    integer(i32) :: i, k
     real(dp) :: cum_drop
 
     keep_mask = .true.
@@ -71,18 +71,12 @@ contains
 
     if (eps_budget <= 0.0_dp) return
 
-    ! Sort indices by ascending energy bound
+    ! Sort indices ascending by energy bound in O(n_pairs log n_pairs) via heapsort
     allocate(order(n_pairs))
     do i = 1_i32, n_pairs
       order(i) = i
     end do
-    do i = 1_i32, n_pairs - 1_i32
-      do j = i + 1_i32, n_pairs
-        if (e_bounds(order(j)) < e_bounds(order(i))) then
-          tmp = order(i); order(i) = order(j); order(j) = tmp
-        end if
-      end do
-    end do
+    call sort_indices_asc(order, e_bounds)
 
     cum_drop = 0.0_dp
     do i = 1_i32, n_pairs
@@ -100,5 +94,41 @@ contains
     report%discarded_energy_bound = cum_drop
     deallocate(order)
   end subroutine screen_pairs_by_energy_bound
+
+  subroutine sort_indices_asc(idx, vals)
+    integer(i32), intent(inout) :: idx(:)
+    real(dp),     intent(in)    :: vals(:)
+    integer(i32) :: n, i, tmp
+
+    n = size(idx, kind=i32)
+    if (n <= 1_i32) return
+    do i = n / 2_i32, 1_i32, -1_i32
+      call sift_max(idx, vals, i, n)
+    end do
+    do i = n, 2_i32, -1_i32
+      tmp = idx(1); idx(1) = idx(i); idx(i) = tmp
+      call sift_max(idx, vals, 1_i32, i - 1_i32)
+    end do
+  end subroutine sort_indices_asc
+
+  subroutine sift_max(idx, vals, s, e)
+    integer(i32), intent(inout) :: idx(:)
+    real(dp),     intent(in)    :: vals(:)
+    integer(i32), intent(in)    :: s, e
+    integer(i32) :: root, child, sw, tmp
+
+    root = s
+    do while (2_i32 * root <= e)
+      child = 2_i32 * root
+      sw    = root
+      if (vals(idx(sw)) < vals(idx(child))) sw = child
+      if (child + 1_i32 <= e) then
+        if (vals(idx(sw)) < vals(idx(child + 1_i32))) sw = child + 1_i32
+      end if
+      if (sw == root) exit
+      tmp = idx(root); idx(root) = idx(sw); idx(sw) = tmp
+      root = sw
+    end do
+  end subroutine sift_max
 
 end module librsbint_screening

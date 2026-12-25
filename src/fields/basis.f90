@@ -388,7 +388,8 @@ contains
 
     do iat = 1_i32, basis%natom
       if (alpha_max(iat) > 0.0_dp) then
-        h_targets(iat) = max(0.18_dp, min(1.0_dp, 2.2_dp / sqrt(alpha_max(iat))))
+        ! Allow tighter local core refinement down to 0.04 bohr for heavy all-electron atoms
+        h_targets(iat) = max(0.04_dp, min(1.0_dp, 2.2_dp / sqrt(alpha_max(iat))))
       else
         h_targets(iat) = 0.35_dp
       end if

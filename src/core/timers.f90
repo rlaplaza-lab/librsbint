@@ -12,10 +12,13 @@ module librsbint_timers
     real(dp)     :: t_coulomb   = 0.0_dp
     real(dp)     :: t_fmm_solve = 0.0_dp
     real(dp)     :: t_nearfield = 0.0_dp
+    real(dp)     :: t_localize  = 0.0_dp
     real(dp)     :: t_exchange  = 0.0_dp
+    real(dp)     :: t_xc        = 0.0_dp
     real(dp)     :: t_total     = 0.0_dp
     integer(i64) :: n_fmm_calls = 0_i64
     integer(i64) :: n_pairs     = 0_i64
+    integer(i64) :: n_pairs_kept = 0_i64
     real(dp)     :: peak_rss_mb = 0.0_dp
   end type perf_counters_t
 
@@ -85,10 +88,10 @@ contains
     real(dp) :: avail_bytes, bytes_per_vec
     integer(i32) :: cap
 
-    cap = 6_i32
+    cap = 32_i32
     if (present(user_cap)) cap = max(1_i32, user_cap)
     avail_bytes   = max(32.0_dp, real(max_mem_mb, dp) * 0.25_dp) * 1024.0_dp * 1024.0_dp
-    bytes_per_vec = max(1.0_dp, 1024.0_dp * real(max(1_i64, nq), dp))
+    bytes_per_vec = max(1.0_dp, 768.0_dp * real(max(1_i64, nq), dp))
     nd = int(min(real(cap, dp), max(1.0_dp, avail_bytes / bytes_per_vec)), i32)
     nd = max(1_i32, min(nd, max(1_i32, total_vecs)))
   end function choose_fmm_batch_nd

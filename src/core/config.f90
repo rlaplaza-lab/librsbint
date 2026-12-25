@@ -16,11 +16,14 @@ module librsbint_config
 
   type, public :: runtime_config_t
     logical      :: reproducible  = .false.
+    logical      :: localize_mos  = .true.
     integer(i32) :: omp_threads   = 0_i32       ! 0 = use runtime default
     integer(i64) :: max_points    = 2000000_i64
     integer(i32) :: max_depth     = 10_i32
-    integer(i64) :: max_memory_mb = 1536_i64    ! conservative default for modest RAM
+    integer(i64) :: max_memory_mb = 4096_i64    ! fat-node friendly default (overrideable)
+    integer(i32) :: fmm_batch_cap = 32_i32
     integer(i32) :: ao_batch_size = 1024_i32
+    real(dp)     :: eps_screen    = 1.0e-6_dp   ! energy-audited exchange pair screening budget (Eh)
     type(error_budget_t) :: budget
   end type runtime_config_t
 

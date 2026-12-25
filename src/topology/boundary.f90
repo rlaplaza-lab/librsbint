@@ -6,7 +6,7 @@ module librsbint_boundary
                                   CELL_STATE_EXTERIOR, CELL_STATE_BOUNDARY, CELL_STATE_AMBIGUOUS
   use librsbint_partition,  only: partition_t, PART_KIND_IMPLICIT, implicit_signed_distance, &
                                   implicit_is_lipschitz_unit
-  use librsbint_classifier, only: classify_point
+  use librsbint_classifier, only: classify_points_cell_batch
   implicit none
   private
 
@@ -25,9 +25,10 @@ contains
     real(dp),            intent(in), optional :: nuc_coords(:,:)
     real(dp),            intent(in), optional :: nuc_h_targets(:)
 
-    real(dp) :: ctr(3), half_diag, sdf_c, pt(3), conf, halo, hk
-    integer(i32) :: ix, iy, iz, st, k, n_ok, n_out, n_amb, n_attr_in
-    integer(i64) :: bid, first_bid
+    real(dp) :: ctr(3), half_diag, sdf_c, halo, hk
+    real(dp) :: st_pts(3, 27), st_confs(27)
+    integer(i32) :: ix, iy, iz, idx, k, n_ok, n_out, n_amb, n_attr_in, st_sts(27)
+    integer(i64) :: st_bids(27), first_bid
     logical :: mixed_basins, attr_inside
 
     ctr = cell_center(cell)
@@ -77,35 +78,40 @@ contains
       end if
     end if
 
-    ! 2. 27-point stencil classification (corners + center + face centers + edge midpoints)
+    ! 2. 27-point stencil classification (batched vectorized RK45 across all 27 points)
+    idx = 0_i32
+    do iz = 0_i32, 2_i32
+      do iy = 0_i32, 2_i32
+        do ix = 0_i32, 2_i32
+          idx = idx + 1_i32
+          st_pts(1, idx) = cell%xmin(1) + 0.5_dp * real(ix, dp) * cell%side
+          st_pts(2, idx) = cell%xmin(2) + 0.5_dp * real(iy, dp) * cell%side
+          st_pts(3, idx) = cell%xmin(3) + 0.5_dp * real(iz, dp) * cell%side
+        end do
+      end do
+    end do
+
+    call classify_points_cell_batch(part, st_pts, st_bids, st_confs, st_sts, err)
+    if (.not. err%is_ok()) return
+
     n_ok  = 0_i32
     n_out = 0_i32
     n_amb = 0_i32
     first_bid    = BASIN_NONE
     mixed_basins = .false.
-
-    do iz = 0_i32, 2_i32
-      pt(3) = cell%xmin(3) + 0.5_dp * real(iz, dp) * cell%side
-      do iy = 0_i32, 2_i32
-        pt(2) = cell%xmin(2) + 0.5_dp * real(iy, dp) * cell%side
-        do ix = 0_i32, 2_i32
-          pt(1) = cell%xmin(1) + 0.5_dp * real(ix, dp) * cell%side
-          call classify_point(part, pt, bid, conf, st, err)
-          if (.not. err%is_ok()) return
-          if (st == CLASS_OK .and. bid > 0_i64) then
-            n_ok = n_ok + 1_i32
-            if (first_bid == BASIN_NONE) then
-              first_bid = bid
-            else if (bid /= first_bid) then
-              mixed_basins = .true.
-            end if
-          else if (st == CLASS_OUTSIDE) then
-            n_out = n_out + 1_i32
-          else
-            n_amb = n_amb + 1_i32
-          end if
-        end do
-      end do
+    do idx = 1_i32, 27_i32
+      if (st_sts(idx) == CLASS_OK .and. st_bids(idx) > 0_i64) then
+        n_ok = n_ok + 1_i32
+        if (first_bid == BASIN_NONE) then
+          first_bid = st_bids(idx)
+        else if (st_bids(idx) /= first_bid) then
+          mixed_basins = .true.
+        end if
+      else if (st_sts(idx) == CLASS_OUTSIDE) then
+        n_out = n_out + 1_i32
+      else
+        n_amb = n_amb + 1_i32
+      end if
     end do
 
     ! Safeguard: if multiple attractors (or a foreign attractor) sit inside this cell, force BOUNDARY
