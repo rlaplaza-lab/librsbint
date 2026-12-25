@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import fnmatch
+import json
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -11,6 +14,7 @@ import h5py
 import numpy as np
 
 from ._ffi import build_summary, version
+from .basins import BasinGroups, BasinInfo
 from .io import SCHEMA_NAME, SCHEMA_VERSION
 
 
@@ -55,6 +59,331 @@ class Results:
     @property
     def populations(self) -> np.ndarray:
         return self.pop_alpha + self.pop_beta
+
+    def _resolved_labels(self) -> list[str]:
+        nb = self.basin_ids.size
+        return (
+            list(self.basin_labels)
+            if len(self.basin_labels) == nb
+            else [f"B{int(b)}" for b in self.basin_ids]
+        )
+
+    def basin_index(self, key: int | str) -> int:
+        """Resolve a basin/fragment label or 0-based index into its array slot."""
+        nb = self.basin_ids.size
+        labels = self._resolved_labels()
+        if isinstance(key, str):
+            try:
+                return labels.index(key)
+            except ValueError as exc:
+                raise KeyError(
+                    f"Unknown basin/fragment label {key!r}; available: {labels}"
+                ) from exc
+        if isinstance(key, bool):
+            raise TypeError("Boolean value is not a valid basin selector")
+        ik = int(key)
+        if 0 <= ik < nb:
+            return ik
+        raise IndexError(f"Basin slot index {ik} out of range for {nb} basins")
+
+    def interaction(self, a: int | str, b: int | str) -> dict[str, float]:
+        """Return pairwise IQA interaction terms between two basins/fragments by label or index."""
+        ia = self.basin_index(a)
+        ib = self.basin_index(b)
+        if ia == ib:
+            raise ValueError("interaction(a, b) expects two distinct basins/fragments")
+        out: dict[str, float] = {
+            "e_inter": float(self.e_inter[ia, ib]),
+            "v_cl": float(self.v_cl[ia, ib]),
+            "v_xc": float(self.v_xc[ia, ib]),
+            "j": float(self.j_matrix[ia, ib]),
+            "x": float(self.x_matrix[ia, ib]),
+            "deloc": float(self.deloc_matrix[ia, ib]),
+        }
+        if self.w_matrix is not None:
+            out["w"] = float(self.w_matrix[ia, ib])
+        if self.corr_matrix is not None:
+            out["corr"] = float(self.corr_matrix[ia, ib])
+        return out
+
+    def interaction_table(self, *, min_abs_e: float = 0.0) -> str:
+        """Format a sorted table of pairwise basin/fragment interactions (Eh)."""
+        labels = self._resolved_labels()
+        nb = len(labels)
+        pairs: list[tuple[float, int, int]] = []
+        for i in range(nb):
+            for j in range(i + 1, nb):
+                val = (
+                    float(self.e_inter[i, j])
+                    if self.all_nuclei_assigned
+                    else float(self.j_matrix[i, j] + self.x_matrix[i, j])
+                )
+                if abs(val) >= min_abs_e:
+                    pairs.append((abs(val), i, j))
+        pairs.sort(key=lambda item: item[0], reverse=True)
+
+        header = (
+            f"Pairwise Interactions ({self.partition_kind or 'generic'} | {self.method} | "
+            f"min |E| >= {min_abs_e:.1e} Eh)"
+        )
+        col_hdr = (
+            f"{'Pair':<28s} {'E_inter (Eh)':>13s} {'V_cl (Eh)':>12s} "
+            f"{'V_xc (Eh)':>12s} {'delta(A,B)':>10s}"
+        )
+        sep = "-" * len(col_hdr)
+        lines = [header, col_hdr, sep]
+        for _, i, j in pairs:
+            pair_lbl = f"{labels[i]} -- {labels[j]}"
+            if self.all_nuclei_assigned:
+                ei = f"{self.e_inter[i, j]:13.6f}"
+                vcl = f"{self.v_cl[i, j]:12.6f}"
+                vxc = f"{self.v_xc[i, j]:12.6f}"
+            else:
+                ei = f"{'--':>13s}"
+                vcl = f"{'--':>12s}"
+                vxc = f"{'--':>12s}"
+            lines.append(f"{pair_lbl:<28s} {ei} {vcl} {vxc} {self.deloc_matrix[i, j]:10.4f}")
+        lines.append(sep)
+        return "\n".join(lines)
+
+    def group(
+        self,
+        groups: BasinGroups
+        | Mapping[str, Sequence[int | str | BasinInfo]]
+        | Mapping[int, int]
+        | Sequence[Sequence[int | str]],
+        *,
+        unmapped: str = "error",
+        rest_label: str = "rest",
+    ) -> Results:
+        """Regroup this ``Results`` post-hoc into exact fragment/group IQA energies.
+
+        Preserves total energy additivity (``assembly_residual < 1e-12``) and exact
+        localization/delocalization sum rules without re-running 2e integration. For
+        Francisco (2016) DFT-IQA, this sums the atomic-scaled contributions post-hoc.
+        """
+        if unmapped not in ("error", "rest", "individual"):
+            raise ValueError(
+                f"Unknown unmapped policy {unmapped!r}; expected 'error', 'rest', or 'individual'"
+            )
+
+        nb = self.basin_ids.size
+        labels = self._resolved_labels()
+        id_to_slot = {int(self.basin_ids[i]): i for i in range(nb)}
+        lbl_to_slot = {labels[i]: i for i in range(nb)}
+
+        def _resolve_item(item: int | str | BasinInfo) -> list[int]:
+            if isinstance(item, BasinInfo):
+                ib = int(item.basin_id)
+                if ib not in id_to_slot:
+                    raise KeyError(f"Basin id {ib} not present in Results")
+                return [id_to_slot[ib]]
+            if isinstance(item, bool):
+                raise TypeError("Boolean value is not a valid basin target")
+            if isinstance(item, (int, np.integer)):
+                ib = int(item)
+                if ib not in id_to_slot:
+                    raise KeyError(f"Basin id {ib} not present in Results")
+                return [id_to_slot[ib]]
+            if isinstance(item, str):
+                if any(ch in item for ch in ("*", "?", "[")):
+                    matched = [i for i, lbl in enumerate(labels) if fnmatch.fnmatchcase(lbl, item)]
+                    if not matched:
+                        raise ValueError(f"Pattern {item!r} matched no basins; available: {labels}")
+                    return matched
+                if item not in lbl_to_slot:
+                    raise KeyError(f"Unknown basin label {item!r}; available: {labels}")
+                return [lbl_to_slot[item]]
+            raise TypeError(f"Unsupported group target {item!r}")
+
+        raw_spec: dict[str, list[int]] = {}
+        if isinstance(groups, BasinGroups):
+            for name, bids in groups.groups.items():
+                raw_spec[name] = [s for bid in bids for s in _resolve_item(bid)]
+        elif isinstance(groups, Mapping):
+            if not groups:
+                raise ValueError("groups must contain at least one group")
+            if all(isinstance(k, str) for k in groups):
+                named_map: Mapping[str, Sequence[int | str | BasinInfo]] = groups  # type: ignore[assignment]
+                for g_name, members in named_map.items():
+                    slots: list[int] = []
+                    for item in members:
+                        slots.extend(_resolve_item(item))
+                    raw_spec[str(g_name)] = slots
+            else:
+                int_map: Mapping[int, int] = groups  # type: ignore[assignment]
+                for g_id in sorted({int(v) for v in int_map.values()}):
+                    raw_spec[f"G{g_id}"] = []
+                for bid, g_id in sorted(int_map.items()):
+                    raw_spec[f"G{int(g_id)}"].extend(_resolve_item(int(bid)))
+        else:
+            for g_idx, members in enumerate(groups, start=1):
+                slots = []
+                for item in members:
+                    slots.extend(_resolve_item(item))
+                raw_spec[f"G{g_idx}"] = slots
+
+        clean_names: list[str] = []
+        clean_slots: list[list[int]] = []
+        assigned: dict[int, str] = {}
+        for name, slots in raw_spec.items():
+            uniq_s: list[int] = []
+            for s in slots:
+                if s in assigned:
+                    if assigned[s] == name:
+                        continue
+                    raise ValueError(
+                        f"Basin {labels[s]!r} (id={int(self.basin_ids[s])}) assigned to multiple "
+                        f"groups: {assigned[s]!r} and {name!r}"
+                    )
+                assigned[s] = name
+                uniq_s.append(s)
+            if not uniq_s:
+                raise ValueError(f"Group {name!r} resolved to zero basins")
+            clean_names.append(name)
+            clean_slots.append(uniq_s)
+
+        remaining = [i for i in range(nb) if i not in assigned]
+        if remaining:
+            if unmapped == "error":
+                rem_desc = [f"{labels[i]!r} (id={int(self.basin_ids[i])})" for i in remaining]
+                raise ValueError(
+                    f"Unmapped basins in Results.group: {', '.join(rem_desc)}. "
+                    "Pass unmapped='rest' or unmapped='individual' to include them."
+                )
+            if unmapped == "rest":
+                if rest_label in clean_names:
+                    raise ValueError(
+                        f"rest_label={rest_label!r} collides with an existing group name"
+                    )
+                clean_names.append(rest_label)
+                clean_slots.append(remaining)
+            else:
+                for i in remaining:
+                    lbl = labels[i]
+                    if lbl in clean_names:
+                        lbl = f"{lbl}({int(self.basin_ids[i])})"
+                    clean_names.append(lbl)
+                    clean_slots.append([i])
+
+        ng = len(clean_names)
+        old_to_new = np.full(nb, -1, dtype=np.int32)
+        for g_idx, members in enumerate(clean_slots):
+            for s in members:
+                old_to_new[s] = g_idx
+
+        natom = self.v_en.shape[1]
+        pa = np.zeros(ng, dtype=np.float64)
+        pb = np.zeros(ng, dtype=np.float64)
+        kt = np.zeros(ng, dtype=np.float64)
+        kl = np.zeros(ng, dtype=np.float64)
+        ven = np.zeros((ng, natom), dtype=np.float64)
+        j_mat = np.zeros((ng, ng), dtype=np.float64)
+        x_mat = np.zeros((ng, ng), dtype=np.float64)
+        loc = np.zeros(ng, dtype=np.float64)
+        deloc = np.zeros((ng, ng), dtype=np.float64)
+        e_self = np.zeros(ng, dtype=np.float64)
+        v_cl = np.zeros((ng, ng), dtype=np.float64)
+        v_xc = np.zeros((ng, ng), dtype=np.float64)
+        e_inter = np.zeros((ng, ng), dtype=np.float64)
+        w_mat = np.zeros((ng, ng), dtype=np.float64) if self.w_matrix is not None else None
+        c_mat = np.zeros((ng, ng), dtype=np.float64) if self.corr_matrix is not None else None
+        exc_semi = np.zeros(ng, dtype=np.float64) if self.exc_semi_basin is not None else None
+
+        for g, m_g in enumerate(clean_slots):
+            idx_g = np.asarray(m_g, dtype=np.intp)
+            pa[g] = float(np.sum(self.pop_alpha[idx_g]))
+            pb[g] = float(np.sum(self.pop_beta[idx_g]))
+            kt[g] = float(np.sum(self.kinetic_tau[idx_g]))
+            kl[g] = float(np.sum(self.kinetic_lap[idx_g]))
+            ven[g, :] = np.sum(self.v_en[idx_g, :], axis=0)
+            if exc_semi is not None and self.exc_semi_basin is not None:
+                exc_semi[g] = float(np.sum(self.exc_semi_basin[idx_g]))
+
+            # Intra-group localization and self-energy folding
+            intra_deloc = 0.0
+            intra_e_inter = 0.0
+            for a_pos in range(len(m_g)):
+                ia = m_g[a_pos]
+                for b_pos in range(a_pos + 1, len(m_g)):
+                    ib = m_g[b_pos]
+                    intra_deloc += float(self.deloc_matrix[ia, ib])
+                    if self.all_nuclei_assigned:
+                        intra_e_inter += float(self.e_inter[ia, ib])
+            loc[g] = float(np.sum(self.loc_idx[idx_g])) + intra_deloc
+            if self.all_nuclei_assigned:
+                e_self[g] = float(np.sum(self.e_self[idx_g])) + intra_e_inter
+
+            for h, m_h in enumerate(clean_slots):
+                idx_h = np.asarray(m_h, dtype=np.intp)
+                j_mat[g, h] = float(np.sum(self.j_matrix[np.ix_(idx_g, idx_h)]))
+                x_mat[g, h] = float(np.sum(self.x_matrix[np.ix_(idx_g, idx_h)]))
+                if w_mat is not None and self.w_matrix is not None:
+                    w_mat[g, h] = float(np.sum(self.w_matrix[np.ix_(idx_g, idx_h)]))
+                if c_mat is not None and self.corr_matrix is not None:
+                    c_mat[g, h] = float(np.sum(self.corr_matrix[np.ix_(idx_g, idx_h)]))
+                if g != h:
+                    deloc[g, h] = float(np.sum(self.deloc_matrix[np.ix_(idx_g, idx_h)]))
+                    if self.all_nuclei_assigned:
+                        v_cl[g, h] = float(np.sum(self.v_cl[np.ix_(idx_g, idx_h)]))
+                        v_xc[g, h] = float(np.sum(self.v_xc[np.ix_(idx_g, idx_h)]))
+                        e_inter[g, h] = float(np.sum(self.e_inter[np.ix_(idx_g, idx_h)]))
+
+        new_nuc_map = np.zeros_like(self.nucleus_to_basin)
+        for k in range(self.nucleus_to_basin.size):
+            old_slot = int(self.nucleus_to_basin[k])
+            if 1 <= old_slot <= nb and old_to_new[old_slot - 1] >= 0:
+                new_nuc_map[k] = int(old_to_new[old_slot - 1]) + 1
+
+        new_totals = dict(self.totals)
+        new_diag = dict(self.diagnostics)
+        if self.all_nuclei_assigned:
+            e_asm = float(np.sum(e_self)) + 0.5 * float(np.sum(e_inter))
+            new_totals["e_total_assembled"] = e_asm
+            new_diag["assembly_residual"] = abs(
+                e_asm - float(new_totals.get("e_total_components", e_asm))
+            )
+
+        frag_membership = {
+            clean_names[g]: [int(self.basin_ids[s]) for s in clean_slots[g]] for g in range(ng)
+        }
+        new_meta = dict(self.metadata)
+        new_meta["grouped_fragments"] = True
+        new_meta["grouped_posthoc"] = True
+        new_meta["fragment_groups"] = frag_membership
+
+        return Results(
+            method=self.method,
+            backend=self.backend,
+            nuclear_policy=self.nuclear_policy,
+            all_nuclei_assigned=self.all_nuclei_assigned,
+            basin_ids=np.arange(1, ng + 1, dtype=np.int64),
+            nucleus_to_basin=new_nuc_map,
+            pop_alpha=pa,
+            pop_beta=pb,
+            kinetic_tau=kt,
+            kinetic_lap=kl,
+            v_en=ven,
+            v_nn=self.v_nn.copy(),
+            j_matrix=j_mat,
+            x_matrix=x_mat,
+            loc_idx=loc,
+            deloc_matrix=deloc,
+            e_self=e_self,
+            v_cl=v_cl,
+            v_xc=v_xc,
+            e_inter=e_inter,
+            totals=new_totals,
+            diagnostics=new_diag,
+            metadata=new_meta,
+            exc_semi_basin=exc_semi,
+            lambda_scale=None,
+            vxc_intra=None,
+            w_matrix=w_mat,
+            corr_matrix=c_mat,
+            partition_kind=self.partition_kind,
+            basin_labels=clean_names,
+        )
 
     def energy_matrix(self, component: str) -> np.ndarray:
         """Retrieve a basin energy/interaction matrix by canonical name."""
@@ -282,7 +611,10 @@ class Results:
             gprov.attrs["build_summary"] = build_summary()
             gprov.attrs["timestamp_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
             for k, v in self.metadata.items():
-                gprov.attrs[str(k)] = v
+                if isinstance(v, (dict, list, tuple)):
+                    gprov.attrs[str(k)] = json.dumps(v)
+                else:
+                    gprov.attrs[str(k)] = v
 
         tmp.replace(dest)
         return dest

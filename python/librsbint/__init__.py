@@ -37,7 +37,10 @@ from .basins import (
     IMPLICIT_SPHERE,
     IMPLICIT_TORUS,
     IMPLICIT_TWO_SPHERES,
+    BasinGroups,
+    BasinInfo,
     Partition,
+    PartitionReport,
 )
 from .elf import ELFResults, classify_elf_basins, integrate_elf
 from .integrate import (
@@ -93,12 +96,15 @@ __all__ = [
     "IMPLICIT_SPHERE",
     "IMPLICIT_TORUS",
     "IMPLICIT_TWO_SPHERES",
+    "BasinGroups",
+    "BasinInfo",
     "ELFResults",
     "ElectronicState",
     "GaussianBasis",
     "Grid",
     "LibRsbIntError",
     "Partition",
+    "PartitionReport",
     "Results",
     "System",
     "Wavefunction",

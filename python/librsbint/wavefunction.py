@@ -116,6 +116,10 @@ class Wavefunction:
 
         return Partition.from_field(self, field, **kwargs)
 
+    def describe_partition(self, partition: Any, **kwargs: Any) -> Any:
+        """Inspect discovered basins in ``partition`` (IDs, labels, coords, optional 1e stats)."""
+        return partition.describe(self, **kwargs)
+
     def grid(self, partition: Any, **kwargs: Any) -> Any:
         """Build an adaptive octree :class:`Grid` for ``partition``."""
         from .integrate import Grid

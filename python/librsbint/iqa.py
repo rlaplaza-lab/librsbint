@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
 
 from ._ffi import check_status, get_ffi_and_lib
-from .basins import Partition, _unpack_wf_or_sbs
+from .basins import BasinGroups, BasinInfo, Partition, _unpack_wf_or_sbs
 from .integrate import Grid
 from .model import ElectronicState, GaussianBasis, System
 from .results import Results
@@ -60,30 +61,82 @@ def _fetch_last_perf(ffi: Any, lib: Any) -> dict[str, float]:
     }
 
 
+BasinGroupSpec = (
+    BasinGroups
+    | Mapping[str, Sequence[int | str | BasinInfo]]
+    | Mapping[int, int]
+    | Sequence[Sequence[int]]
+)
+
+
 def _configure_basin_groups(
     ffi: Any,
     lib: Any,
-    basin_groups: dict[int, int] | list[list[int]] | None,
-) -> tuple[bool, list[str] | None]:
+    basin_groups: BasinGroupSpec | None,
+    *,
+    system: System,
+    basis: GaussianBasis,
+    state: ElectronicState,
+    partition: Partition,
+    grid: Grid,
+    unmapped_basins: str = "error",
+) -> tuple[bool, list[str] | None, dict[str, list[int]] | None]:
     if basin_groups is None:
         check_status(lib.librsbint_set_basin_groups(0, ffi.NULL, ffi.NULL, 0))
-        return False, None
+        return False, None, None
 
-    raw_ids_list: list[int] = []
-    raw_map_list: list[int] = []
-    group_labels: list[str] | None = None
+    if isinstance(basin_groups, BasinGroups):
+        bg = basin_groups
+        check_status(
+            lib.librsbint_set_basin_groups(
+                int(bg.raw_basin_ids.size),
+                ffi.from_buffer("int64_t *", bg.raw_basin_ids),
+                ffi.from_buffer("int32_t *", bg.raw_to_group),
+                int(bg.n_groups),
+            )
+        )
+        return True, list(bg.labels), {k: list(v) for k, v in bg.groups.items()}
 
-    if isinstance(basin_groups, dict):
-        uniq_g = sorted({int(v) for v in basin_groups.values()})
+    if isinstance(basin_groups, Mapping):
+        if not basin_groups:
+            raise ValueError("basin_groups must map at least one basin to one group")
+        if all(isinstance(k, str) for k in basin_groups):
+            use_grid = grid if partition.nbasins == 0 else None
+            report = partition.describe(system, basis, state, grid=use_grid)
+            named_spec: Mapping[str, Sequence[int | str | BasinInfo]] = basin_groups  # type: ignore[assignment]
+            bg = report.make_groups(named_spec, unmapped=unmapped_basins)
+            check_status(
+                lib.librsbint_set_basin_groups(
+                    int(bg.raw_basin_ids.size),
+                    ffi.from_buffer("int64_t *", bg.raw_basin_ids),
+                    ffi.from_buffer("int32_t *", bg.raw_to_group),
+                    int(bg.n_groups),
+                )
+            )
+            return True, list(bg.labels), {k: list(v) for k, v in bg.groups.items()}
+
+        raw_ids_list: list[int] = []
+        raw_map_list: list[int] = []
+        int_map: Mapping[int, int] = basin_groups  # type: ignore[assignment]
+        uniq_g = sorted({int(v) for v in int_map.values()})
         g_to_slot = {g: idx + 1 for idx, g in enumerate(uniq_g)}
-        for bid, g in sorted(basin_groups.items()):
-            raw_ids_list.append(int(bid))
-            raw_map_list.append(int(g_to_slot[int(g)]))
+        grouped_dict: dict[str, list[int]] = {f"G{g}": [] for g in uniq_g}
+        for bid, g in sorted(int_map.items()):
+            ib = int(bid)
+            ig = int(g)
+            raw_ids_list.append(ib)
+            raw_map_list.append(int(g_to_slot[ig]))
+            grouped_dict[f"G{ig}"].append(ib)
         n_groups = len(uniq_g)
         group_labels = [f"G{g}" for g in uniq_g]
     else:
+        raw_ids_list = []
+        raw_map_list = []
+        grouped_dict = {}
         seen: set[int] = set()
         for g_idx, members in enumerate(basin_groups, start=1):
+            g_lbl = f"G{g_idx}"
+            grouped_dict[g_lbl] = []
             for bid in members:
                 ib = int(bid)
                 if ib in seen:
@@ -91,6 +144,7 @@ def _configure_basin_groups(
                 seen.add(ib)
                 raw_ids_list.append(ib)
                 raw_map_list.append(g_idx)
+                grouped_dict[g_lbl].append(ib)
         n_groups = len(basin_groups)
         group_labels = [f"G{i}" for i in range(1, n_groups + 1)]
 
@@ -107,7 +161,7 @@ def _configure_basin_groups(
             int(n_groups),
         )
     )
-    return True, group_labels
+    return True, group_labels, grouped_dict
 
 
 def hf_exchange(
@@ -200,7 +254,8 @@ def run_iqa(
     eps_screen: float = 1e-6,
     max_memory_mb: int = 4096,
     fmm_batch_cap: int = 32,
-    basin_groups: dict[int, int] | list[list[int]] | None = None,
+    basin_groups: BasinGroupSpec | None = None,
+    unmapped_basins: str = "error",
     duffy_order: int = 6,
     nuclear_policy: str = "by_basin",
     atol: float = 1e-4,
@@ -222,8 +277,12 @@ def run_iqa(
         (set ``False`` if you already pre-localized orbitals in PySCF or want canonical MOs).
       - ``eps_screen``: energy-audited Young L1-L2 screening budget in Eh (``0.0`` disables).
       - ``max_memory_mb`` / ``fmm_batch_cap``: FMM3D workspace budget and batch width ``nd``.
-      - ``basin_groups``: optional mapping ``{raw_basin_id: group_id}`` or list of basin-ID lists
-        to run exact fragment/group IQA (IQF) with reduced 2e cost.
+      - ``basin_groups``: optional :class:`BasinGroups`, named mapping
+        ``{"Fe": ["Fe1"], "CO": ["C2", "O3"]}`` (supporting labels, glob patterns, or basin IDs),
+        ``{raw_basin_id: group_id}``, or list of basin-ID lists to run exact fragment/group IQA
+        (IQF) with reduced 2e cost.
+      - ``unmapped_basins``: policy when passing a named ``basin_groups`` dict and some
+        discovered basins are omitted: ``"error"`` (default), ``"rest"``, or ``"individual"``.
       - ``n_core`` (for ``method='rdm'``): number of doubly-occupied inactive orbitals when passing
         compact active-space ``(n_act, n_act)`` / ``(n_act, n_act, n_act, n_act)`` RDMs.
     """
@@ -304,6 +363,7 @@ def run_iqa(
     ffi, lib = get_ffi_and_lib()
     grouped = False
     group_labels: list[str] | None = None
+    group_membership: dict[str, list[int]] | None = None
     try:
         check_status(
             lib.librsbint_set_iqa_options(
@@ -313,7 +373,17 @@ def run_iqa(
                 int(fmm_batch_cap),
             )
         )
-        grouped, group_labels = _configure_basin_groups(ffi, lib, basin_groups)
+        grouped, group_labels, group_membership = _configure_basin_groups(
+            ffi,
+            lib,
+            basin_groups,
+            system=system,
+            basis=basis,
+            state=state,
+            partition=partition,
+            grid=active_grid,
+            unmapped_basins=unmapped_basins,
+        )
 
         natom = system.natom
         out_nb = ffi.new("int32_t *")
@@ -424,6 +494,11 @@ def run_iqa(
                     "localize_mos": bool(localize_mos),
                     "eps_screen": float(eps_screen),
                     "grouped_fragments": bool(grouped),
+                    **(
+                        {"fragment_groups": group_membership}
+                        if group_membership is not None
+                        else {}
+                    ),
                 },
                 partition_kind=partition.kind,
                 basin_labels=labels,
@@ -597,6 +672,11 @@ def run_iqa(
                     "eps_fmm": float(eps_fmm),
                     "duffy_order": int(duffy_order),
                     "grouped_fragments": bool(grouped),
+                    **(
+                        {"fragment_groups": group_membership}
+                        if group_membership is not None
+                        else {}
+                    ),
                 },
                 partition_kind=partition.kind,
                 basin_labels=labels,
@@ -721,6 +801,7 @@ def run_iqa(
                 "localize_mos": bool(localize_mos),
                 "eps_screen": float(eps_screen),
                 "grouped_fragments": bool(grouped),
+                **({"fragment_groups": group_membership} if group_membership is not None else {}),
             },
             partition_kind=partition.kind,
             basin_labels=labels,
