@@ -1,4 +1,5 @@
 # Compiler options for Debug, Release, and Reproducible build modes
+# Supports GNU gfortran, Intel Classic (ifort), Intel LLVM (ifx), LLVM Flang, and NVHPC.
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type (Debug, Release, Reproducible)" FORCE)
@@ -27,15 +28,21 @@ function(librsbint_apply_compiler_options target_name)
       )
       target_compile_definitions(${target_name} PRIVATE LIBRSBINT_REPRODUCIBLE=1)
     else()
-      # Release: fast but strictly avoids unsafe fast-math
+      # Release: fast while strictly avoiding unsafe fast-math
       target_compile_options(${target_name} PRIVATE
         $<$<COMPILE_LANGUAGE:Fortran>:-O3 -fno-fast-math -fprotect-parens>
       )
       if(LIBRSBINT_MARCH_NATIVE)
         target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-march=native>)
+      elseif(LIBRSBINT_PORTABLE_ARCH)
+        target_compile_options(${target_name} PRIVATE
+          $<$<COMPILE_LANGUAGE:Fortran>:-march=${LIBRSBINT_PORTABLE_ARCH}>
+        )
       endif()
     endif()
+
   elseif(CMAKE_Fortran_COMPILER_ID MATCHES "Intel")
+    # Covers both Intel Classic (ifort) and Intel LLVM (ifx / IntelLLVM)
     target_compile_options(${target_name} PRIVATE
       $<$<COMPILE_LANGUAGE:Fortran>:-fpp -stand f18 -warn all -implicitnone>
     )
@@ -45,13 +52,54 @@ function(librsbint_apply_compiler_options target_name)
       )
     elseif(CMAKE_BUILD_TYPE STREQUAL "Reproducible")
       target_compile_options(${target_name} PRIVATE
-        $<$<COMPILE_LANGUAGE:Fortran>:-O2 -fp-model strict -fma->
+        $<$<COMPILE_LANGUAGE:Fortran>:-O2 -fp-model=strict -no-fma>
       )
       target_compile_definitions(${target_name} PRIVATE LIBRSBINT_REPRODUCIBLE=1)
     else()
       target_compile_options(${target_name} PRIVATE
-        $<$<COMPILE_LANGUAGE:Fortran>:-O3 -fp-model precise>
+        $<$<COMPILE_LANGUAGE:Fortran>:-O3 -fp-model=precise>
       )
+      if(LIBRSBINT_MARCH_NATIVE)
+        target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-xHost>)
+      elseif(LIBRSBINT_PORTABLE_ARCH)
+        target_compile_options(${target_name} PRIVATE
+          $<$<COMPILE_LANGUAGE:Fortran>:-march=${LIBRSBINT_PORTABLE_ARCH}>
+        )
+      endif()
+    endif()
+
+  elseif(CMAKE_Fortran_COMPILER_ID MATCHES "Flang")
+    target_compile_options(${target_name} PRIVATE
+      $<$<COMPILE_LANGUAGE:Fortran>:-cpp -fimplicit-none>
+    )
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+      target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-O0 -g>)
+    elseif(CMAKE_BUILD_TYPE STREQUAL "Reproducible")
+      target_compile_options(${target_name} PRIVATE
+        $<$<COMPILE_LANGUAGE:Fortran>:-O2 -g -ffp-contract=off>
+      )
+      target_compile_definitions(${target_name} PRIVATE LIBRSBINT_REPRODUCIBLE=1)
+    else()
+      target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-O3>)
+      if(LIBRSBINT_MARCH_NATIVE)
+        target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-mcpu=native>)
+      endif()
+    endif()
+
+  elseif(CMAKE_Fortran_COMPILER_ID STREQUAL "NVHPC")
+    target_compile_options(${target_name} PRIVATE
+      $<$<COMPILE_LANGUAGE:Fortran>:-Mpreprocess -Mdclchk>
+    )
+    if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+      target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-O0 -g -C -traceback>)
+    elseif(CMAKE_BUILD_TYPE STREQUAL "Reproducible")
+      target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-O2 -Kieee -Mnofma>)
+      target_compile_definitions(${target_name} PRIVATE LIBRSBINT_REPRODUCIBLE=1)
+    else()
+      target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-O3 -Kieee>)
+      if(LIBRSBINT_MARCH_NATIVE)
+        target_compile_options(${target_name} PRIVATE $<$<COMPILE_LANGUAGE:Fortran>:-tp=native>)
+      endif()
     endif()
   endif()
 endfunction()

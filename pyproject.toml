@@ -60,8 +60,20 @@ dev = [
 [tool.scikit-build]
 minimum-version = "build-system.requires"
 wheel.packages = ["python/librsbint"]
+wheel.py-api = "py3"
 cmake.build-type = "Release"
 build-dir = "build/{wheel_tag}"
+sdist.exclude = [
+    ".deps",
+    "build",
+    "build-*",
+    "site",
+    "coverage-html",
+    "coverage-summary.json",
+    ".coverage*",
+    "dist",
+    "wheelhouse",
+]
 
 [tool.scikit-build.cmake.define]
 LIBRSBINT_BUILD_TESTS = "OFF"

@@ -34,6 +34,30 @@ if rank == 0:
     print(res.summary_table())
 ```
 
+### Slurm Batch Script Template (Single 64-Core Fat Node)
+```bash
+#!/bin/bash
+#SBATCH --job-name=tm-iqa
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=8
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=128G
+#SBATCH --time=04:00:00
+
+export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
+export OMP_PROC_BIND=close
+export OMP_PLACES=cores
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+
+srun python run_tm_iqa.py
+```
+
+### HPC Compiler & Build Presets
+`librsbint` ships [CMakePresets.json](https://github.com/rlaplaza-lab/librsbint/blob/main/CMakePresets.json) and `scripts/build_deps.sh` for non-root cluster builds across GNU (`gfortran`), Intel oneAPI (`ifx`/`ifort` + MKL), Cray (`ftn`), LLVM Flang, and NVHPC:
+- `FindLibxc.cmake` and `FindFMM3D.cmake` automatically honor `LIBXC_ROOT`, `FMM3D_ROOT`, `EBROOTLIBXC`/`EBROOTFMM3D` (EasyBuild), `CONDA_PREFIX`, `SPACK_VIEW`, and `pkg-config`, and support both shared and static libraries.
+- Pass `-DLIBRSBINT_REQUIRE_MPI=ON -DLIBRSBINT_REQUIRE_FMM3D=ON -DLIBRSBINT_REQUIRE_LIBXC=ON` (enabled automatically in `--preset hpc-gnu` and `--preset hpc-intel`) so misconfigured module environments fail fast at configure time.
+
 ## 3. MO Localization, Screening, and PySCF Interoperability
 - By default (`localize_mos=True`, `eps_screen=1e-6` Eh), `librsbint` applies built-in **Löwdin Pipek-Mezey** orthogonal localization to the occupied space before computing $X_{AB}$ (unitary invariance guarantees exact $X_{AB}$, $\rho$, $\lambda(A)$, $\delta(A,B)$) and uses energy-audited Young $L^1$–$L^2$ pair screening plus sub-domain FMM on active cells and basins.
 - If your orbitals are **already localized in PySCF** (e.g. `pyscf.lo.PM`, `pyscf.lo.IBO`, `pyscf.lo.Boys`), pass `localize_mos=False` to preserve your exact PySCF localized orbitals directly.

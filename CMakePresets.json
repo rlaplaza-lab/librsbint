@@ -1,0 +1,97 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 20,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "release",
+      "displayName": "Release (portable)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LIBRSBINT_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "reproducible",
+      "displayName": "Reproducible (strict IEEE, no FMA)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/reproducible",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Reproducible",
+        "LIBRSBINT_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "Debug (bounds/FPE checks)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "LIBRSBINT_WARNINGS_AS_ERRORS": "ON",
+        "LIBRSBINT_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "minimal",
+      "displayName": "Minimal (zero optional dependencies)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/minimal",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LIBRSBINT_ENABLE_OPENMP": "OFF",
+        "LIBRSBINT_ENABLE_MPI": "OFF",
+        "LIBRSBINT_ENABLE_HDF5": "OFF",
+        "LIBRSBINT_ENABLE_FMM3D": "OFF",
+        "LIBRSBINT_ENABLE_LIBXC": "OFF",
+        "LIBRSBINT_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "hpc-gnu",
+      "displayName": "HPC GNU (OpenMP + MPI + FMM3D + Libxc + -march=native)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/hpc-gnu",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "LIBRSBINT_MARCH_NATIVE": "ON",
+        "LIBRSBINT_REQUIRE_OPENMP": "ON",
+        "LIBRSBINT_REQUIRE_MPI": "ON",
+        "LIBRSBINT_REQUIRE_FMM3D": "ON",
+        "LIBRSBINT_REQUIRE_LIBXC": "ON",
+        "LIBRSBINT_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "hpc-intel",
+      "displayName": "HPC Intel oneAPI (ifx/icx + MKL + MPI + FMM3D + Libxc + -xHost)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/hpc-intel",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_Fortran_COMPILER": "ifx",
+        "CMAKE_C_COMPILER": "icx",
+        "BLA_VENDOR": "Intel10_64lp",
+        "LIBRSBINT_MARCH_NATIVE": "ON",
+        "LIBRSBINT_REQUIRE_OPENMP": "ON",
+        "LIBRSBINT_REQUIRE_MPI": "ON",
+        "LIBRSBINT_REQUIRE_FMM3D": "ON",
+        "LIBRSBINT_REQUIRE_LIBXC": "ON",
+        "LIBRSBINT_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "release", "configurePreset": "release" },
+    { "name": "reproducible", "configurePreset": "reproducible" },
+    { "name": "debug", "configurePreset": "debug" },
+    { "name": "minimal", "configurePreset": "minimal" },
+    { "name": "hpc-gnu", "configurePreset": "hpc-gnu" },
+    { "name": "hpc-intel", "configurePreset": "hpc-intel" }
+  ]
+}

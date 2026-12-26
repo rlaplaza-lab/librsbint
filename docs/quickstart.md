@@ -6,15 +6,29 @@ This guide walks through installing `librsbint`, choosing grid settings, running
 
 ## 1. Installation & Feature Check
 
-### Basic Install (OpenMP + Direct Coulomb)
+### Prebuilt Wheels (Linux x86_64/aarch64 & macOS Apple Silicon/Intel)
+Prebuilt `py3-none-*` wheels bundle **OpenMP, Flatiron FMM3D, and Libxc** out of the box (no MPI, since MPI fabrics are cluster-specific):
 ```bash
-pip install .
+pip install librsbint
 ```
 
-### Recommended Install for Large Molecules (FMM3D + Libxc + OpenMP + MPI)
-For fast $O(N_q)$ Coulomb/exchange integration and Francisco (2016) DFT-IQA, point CMake to [Flatiron FMM3D](https://github.com/flatironinstitute/FMM3D) and Libxc:
+### Building from Source on HPC Clusters (with Cluster MPI + Native SIMD)
+On multi-core HPC nodes and clusters, build from source against your site's MPI, BLAS/LAPACK (OpenBLAS / MKL / Cray LibSci), and native CPU instruction set (`-march=native` / `-xHost`):
 ```bash
-CMAKE_ARGS="-DFMM3D_ROOT=/path/to/fmm3d -DLIBXC_ROOT=/path/to/libxc" pip install .
+# 1. Build FMM3D + Libxc into a local prefix (no root required):
+ARCH_FLAGS="-march=native" ./scripts/build_deps.sh .deps/local
+
+# 2. Build & install Python package against cluster MPI + FMM3D + Libxc:
+CMAKE_ARGS="-DFMM3D_ROOT=$PWD/.deps/local -DLIBXC_ROOT=$PWD/.deps/local \
+  -DLIBRSBINT_MARCH_NATIVE=ON -DLIBRSBINT_REQUIRE_OPENMP=ON \
+  -DLIBRSBINT_REQUIRE_MPI=ON -DLIBRSBINT_REQUIRE_FMM3D=ON \
+  -DLIBRSBINT_REQUIRE_LIBXC=ON" \
+  pip install --no-build-isolation --no-binary librsbint .
+
+# Or build the native Fortran/C library using curated CMakePresets.json:
+FMM3D_ROOT=$PWD/.deps/local LIBXC_ROOT=$PWD/.deps/local cmake --preset hpc-gnu
+cmake --build --preset hpc-gnu
+# (Use --preset hpc-intel for Intel oneAPI ifx/icx + MKL)
 ```
 Verify what your build has enabled:
 ```python

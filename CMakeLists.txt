@@ -9,7 +9,12 @@ option(LIBRSBINT_ENABLE_MPI "Enable MPI distributed-memory parallelism" ON)
 option(LIBRSBINT_ENABLE_HDF5 "Enable native Fortran HDF5 I/O if found" ON)
 option(LIBRSBINT_ENABLE_FMM3D "Enable FMM3D far-field Coulomb backend if found" ON)
 option(LIBRSBINT_ENABLE_LIBXC "Enable Libxc DFT functional backend if found" ON)
+option(LIBRSBINT_REQUIRE_OPENMP "Fail configure if OpenMP is not found" OFF)
+option(LIBRSBINT_REQUIRE_MPI "Fail configure if Fortran MPI is not found" OFF)
+option(LIBRSBINT_REQUIRE_FMM3D "Fail configure if FMM3D is not found" OFF)
+option(LIBRSBINT_REQUIRE_LIBXC "Fail configure if Libxc is not found" OFF)
 option(LIBRSBINT_MARCH_NATIVE "Opt-in architecture-specific flags in Release mode" OFF)
+set(LIBRSBINT_PORTABLE_ARCH "" CACHE STRING "Optional portable -march target for Release wheel builds (e.g. x86-64-v2)")
 option(LIBRSBINT_WARNINGS_AS_ERRORS "Treat Fortran compiler warnings as errors" OFF)
 option(LIBRSBINT_BUILD_TESTS "Build Fortran/C unit and analytic tests" ON)
 
@@ -68,6 +73,19 @@ if(LIBRSBINT_ENABLE_LIBXC)
   if(Libxc_FOUND)
     set(HAVE_LIBXC 1)
   endif()
+endif()
+
+if(HAVE_OPENMP EQUAL 0 AND LIBRSBINT_REQUIRE_OPENMP)
+  message(FATAL_ERROR "LIBRSBINT_REQUIRE_OPENMP=ON but Fortran OpenMP was not found.")
+endif()
+if(HAVE_MPI EQUAL 0 AND LIBRSBINT_REQUIRE_MPI)
+  message(FATAL_ERROR "LIBRSBINT_REQUIRE_MPI=ON but Fortran MPI (mpi.mod) was not found.")
+endif()
+if(HAVE_FMM3D EQUAL 0 AND LIBRSBINT_REQUIRE_FMM3D)
+  message(FATAL_ERROR "LIBRSBINT_REQUIRE_FMM3D=ON but FMM3D was not found. Set FMM3D_ROOT or run scripts/build_deps.sh.")
+endif()
+if(HAVE_LIBXC EQUAL 0 AND LIBRSBINT_REQUIRE_LIBXC)
+  message(FATAL_ERROR "LIBRSBINT_REQUIRE_LIBXC=ON but Libxc was not found. Set LIBXC_ROOT or run scripts/build_deps.sh.")
 endif()
 
 # Capture git hash if available
@@ -170,11 +188,29 @@ add_library(librsbint::librsbint ALIAS rsbint)
 set_target_properties(rsbint PROPERTIES
   OUTPUT_NAME "rsbint"
   EXPORT_NAME "librsbint"
-  VERSION ${PROJECT_VERSION}
-  SOVERSION 0
   POSITION_INDEPENDENT_CODE ON
-  INSTALL_RPATH_USE_LINK_PATH TRUE
+  MACOSX_RPATH ON
 )
+
+if(DEFINED SKBUILD)
+  if(APPLE)
+    set_target_properties(rsbint PROPERTIES
+      INSTALL_RPATH "@loader_path"
+      INSTALL_RPATH_USE_LINK_PATH FALSE
+    )
+  else()
+    set_target_properties(rsbint PROPERTIES
+      INSTALL_RPATH "\$ORIGIN"
+      INSTALL_RPATH_USE_LINK_PATH FALSE
+    )
+  endif()
+else()
+  set_target_properties(rsbint PROPERTIES
+    VERSION ${PROJECT_VERSION}
+    SOVERSION 0
+    INSTALL_RPATH_USE_LINK_PATH TRUE
+  )
+endif()
 
 target_include_directories(rsbint
   PUBLIC
@@ -209,17 +245,25 @@ endif()
 if(HAVE_FMM3D)
   target_compile_definitions(rsbint PRIVATE HAVE_FMM3D=1)
   target_link_libraries(rsbint PRIVATE FMM3D::fmm3d)
-  get_filename_component(_fmm3d_lib_dir "${FMM3D_LIBRARY}" DIRECTORY)
-  set_property(TARGET rsbint APPEND PROPERTY BUILD_RPATH "${_fmm3d_lib_dir}")
-  set_property(TARGET rsbint APPEND PROPERTY INSTALL_RPATH "${_fmm3d_lib_dir}")
+  if(NOT FMM3D_IS_STATIC)
+    get_filename_component(_fmm3d_lib_dir "${FMM3D_LIBRARY}" DIRECTORY)
+    set_property(TARGET rsbint APPEND PROPERTY BUILD_RPATH "${_fmm3d_lib_dir}")
+    if(NOT DEFINED SKBUILD OR APPLE)
+      set_property(TARGET rsbint APPEND PROPERTY INSTALL_RPATH "${_fmm3d_lib_dir}")
+    endif()
+  endif()
 endif()
 
 if(HAVE_LIBXC)
   target_compile_definitions(rsbint PRIVATE HAVE_LIBXC=1)
   target_link_libraries(rsbint PRIVATE Libxc::xc)
-  get_filename_component(_libxc_lib_dir "${Libxc_C_LIBRARY}" DIRECTORY)
-  set_property(TARGET rsbint APPEND PROPERTY BUILD_RPATH "${_libxc_lib_dir}")
-  set_property(TARGET rsbint APPEND PROPERTY INSTALL_RPATH "${_libxc_lib_dir}")
+  if(NOT Libxc_IS_STATIC)
+    get_filename_component(_libxc_lib_dir "${Libxc_C_LIBRARY}" DIRECTORY)
+    set_property(TARGET rsbint APPEND PROPERTY BUILD_RPATH "${_libxc_lib_dir}")
+    if(NOT DEFINED SKBUILD OR APPLE)
+      set_property(TARGET rsbint APPEND PROPERTY INSTALL_RPATH "${_libxc_lib_dir}")
+    endif()
+  endif()
 endif()
 
 librsbint_apply_compiler_options(rsbint)

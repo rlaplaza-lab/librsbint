@@ -1,0 +1,287 @@
+name: Wheels & Publish
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - CMakeLists.txt
+      - CMakePresets.json
+      - cmake/**
+      - pyproject.toml
+      - include/**
+      - src/**
+      - python/**
+      - scripts/build_deps.sh
+      - .github/workflows/wheels.yml
+  pull_request:
+    branches: [main]
+    paths:
+      - CMakeLists.txt
+      - CMakePresets.json
+      - cmake/**
+      - pyproject.toml
+      - include/**
+      - src/**
+      - python/**
+      - scripts/build_deps.sh
+      - .github/workflows/wheels.yml
+  workflow_dispatch:
+    inputs:
+      publish_target:
+        description: "Publish target after building & verifying wheels"
+        type: choice
+        default: none
+        options:
+          - none
+          - testpypi
+          - pypi
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wheels-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-sdist:
+    name: sdist
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build and check sdist
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --sdist --outdir dist
+          twine check dist/*.tar.gz
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+
+  build-wheels-linux:
+    name: wheel (manylinux_2_28_${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            image: quay.io/pypa/manylinux_2_28_x86_64
+            portable_arch: x86-64-v2
+            deps_arch_flags: "-march=x86-64-v2"
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64
+            portable_arch: ""
+            deps_arch_flags: ""
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Cache FMM3D + Libxc (manylinux_2_28_${{ matrix.arch }})
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: ~/.deps/manylinux_2_28_${{ matrix.arch }}
+          key: wheel-deps-manylinux228-${{ matrix.arch }}-fmm3d-v2.1.0-libxc-6.2.2-v1
+
+      - name: Build, repair, and verify wheel in manylinux_2_28 container
+        env:
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ matrix.image }}
+          PORTABLE_ARCH: ${{ matrix.portable_arch }}
+          DEPS_ARCH_FLAGS: ${{ matrix.deps_arch_flags }}
+        run: |
+          mkdir -p "$HOME/.deps/manylinux_2_28_${ARCH}" wheelhouse
+          docker run --rm \
+            -e ARCH="$ARCH" \
+            -e PORTABLE_ARCH="$PORTABLE_ARCH" \
+            -e DEPS_ARCH_FLAGS="$DEPS_ARCH_FLAGS" \
+            -v "$PWD:/io" \
+            -v "$HOME/.deps/manylinux_2_28_${ARCH}:/deps" \
+            "$IMAGE" bash -euxo pipefail -c '
+              dnf install -y --enablerepo=powertools openblas-devel || dnf install -y openblas-devel
+
+              if [ ! -f /deps/lib/libfmm3d.so ] || [ ! -f /deps/lib/libxc.so ]; then
+                ARCH_FLAGS="$DEPS_ARCH_FLAGS" /io/scripts/build_deps.sh /deps
+              fi
+
+              PY=/opt/python/cp312-cp312/bin/python
+              "$PY" -m pip install --upgrade pip build
+              CMAKE_EXTRA=""
+              if [ -n "$PORTABLE_ARCH" ]; then
+                CMAKE_EXTRA="-DLIBRSBINT_PORTABLE_ARCH=${PORTABLE_ARCH}"
+              fi
+              export CMAKE_ARGS="-DFMM3D_ROOT=/deps -DLIBXC_ROOT=/deps -DLIBRSBINT_ENABLE_MPI=OFF -DLIBRSBINT_ENABLE_HDF5=OFF -DLIBRSBINT_REQUIRE_OPENMP=ON -DLIBRSBINT_REQUIRE_FMM3D=ON -DLIBRSBINT_REQUIRE_LIBXC=ON -DLIBRSBINT_WARNINGS_AS_ERRORS=ON ${CMAKE_EXTRA}"
+              mkdir -p /tmp/raw-wheels
+              "$PY" -m build --wheel --outdir /tmp/raw-wheels /io
+
+              LD_LIBRARY_PATH="/deps/lib:${LD_LIBRARY_PATH:-}" \
+                auditwheel repair --plat "manylinux_2_28_${ARCH}" -w /io/wheelhouse /tmp/raw-wheels/*.whl
+              ls -lh /io/wheelhouse/
+
+              # Verify repaired wheel in a clean venv with zero external library paths
+              unset LD_LIBRARY_PATH LIBRSBINT_LIB
+              "$PY" -m venv /tmp/test-venv
+              /tmp/test-venv/bin/pip install --upgrade pip pytest
+              /tmp/test-venv/bin/pip install /io/wheelhouse/librsbint-*.whl
+              OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 \
+                /tmp/test-venv/bin/pytest /io/tests/python -v
+              OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 \
+                /tmp/test-venv/bin/python /io/.github/scripts/verify_wheel.py
+            '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-linux-${{ matrix.arch }}
+          path: wheelhouse/*.whl
+
+  build-wheels-macos:
+    name: wheel (${{ matrix.os }} / ${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Locate Homebrew gfortran, cmake, and ninja
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          GFORTRAN="$(command -v gfortran || command -v gfortran-15 || command -v gfortran-14 || command -v gfortran-13 || true)"
+          if [ -z "$GFORTRAN" ]; then
+            brew install gcc
+            GFORTRAN="$(command -v gfortran || command -v gfortran-15 || command -v gfortran-14 || command -v gfortran-13)"
+          fi
+          command -v ninja >/dev/null 2>&1 || brew install ninja
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          echo "GFORTRAN=$GFORTRAN" >> "$GITHUB_ENV"
+          "$GFORTRAN" --version
+
+      - name: Cache FMM3D + Libxc (macos-${{ matrix.arch }})
+        id: cache-deps
+        uses: actions/cache@v4
+        with:
+          path: ~/.deps/macos-${{ matrix.arch }}
+          key: wheel-deps-macos-${{ matrix.arch }}-fmm3d-v2.1.0-libxc-6.2.2-v1
+
+      - name: Build FMM3D + Libxc (on cache miss)
+        if: steps.cache-deps.outputs.cache-hit != 'true'
+        run: |
+          FC="$GFORTRAN" CC=clang CXX=clang++ ARCH_FLAGS="" \
+            ./scripts/build_deps.sh "$HOME/.deps/macos-${{ matrix.arch }}"
+
+      - name: Build, delocate, and verify macOS wheel
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          DEPS="$HOME/.deps/macos-${ARCH}"
+          python -m pip install --upgrade pip build delocate pytest
+          mkdir -p raw-wheels wheelhouse
+
+          CMAKE_ARGS="-DCMAKE_Fortran_COMPILER=${GFORTRAN} -DCMAKE_C_COMPILER=clang -DBLA_VENDOR=Apple -DFMM3D_ROOT=${DEPS} -DLIBXC_ROOT=${DEPS} -DLIBRSBINT_ENABLE_MPI=OFF -DLIBRSBINT_ENABLE_HDF5=OFF -DLIBRSBINT_REQUIRE_OPENMP=ON -DLIBRSBINT_REQUIRE_FMM3D=ON -DLIBRSBINT_REQUIRE_LIBXC=ON -DLIBRSBINT_WARNINGS_AS_ERRORS=ON" \
+            python -m build --wheel --outdir raw-wheels .
+
+          delocate-wheel --require-archs "${ARCH}" -w wheelhouse -v raw-wheels/*.whl
+          delocate-listdeps --depending wheelhouse/*.whl
+          ls -lh wheelhouse/
+
+          # Verify delocated wheel in a clean venv with zero external library paths
+          unset DYLD_LIBRARY_PATH LIBRSBINT_LIB
+          python -m venv test-venv
+          test-venv/bin/pip install --upgrade pip pytest
+          test-venv/bin/pip install wheelhouse/librsbint-*.whl
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 \
+            test-venv/bin/pytest tests/python -v
+          OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 \
+            test-venv/bin/python .github/scripts/verify_wheel.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos-${{ matrix.arch }}
+          path: wheelhouse/*.whl
+
+  publish-github-release:
+    name: GitHub Release
+    needs: [build-sdist, build-wheels-linux, build-wheels-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd artifacts
+          sha256sum *.whl *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" *.whl *.tar.gz SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" *.whl *.tar.gz SHA256SUMS.txt \
+              --title "librsbint ${TAG}" --generate-notes
+          fi
+
+  publish-pypi:
+    name: Publish to PyPI / TestPyPI
+    needs: [build-sdist, build-wheels-linux, build-wheels-macos]
+    if: >
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_target != 'none')
+    runs-on: ubuntu-24.04
+    environment:
+      name: ${{ (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi') && 'testpypi' || 'pypi' }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify distributions with twine
+        run: |
+          python -m pip install --upgrade pip twine
+          twine check dist/*
+
+      - name: Publish to TestPyPI (OIDC Trusted Publisher)
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi'
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+
+      - name: Publish to PyPI (OIDC Trusted Publisher)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi')
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

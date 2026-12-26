@@ -449,9 +449,13 @@ jobs:
           python -m pytest tests/python -q
 
   cross-platform:
-    name: cross-platform (macOS gfortran)
-    runs-on: macos-15-intel
+    name: cross-platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
     steps:
       - uses: actions/checkout@v5
 
@@ -481,6 +485,7 @@ jobs:
             -DLIBRSBINT_ENABLE_MPI=OFF \
             -DLIBRSBINT_ENABLE_FMM3D=OFF \
             -DLIBRSBINT_ENABLE_LIBXC=OFF \
+            -DLIBRSBINT_REQUIRE_OPENMP=ON \
             -DLIBRSBINT_WARNINGS_AS_ERRORS=ON \
             -DLIBRSBINT_BUILD_TESTS=ON
           cmake --build build -j "$(sysctl -n hw.ncpu)"
