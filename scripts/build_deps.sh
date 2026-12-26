@@ -90,7 +90,13 @@ if [[ "${BUILD_LIBXC}" == "1" ]]; then
   curl -fsSL --retry 3 "${LIBXC_URL}" -o "${WORK_DIR}/libxc.tar.gz"
   tar -xzf "${WORK_DIR}/libxc.tar.gz" -C "${WORK_DIR}"
 
+  CMAKE_GEN_ARGS=()
+  if command -v ninja >/dev/null 2>&1; then
+    CMAKE_GEN_ARGS=(-G Ninja)
+  fi
   cmake -S "${WORK_DIR}/libxc-${LIBXC_VERSION}" -B "${WORK_DIR}/libxc-build" \
+    "${CMAKE_GEN_ARGS[@]}" \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_C_COMPILER="${CC}" \
     -DCMAKE_C_FLAGS="-O3 ${ARCH_FLAGS}" \
