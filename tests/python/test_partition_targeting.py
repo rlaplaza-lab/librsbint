@@ -110,7 +110,10 @@ def test_partition_report_selection_tables_and_json(tmp_path: Path) -> None:
     assert rep_reloaded.labels == rep.labels
     assert rep_reloaded.atom_to_basin == rep.atom_to_basin
     assert rep_reloaded.non_nuclear_basins == rep.non_nuclear_basins
-    assert np.allclose(rep_reloaded.basin(2).coords_bohr, rep.basin(2).coords_bohr)  # type: ignore[arg-type]
+    c_orig = rep.basin(2).coords_bohr
+    c_reloaded = rep_reloaded.basin(2).coords_bohr
+    assert c_orig is not None and c_reloaded is not None
+    assert np.allclose(c_reloaded, c_orig)
 
     # Error handling
     with pytest.raises(KeyError):
