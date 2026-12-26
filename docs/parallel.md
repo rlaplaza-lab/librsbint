@@ -26,7 +26,13 @@ How work is distributed across MPI ranks:
 - **Classical Coulomb $J_{AB}$**: Source basins $B$ and CSR near-field cell pairs are distributed across ranks.
 - **One-electron, semilocal XC, and 2-RDM factors**: Distributed across cells / factors with minimal collective reduction.
 
-Restrict final HDF5/summary writes to rank 0.
+Restrict final HDF5/summary writes to rank 0 using `lr.mpi_rank_size()`:
+```python
+rank, nprocs = lr.mpi_rank_size()
+if rank == 0:
+    res.to_hdf5("complex_iqa.h5")
+    print(res.summary_table())
+```
 
 ## 3. MO Localization, Screening, and PySCF Interoperability
 - By default (`localize_mos=True`, `eps_screen=1e-6` Eh), `librsbint` applies built-in **Löwdin Pipek-Mezey** orthogonal localization to the occupied space before computing $X_{AB}$ (unitary invariance guarantees exact $X_{AB}$, $\rho$, $\lambda(A)$, $\delta(A,B)$) and uses energy-audited Young $L^1$–$L^2$ pair screening plus sub-domain FMM on active cells and basins.

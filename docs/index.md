@@ -3,21 +3,30 @@
 CPU-only real-space basin integration and Interacting Quantum Atoms (IQA) energy-decomposition engine written in Fortran 2008/2018 with a stable `ISO_C_BINDING` C ABI (`include/librsbint.h`) and Python 3 (`cffi`) bindings.
 
 ## Capabilities
-- **Arbitrary 3D Real-Space Basins**: QTAIM ($\nabla\rho$), Electron Localization Function ($\nabla\eta$, exact analytic gradients), analytic implicit domains, disconnected regions, and boolean basin combinations (`intersection`, `union`, `difference`, `common_refinement`).
-- **Adaptive Quadrature & Singularities**: Tensor-product Gauss-Legendre octree quadrature, 6-pyramid Duffy nuclear singularity treatment, continuous-cell near-field Coulomb quadrature, and a posteriori finite-domain tail audits.
-- **One- & Two-Electron Pathways**:
-  - Populations, basin volumes, kinetic energies ($\tau$ & Laplacian gauge), $V_{en}$, dipoles, Silvi ELF population variances $\sigma^2$, relative fluctuations $\lambda_F$, and QTAIM$\cap$ELF bond polarity.
-  - Classical Coulomb $J_{AB}$ via continuous-cell Direct reference or Flatiron **FMM3D** (`lfmm3d_s_c_p_vec`).
-  - Exact HF/KS determinant exchange $X_{AB}$, localization/delocalization indices, and unitary occupied-orbital rotation invariance.
+- **Unified Wavefunction Input**: Load directly from `.wfn`, `.wfx`, `.fchk`, `.molden` (ORCA, PySCF, Psi4, Molpro), canonical HDF5, live PySCF (`RHF`/`UHF`/`RKS`/`UKS`/`CASSCF`/`MP2`), live Psi4, or raw NumPy AO density matrices — with automatic exact overlap & idempotency audits.
+- **Arbitrary 3D Real-Space Basins**: QTAIM ($\nabla\rho$), Electron Localization Function ($\nabla\eta$, exact analytic gradients), spin densities, kinetic energy density $\tau$, negative Laplacian $-\nabla^2\rho$ (VSCC), implicit domains, and boolean combinations (`aim & elf`, `|`, `-`).
+- **Two-Stage Inspect & Target Workflows**: Inspect any partition (`part.describe(wf)`) to examine atomic, non-nuclear (NNA), ELF core/valence/lone-pair, or `aim+elf` basins before targeting named fragments upfront (`basin_groups=...`) or post-hoc (`res.group(...)`).
+- **Scaled Two-Electron & DFT/2-RDM Engines**:
+  - Classical Coulomb $J_{AB}$ via continuous-cell Direct solver or Flatiron **FMM3D** (`backend="auto"`), with $O(N_{\text{cells}} \log N_{\text{cells}})$ CSR near-field graphs and batched `DGEMM`.
+  - Exact HF/KS determinant exchange $X_{AB}$ with built-in Löwdin Pipek–Mezey localization (or pre-localized PySCF orbitals), energy-audited pair screening, and two-regime support-sparse FMM3D.
   - **DFT-IQA** implementing Francisco, Casals-Sainz, Rocha-Rinza, and Martín Pendás (*Theor. Chem. Acc.* 135, 2016) via **Libxc**.
-  - **Correlated 2-RDM IQA** via exact indefinite `DSYEV` MO-pair factorization (`CASSCF`, `MP2`, generic 2-RDM) with energy-audited screening and low-rank compression.
+  - **Correlated 2-RDM & Active-Space CAS IQA** (`n_core` + compact active-space RDMs) via exact indefinite `DSYEV` factorization.
+- **Fat-Node & Cluster Parallelism**: OpenMP shared-memory parallelism plus hybrid MPI + OpenMP distribution across cells, basins, orbital pairs, and 2-RDM factors.
 
-## Quick Build
+## Quick Start
 ```bash
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j && ctest --test-dir build --output-on-failure
-# or Python wheel install:
-pip install .
+# Install Python package (pass FMM3D_ROOT / LIBXC_ROOT for full acceleration & DFT-IQA)
+CMAKE_ARGS="-DFMM3D_ROOT=/path/to/fmm3d -DLIBXC_ROOT=/path/to/libxc" pip install .
 ```
 
-See [API Reference](api.md), [Theory](theory.md), and [Conventions](conventions.md) for details.
+```python
+import librsbint as lr
+
+with lr.load("h2o.fchk") as wf, wf.partition("aim") as part:
+    res = wf.run_iqa(part, method="dft", functional="pbe0", quality="standard")
+    print(res.summary_table())
+    print(res.interaction_table(units="kcal/mol"))
+    res.to_hdf5("h2o_pbe0.h5")
+```
+
+Start with [Quickstart & Recipes](quickstart.md), then see [API Reference](api.md), [Parallelism & Performance](parallel.md), and [Conventions & Units](conventions.md).

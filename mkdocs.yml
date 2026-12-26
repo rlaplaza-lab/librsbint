@@ -25,21 +25,27 @@ theme:
 
 nav:
   - Home: index.md
+  - Quickstart & Recipes: quickstart.md
+  - API Reference: api.md
+  - Parallelism & Performance: parallel.md
+  - Formats & HDF5 Schema: formats.md
   - Theory & Methods:
       - Real-Space Integration & IQA: theory.md
       - Conventions & Units: conventions.md
       - Francisco 2016 DFT-IQA Equations: pendas_equations.md
-  - Usage & Engineering:
-      - API Reference: api.md
-      - HDF5 Format Specification: formats.md
-      - Parallelism & Performance: parallel.md
       - Verification & Validation: validation.md
 
 plugins:
   - search
 
 markdown_extensions:
+  - pymdownx.arithmatex:
+      generic: true
   - pymdownx.superfences
   - tables
   - toc:
       permalink: true
+
+extra_javascript:
+  - javascripts/mathjax.js
+  - https://unpkg.com/mathjax@3/es5/tex-mml-chtml.js

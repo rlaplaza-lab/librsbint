@@ -60,9 +60,9 @@ def _find_library() -> Path:
         Path(__file__).resolve().parent / "librsbint.so",
         Path(__file__).resolve().parent / "librsbint.dylib",
         root / "build" / "librsbint.so",
-        root / "build-debug" / "librsbint.so",
         root / "build-release" / "librsbint.so",
         root / "build-repro" / "librsbint.so",
+        root / "build-debug" / "librsbint.so",
     ]
     for cand in candidates:
         if cand.exists():
@@ -141,3 +141,20 @@ def active_handles() -> int:
     cnt = ffi.new("int32_t *")
     check_status(lib.librsbint_active_handles(cnt))
     return int(cnt[0])
+
+
+def mpi_rank_size() -> tuple[int, int]:
+    """Return ``(rank, nprocs)`` for the initialized MPI communicator (``(0, 1)`` without MPI)."""
+    ffi, lib = get_ffi_and_lib()
+    rank = ffi.new("int32_t *")
+    nprocs = ffi.new("int32_t *")
+    check_status(lib.librsbint_mpi_rank_size(rank, nprocs))
+    return int(rank[0]), int(nprocs[0])
+
+
+def omp_max_threads() -> int:
+    """Return the active OpenMP maximum thread count (``1`` when built without OpenMP)."""
+    ffi, lib = get_ffi_and_lib()
+    nt = ffi.new("int32_t *")
+    check_status(lib.librsbint_omp_max_threads(nt))
+    return int(nt[0])

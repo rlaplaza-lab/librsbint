@@ -9,7 +9,7 @@ import numpy as np
 
 from ._ffi import check_status, get_ffi_and_lib
 from .basins import BasinGroups, BasinInfo, Partition, _unpack_wf_or_sbs
-from .integrate import Grid
+from .integrate import Grid, _check_max_basins, resolve_backend
 from .model import ElectronicState, GaussianBasis, System
 from .results import Results
 
@@ -169,7 +169,7 @@ def hf_exchange(
     basis: GaussianBasis,
     state: ElectronicState,
     *,
-    backend: str = "fmm",
+    backend: str = "auto",
     eps_fmm: float = 1e-7,
     localize_mos: bool = True,
     eps_screen: float = 1e-6,
@@ -179,8 +179,7 @@ def hf_exchange(
 ) -> dict[str, np.ndarray | float | str | bool]:
     """Compute exact HF/KS exchange matrix X_AB and localization/delocalization indices."""
     ffi, lib = get_ffi_and_lib()
-    if backend not in BACKEND_MAP:
-        raise ValueError(f"Unknown backend {backend!r}; expected 'direct' or 'fmm'")
+    resolved_backend = resolve_backend(backend)
 
     check_status(
         lib.librsbint_set_iqa_options(
@@ -203,7 +202,7 @@ def hf_exchange(
             grid.handle,
             basis.handle,
             state.handle,
-            BACKEND_MAP[backend],
+            BACKEND_MAP[resolved_backend],
             float(eps_fmm),
             int(max_basins),
             out_nb,
@@ -214,7 +213,7 @@ def hf_exchange(
             e_x,
         )
     )
-    nb = min(int(out_nb[0]), max_basins)
+    nb = _check_max_basins(int(out_nb[0]), max_basins, "hf_exchange")
     x_mat = x_buf[:nb, :nb].copy()
     return {
         "basin_ids": bids[:nb].copy(),
@@ -223,7 +222,7 @@ def hf_exchange(
         "e_exchange_intra": 0.5 * np.diag(x_mat),
         "loc_idx": loc_buf[:nb].copy(),
         "deloc_matrix": deloc_buf[:nb, :nb].copy(),
-        "backend": backend,
+        "backend": resolved_backend,
         "matrix_convention": "raw_ordered",
         "diagonal_includes_half": False,
     }
@@ -248,7 +247,7 @@ def run_iqa(
     rdm_ordering: str = "chemist",
     eig_tol: float = 1e-12,
     tol_invariant: float = 1e-6,
-    backend: str = "fmm",
+    backend: str = "auto",
     eps_fmm: float = 1e-7,
     localize_mos: bool = True,
     eps_screen: float = 1e-6,
@@ -258,10 +257,11 @@ def run_iqa(
     unmapped_basins: str = "error",
     duffy_order: int = 6,
     nuclear_policy: str = "by_basin",
-    atol: float = 1e-4,
-    max_depth: int = 5,
-    max_points: int = 60000,
-    rule_order: int = 4,
+    quality: str | None = None,
+    atol: float | None = None,
+    max_depth: int | None = None,
+    max_points: int | None = None,
+    rule_order: int | None = None,
     max_basins: int = 256,
 ) -> Results:
     """Run full real-space IQA energy decomposition on ANY real-space Partition.
@@ -305,13 +305,15 @@ def run_iqa(
         if dm2_mo is None:
             dm2_mo = getattr(wf_obj, "dm2_mo", None)
 
-    method_key = method.lower()
+    method_key = method.strip().lower()
+    if method_key == "dft":
+        method_key = "dft_pendas2016"
     if method_key not in ("hf", "dft_pendas2016", "rdm"):
         raise NotImplementedError(
-            f"Unknown or unimplemented method {method!r}; supported: 'hf', 'dft_pendas2016', 'rdm'"
+            f"Unknown or unimplemented method {method!r}; supported: 'hf', 'dft' / "
+            "'dft_pendas2016', 'rdm'"
         )
-    if backend not in BACKEND_MAP:
-        raise ValueError(f"Unknown backend {backend!r}; expected 'direct' or 'fmm'")
+    resolved_backend = resolve_backend(backend)
     if nuclear_policy not in NUCLEAR_POLICY_MAP:
         raise ValueError(
             f"Unknown nuclear_policy {nuclear_policy!r}; expected 'by_basin', 'separate', or 'auto'"
@@ -341,21 +343,33 @@ def run_iqa(
             func_label = key
 
     owns_grid = grid is None
-    active_grid = (
-        Grid.build(
-            system,
-            basis,
-            st,
-            part,
-            atol=atol,
-            max_depth=max_depth,
-            max_points=max_points,
-            rule_order=rule_order,
-        )
-        if owns_grid
-        else grid
-    )
-    assert active_grid is not None
+    if owns_grid:
+        if quality is not None:
+            active_grid = Grid.build(
+                system,
+                basis,
+                st,
+                part,
+                quality=quality,
+                atol=atol,
+                max_depth=max_depth,
+                max_points=max_points,
+                rule_order=rule_order,
+            )
+        else:
+            active_grid = Grid.build(
+                system,
+                basis,
+                st,
+                part,
+                atol=1e-4 if atol is None else atol,
+                max_depth=5 if max_depth is None else max_depth,
+                max_points=60000 if max_points is None else max_points,
+                rule_order=4 if rule_order is None else rule_order,
+            )
+    else:
+        assert grid is not None
+        active_grid = grid
 
     state = st
     partition = part
@@ -414,7 +428,7 @@ def run_iqa(
                     system.handle,
                     basis.handle,
                     state.handle,
-                    BACKEND_MAP[backend],
+                    BACKEND_MAP[resolved_backend],
                     float(eps_fmm),
                     int(duffy_order),
                     NUCLEAR_POLICY_MAP[nuclear_policy],
@@ -440,7 +454,7 @@ def run_iqa(
                     ffi.from_buffer("double *", scalars),
                 )
             )
-            nb = min(int(out_nb[0]), max_basins)
+            nb = _check_max_basins(int(out_nb[0]), max_basins, "run_iqa(hf)")
             ginfo = active_grid.info()
             perf = _fetch_last_perf(ffi, lib)
             labels = (
@@ -450,7 +464,7 @@ def run_iqa(
             )
             return Results(
                 method="hf",
-                backend=backend,
+                backend=resolved_backend,
                 nuclear_policy=nuclear_policy,
                 all_nuclei_assigned=bool(out_all_nuc[0]),
                 basin_ids=bids[:nb].copy(),
@@ -542,7 +556,7 @@ def run_iqa(
                         RDM_ORDER_MAP[rdm_ordering],
                         float(eig_tol),
                         float(tol_invariant),
-                        BACKEND_MAP[backend],
+                        BACKEND_MAP[resolved_backend],
                         float(eps_fmm),
                         int(duffy_order),
                         NUCLEAR_POLICY_MAP[nuclear_policy],
@@ -582,7 +596,7 @@ def run_iqa(
                         RDM_ORDER_MAP[rdm_ordering],
                         float(eig_tol),
                         float(tol_invariant),
-                        BACKEND_MAP[backend],
+                        BACKEND_MAP[resolved_backend],
                         float(eps_fmm),
                         int(duffy_order),
                         NUCLEAR_POLICY_MAP[nuclear_policy],
@@ -608,7 +622,7 @@ def run_iqa(
                         ffi.from_buffer("double *", scalars18),
                     )
                 )
-            nb = min(int(out_nb[0]), max_basins)
+            nb = _check_max_basins(int(out_nb[0]), max_basins, "run_iqa(rdm)")
             ginfo = active_grid.info()
             perf = _fetch_last_perf(ffi, lib)
             labels = (
@@ -618,7 +632,7 @@ def run_iqa(
             )
             return Results(
                 method="rdm",
-                backend=backend,
+                backend=resolved_backend,
                 nuclear_policy=nuclear_policy,
                 all_nuclei_assigned=bool(out_all_nuc[0]),
                 basin_ids=bids[:nb].copy(),
@@ -703,7 +717,7 @@ def run_iqa(
                 ffi.from_buffer("double *", resolved_fwts),
                 exx_ovr,
                 1 if allow_experimental_non_atomic else 0,
-                BACKEND_MAP[backend],
+                BACKEND_MAP[resolved_backend],
                 float(eps_fmm),
                 int(duffy_order),
                 NUCLEAR_POLICY_MAP[nuclear_policy],
@@ -733,7 +747,7 @@ def run_iqa(
                 ffi.from_buffer("double *", scalars),
             )
         )
-        nb = min(int(out_nb[0]), max_basins)
+        nb = _check_max_basins(int(out_nb[0]), max_basins, "run_iqa(dft)")
         ginfo = active_grid.info()
         perf = _fetch_last_perf(ffi, lib)
         domain_status = (
@@ -746,7 +760,7 @@ def run_iqa(
         )
         return Results(
             method="dft_pendas2016",
-            backend=backend,
+            backend=resolved_backend,
             nuclear_policy=nuclear_policy,
             all_nuclei_assigned=bool(out_all_nuc[0]),
             basin_ids=bids[:nb].copy(),

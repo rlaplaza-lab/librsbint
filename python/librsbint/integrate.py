@@ -7,9 +7,52 @@ from typing import Any
 
 import numpy as np
 
-from ._ffi import check_status, get_ffi_and_lib
+from ._ffi import check_status, features, get_ffi_and_lib
 from .basins import Partition, _unpack_wf_or_sbs
 from .model import ElectronicState, GaussianBasis
+
+GRID_QUALITY_PRESETS: dict[str, dict[str, int | float]] = {
+    "coarse": {
+        "atol": 2e-3,
+        "rtol": 1e-3,
+        "max_depth": 4,
+        "max_points": 20_000,
+        "rule_order": 3,
+    },
+    "standard": {
+        "atol": 1e-4,
+        "rtol": 1e-5,
+        "max_depth": 6,
+        "max_points": 120_000,
+        "rule_order": 4,
+    },
+    "tight": {
+        "atol": 2e-5,
+        "rtol": 1e-6,
+        "max_depth": 8,
+        "max_points": 400_000,
+        "rule_order": 4,
+    },
+}
+
+
+def resolve_backend(backend: str) -> str:
+    """Resolve ``'auto'`` to ``'fmm'`` (when FMM3D is built) or ``'direct'``."""
+    key = backend.strip().lower()
+    if key == "auto":
+        return "fmm" if features()["fmm3d"] else "direct"
+    if key in ("direct", "fmm"):
+        return key
+    raise ValueError(f"Unknown backend {backend!r}; expected 'auto', 'direct', or 'fmm'")
+
+
+def _check_max_basins(out_nb: int, max_basins: int, caller: str) -> int:
+    if out_nb > max_basins:
+        raise ValueError(
+            f"{caller} discovered {out_nb} basins, exceeding max_basins={max_basins}; "
+            f"re-run with max_basins={out_nb} (or higher)."
+        )
+    return out_nb
 
 
 def compensated_sum(values: np.ndarray) -> float:
@@ -41,17 +84,19 @@ class Grid:
         state: ElectronicState | None = None,
         partition: Partition | None = None,
         *,
-        atol: float = 1e-4,
-        rtol: float = 1e-5,
+        quality: str | None = None,
+        atol: float | None = None,
+        rtol: float | None = None,
         init_level: int = 2,
-        max_depth: int = 6,
-        max_points: int = 300000,
-        rule_order: int = 4,
+        max_depth: int | None = None,
+        max_points: int | None = None,
+        rule_order: int | None = None,
     ) -> Grid:
         """Build an adaptive octree quadrature grid for a partition.
 
         Accepts either ``Grid.build(wf, partition, ...)`` or legacy
-        ``Grid.build(system, basis, state, partition, ...)``.
+        ``Grid.build(system, basis, state, partition, ...)``. Pass ``quality="coarse"``,
+        ``"standard"``, or ``"tight"`` for curated presets (any explicit keyword overrides).
         """
         if hasattr(wf_or_system, "system") and hasattr(wf_or_system, "basis"):
             system, basis, st = wf_or_system.system, wf_or_system.basis, wf_or_system.state
@@ -61,6 +106,27 @@ class Grid:
             part = partition
         if part is None:
             raise TypeError("Missing Partition argument in Grid.build")
+
+        if quality is not None:
+            qkey = quality.strip().lower()
+            if qkey not in GRID_QUALITY_PRESETS:
+                raise ValueError(
+                    f"Unknown grid quality preset {quality!r}; choose from "
+                    f"{sorted(GRID_QUALITY_PRESETS)}"
+                )
+            preset = GRID_QUALITY_PRESETS[qkey]
+            r_atol = float(preset["atol"]) if atol is None else float(atol)
+            r_rtol = float(preset["rtol"]) if rtol is None else float(rtol)
+            r_depth = int(preset["max_depth"]) if max_depth is None else int(max_depth)
+            r_pts = int(preset["max_points"]) if max_points is None else int(max_points)
+            r_ord = int(preset["rule_order"]) if rule_order is None else int(rule_order)
+        else:
+            r_atol = 1e-4 if atol is None else float(atol)
+            r_rtol = 1e-5 if rtol is None else float(rtol)
+            r_depth = 6 if max_depth is None else int(max_depth)
+            r_pts = 300000 if max_points is None else int(max_points)
+            r_ord = 4 if rule_order is None else int(rule_order)
+
         ffi, lib = get_ffi_and_lib()
         h_out = ffi.new("librsbint_handle_t *")
         check_status(
@@ -69,12 +135,12 @@ class Grid:
                 basis.handle,
                 st.handle,
                 part.handle,
-                float(atol),
-                float(rtol),
+                r_atol,
+                r_rtol,
                 int(init_level),
-                int(max_depth),
-                int(max_points),
-                int(rule_order),
+                r_depth,
+                r_pts,
+                r_ord,
                 h_out,
             )
         )
@@ -169,7 +235,7 @@ def integrate_1e(
             tail,
         )
     )
-    nb = min(int(out_nb[0]), max_basins)
+    nb = _check_max_basins(int(out_nb[0]), max_basins, "integrate_1e")
     return {
         "basin_ids": bids[:nb].copy(),
         "pop_alpha": pa[:nb].copy(),
@@ -189,15 +255,14 @@ def coulomb_matrix(
     basis: GaussianBasis,
     state: ElectronicState,
     *,
-    backend: str = "fmm",
+    backend: str = "auto",
     eps_fmm: float = 1e-7,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float | str | bool]:
-    """Compute basin Coulomb matrix J_AB using 'direct' (M4) or 'fmm' (M5 FMM3D) backend."""
+    """Compute basin Coulomb matrix J_AB using ``'auto'``, ``'direct'``, or ``'fmm'`` backend."""
     ffi, lib = get_ffi_and_lib()
+    resolved = resolve_backend(backend)
     b_map = {"direct": 0, "fmm": 1}
-    if backend not in b_map:
-        raise ValueError(f"Unknown backend {backend!r}; expected 'direct' or 'fmm'")
     out_nb = ffi.new("int32_t *")
     bids = np.empty(max_basins, dtype=np.int64)
     j_buf = np.zeros((max_basins, max_basins), dtype=np.float64)
@@ -208,7 +273,7 @@ def coulomb_matrix(
             grid.handle,
             basis.handle,
             state.handle,
-            b_map[backend],
+            b_map[resolved],
             float(eps_fmm),
             int(max_basins),
             out_nb,
@@ -217,14 +282,14 @@ def coulomb_matrix(
             e_h,
         )
     )
-    nb = min(int(out_nb[0]), max_basins)
+    nb = _check_max_basins(int(out_nb[0]), max_basins, "coulomb_matrix")
     j_mat = j_buf[:nb, :nb].copy()
     return {
         "basin_ids": bids[:nb].copy(),
         "j_matrix": j_mat,
         "e_hartree": float(e_h[0]),
         "e_hartree_intra": 0.5 * np.diag(j_mat),
-        "backend": backend,
+        "backend": resolved,
         "matrix_convention": "raw_ordered",
         "diagonal_includes_half": False,
     }
@@ -271,7 +336,7 @@ def basin_overlaps(
             ffi.from_buffer("double *", vols),
         )
     )
-    nb = min(int(out_nb[0]), max_basins)
+    nb = _check_max_basins(int(out_nb[0]), max_basins, "basin_overlaps")
     return {
         "basin_ids": bids[:nb].copy(),
         "loc_idx": loc[:nb].copy(),

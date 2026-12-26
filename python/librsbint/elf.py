@@ -290,7 +290,7 @@ def integrate_elf(
     rho_vol_cut: float = 1e-3,
     include_iqa: bool = False,
     iqa_method: str = "hf",
-    iqa_backend: str = "fmm",
+    iqa_backend: str = "auto",
     eps_fmm: float = 1e-7,
     allow_experimental_dft: bool = False,
     functional: str | None = None,

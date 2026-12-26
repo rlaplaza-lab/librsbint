@@ -17,6 +17,43 @@ from ._ffi import build_summary, version
 from .basins import BasinGroups, BasinInfo
 from .io import SCHEMA_NAME, SCHEMA_VERSION
 
+ENERGY_UNIT_FACTORS: dict[str, tuple[float, str]] = {
+    "hartree": (1.0, "Eh"),
+    "eh": (1.0, "Eh"),
+    "au": (1.0, "Eh"),
+    "kcal/mol": (627.5094740631, "kcal/mol"),
+    "kcal": (627.5094740631, "kcal/mol"),
+    "kj/mol": (2625.4996394799, "kJ/mol"),
+    "kj": (2625.4996394799, "kJ/mol"),
+    "ev": (27.211386245988, "eV"),
+}
+
+
+def _energy_unit_scale(units: str) -> tuple[float, str]:
+    key = units.strip().lower()
+    if key not in ENERGY_UNIT_FACTORS:
+        raise ValueError(
+            f"Unknown energy units {units!r}; choose from 'hartree', 'kcal/mol', 'kj/mol', 'ev'"
+        )
+    return ENERGY_UNIT_FACTORS[key]
+
+
+def _decode_attr(val: Any) -> Any:
+    if isinstance(val, (bytes, np.bytes_)):
+        val = val.decode("utf-8")
+    elif isinstance(val, np.bool_):
+        return bool(val)
+    elif isinstance(val, np.integer):
+        return int(val)
+    elif isinstance(val, np.floating):
+        return float(val)
+    if isinstance(val, str) and val and val[0] in ("{", "["):
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            return val
+    return val
+
 
 @dataclass
 class Results:
@@ -86,28 +123,36 @@ class Results:
             return ik
         raise IndexError(f"Basin slot index {ik} out of range for {nb} basins")
 
-    def interaction(self, a: int | str, b: int | str) -> dict[str, float]:
-        """Return pairwise IQA interaction terms between two basins/fragments by label or index."""
+    def interaction(
+        self, a: int | str, b: int | str, *, units: str = "hartree"
+    ) -> dict[str, float]:
+        """Return pairwise IQA interaction terms between two basins/fragments by label or index.
+
+        Energy terms are scaled to ``units`` (``'hartree'``, ``'kcal/mol'``, ``'kj/mol'``,
+        ``'ev'``); ``deloc`` is always dimensionless electrons.
+        """
+        scale, _ = _energy_unit_scale(units)
         ia = self.basin_index(a)
         ib = self.basin_index(b)
         if ia == ib:
             raise ValueError("interaction(a, b) expects two distinct basins/fragments")
         out: dict[str, float] = {
-            "e_inter": float(self.e_inter[ia, ib]),
-            "v_cl": float(self.v_cl[ia, ib]),
-            "v_xc": float(self.v_xc[ia, ib]),
-            "j": float(self.j_matrix[ia, ib]),
-            "x": float(self.x_matrix[ia, ib]),
+            "e_inter": float(self.e_inter[ia, ib]) * scale,
+            "v_cl": float(self.v_cl[ia, ib]) * scale,
+            "v_xc": float(self.v_xc[ia, ib]) * scale,
+            "j": float(self.j_matrix[ia, ib]) * scale,
+            "x": float(self.x_matrix[ia, ib]) * scale,
             "deloc": float(self.deloc_matrix[ia, ib]),
         }
         if self.w_matrix is not None:
-            out["w"] = float(self.w_matrix[ia, ib])
+            out["w"] = float(self.w_matrix[ia, ib]) * scale
         if self.corr_matrix is not None:
-            out["corr"] = float(self.corr_matrix[ia, ib])
+            out["corr"] = float(self.corr_matrix[ia, ib]) * scale
         return out
 
-    def interaction_table(self, *, min_abs_e: float = 0.0) -> str:
-        """Format a sorted table of pairwise basin/fragment interactions (Eh)."""
+    def interaction_table(self, *, min_abs_e: float = 0.0, units: str = "hartree") -> str:
+        """Format a sorted table of pairwise basin/fragment interactions."""
+        scale, u_lbl = _energy_unit_scale(units)
         labels = self._resolved_labels()
         nb = len(labels)
         pairs: list[tuple[float, int, int]] = []
@@ -117,31 +162,31 @@ class Results:
                     float(self.e_inter[i, j])
                     if self.all_nuclei_assigned
                     else float(self.j_matrix[i, j] + self.x_matrix[i, j])
-                )
+                ) * scale
                 if abs(val) >= min_abs_e:
                     pairs.append((abs(val), i, j))
         pairs.sort(key=lambda item: item[0], reverse=True)
 
         header = (
             f"Pairwise Interactions ({self.partition_kind or 'generic'} | {self.method} | "
-            f"min |E| >= {min_abs_e:.1e} Eh)"
+            f"min |E| >= {min_abs_e:.1e} {u_lbl})"
         )
         col_hdr = (
-            f"{'Pair':<28s} {'E_inter (Eh)':>13s} {'V_cl (Eh)':>12s} "
-            f"{'V_xc (Eh)':>12s} {'delta(A,B)':>10s}"
+            f"{'Pair':<28s} {f'E_inter ({u_lbl})':>18s} {f'V_cl ({u_lbl})':>16s} "
+            f"{f'V_xc ({u_lbl})':>16s} {'delta(A,B)':>10s}"
         )
         sep = "-" * len(col_hdr)
         lines = [header, col_hdr, sep]
         for _, i, j in pairs:
             pair_lbl = f"{labels[i]} -- {labels[j]}"
             if self.all_nuclei_assigned:
-                ei = f"{self.e_inter[i, j]:13.6f}"
-                vcl = f"{self.v_cl[i, j]:12.6f}"
-                vxc = f"{self.v_xc[i, j]:12.6f}"
+                ei = f"{self.e_inter[i, j] * scale:18.4f}"
+                vcl = f"{self.v_cl[i, j] * scale:16.4f}"
+                vxc = f"{self.v_xc[i, j] * scale:16.4f}"
             else:
-                ei = f"{'--':>13s}"
-                vcl = f"{'--':>12s}"
-                vxc = f"{'--':>12s}"
+                ei = f"{'--':>18s}"
+                vcl = f"{'--':>16s}"
+                vxc = f"{'--':>16s}"
             lines.append(f"{pair_lbl:<28s} {ei} {vcl} {vxc} {self.deloc_matrix[i, j]:10.4f}")
         lines.append(sep)
         return "\n".join(lines)
@@ -448,37 +493,35 @@ class Results:
             out["ref_energy_diff"] = abs(out["total_e_components"] - float(reference_e_total))
         return out
 
-    def summary_table(self) -> str:
+    def summary_table(self, *, units: str = "hartree") -> str:
         """Format a human-readable summary table of basin populations and IQA energies."""
+        scale, u_lbl = _energy_unit_scale(units)
         pops = self.populations
         nb = self.basin_ids.size
-        labels = (
-            self.basin_labels
-            if len(self.basin_labels) == nb
-            else [f"B{int(b)}" for b in self.basin_ids]
-        )
+        labels = self._resolved_labels()
         header = (
             f"Partition: {self.partition_kind or 'generic'} | Method: {self.method} | "
             f"Backend: {self.backend}"
         )
         col_hdr = (
             f"{'Basin':<18s} {'N_a':>8s} {'N_b':>8s} {'N':>8s} "
-            f"{'T_A (Eh)':>11s} {'E_self (Eh)':>13s}"
+            f"{f'T_A ({u_lbl})':>15s} {f'E_self ({u_lbl})':>17s}"
         )
-        lines = [header, col_hdr, "-" * 72]
+        sep = "-" * len(col_hdr)
+        lines = [header, col_hdr, sep]
         for i in range(nb):
-            es = f"{self.e_self[i]:13.6f}" if self.all_nuclei_assigned else f"{'--':>13s}"
+            es = f"{self.e_self[i] * scale:17.6f}" if self.all_nuclei_assigned else f"{'--':>17s}"
             lines.append(
                 f"{labels[i]:<18s} {self.pop_alpha[i]:8.4f} {self.pop_beta[i]:8.4f} "
-                f"{pops[i]:8.4f} {self.kinetic_tau[i]:11.6f} {es}"
+                f"{pops[i]:8.4f} {self.kinetic_tau[i] * scale:15.6f} {es}"
             )
-        lines.append("-" * 72)
-        e_comp = self.totals.get("e_total_components", 0.0)
-        e_asm = self.totals.get("e_total_assembled", 0.0)
-        res_asm = self.diagnostics.get("assembly_residual", 0.0)
+        lines.append(sep)
+        e_comp = self.totals.get("e_total_components", 0.0) * scale
+        e_asm = self.totals.get("e_total_assembled", 0.0) * scale
+        res_asm = self.diagnostics.get("assembly_residual", 0.0) * scale
         lines.append(
-            f"Total N = {float(np.sum(pops)):.5f} e | E_components = {e_comp:.6f} Eh | "
-            f"E_assembled = {e_asm:.6f} Eh | residual = {res_asm:.2e}"
+            f"Total N = {float(np.sum(pops)):.5f} e | E_components = {e_comp:.6f} {u_lbl} | "
+            f"E_assembled = {e_asm:.6f} {u_lbl} | residual = {res_asm:.2e}"
         )
         return "\n".join(lines)
 
@@ -618,3 +661,70 @@ class Results:
 
         tmp.replace(dest)
         return dest
+
+    @classmethod
+    def from_hdf5(cls, path: str | Path) -> Results:
+        """Reload a :class:`Results` archive previously written by :meth:`to_hdf5`."""
+        with h5py.File(Path(path), "r") as f:
+            if "results" not in f:
+                raise ValueError(f"HDF5 file {path!s} does not contain a '/results' group")
+            gres = f["results"]
+            totals: dict[str, float] = {}
+            for k, v in gres.attrs.items():
+                if k.startswith("total_"):
+                    totals[k[len("total_") :]] = float(v)
+
+            basin_labels: list[str] = []
+            if "basin_labels" in gres:
+                basin_labels = [
+                    x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x)
+                    for x in gres["basin_labels"][:]
+                ]
+
+            diagnostics: dict[str, float] = {}
+            if "errors" in f:
+                for k, v in f["errors"].attrs.items():
+                    diagnostics[str(k)] = float(v)
+
+            metadata: dict[str, Any] = {}
+            if "provenance" in f:
+                skip = {"library_version", "build_summary", "timestamp_utc"}
+                for k, v in f["provenance"].attrs.items():
+                    if k not in skip:
+                        metadata[str(k)] = _decode_attr(v)
+
+            def _opt_arr(name: str) -> np.ndarray | None:
+                return np.asarray(gres[name][:], dtype=np.float64) if name in gres else None
+
+            return cls(
+                method=str(_decode_attr(gres.attrs.get("method", "unknown"))),
+                backend=str(_decode_attr(gres.attrs.get("backend", "unknown"))),
+                nuclear_policy=str(_decode_attr(gres.attrs.get("nuclear_policy", "by_basin"))),
+                all_nuclei_assigned=bool(gres.attrs.get("all_nuclei_assigned", False)),
+                basin_ids=np.asarray(gres["basin_ids"][:], dtype=np.int64),
+                nucleus_to_basin=np.asarray(gres["nucleus_to_basin"][:], dtype=np.int32),
+                pop_alpha=np.asarray(gres["pop_alpha"][:], dtype=np.float64),
+                pop_beta=np.asarray(gres["pop_beta"][:], dtype=np.float64),
+                kinetic_tau=np.asarray(gres["kinetic_tau"][:], dtype=np.float64),
+                kinetic_lap=np.asarray(gres["kinetic_lap"][:], dtype=np.float64),
+                v_en=np.asarray(gres["v_en"][:], dtype=np.float64),
+                v_nn=np.asarray(gres["v_nn"][:], dtype=np.float64),
+                j_matrix=np.asarray(gres["j_matrix"][:], dtype=np.float64),
+                x_matrix=np.asarray(gres["x_matrix"][:], dtype=np.float64),
+                loc_idx=np.asarray(gres["loc_idx"][:], dtype=np.float64),
+                deloc_matrix=np.asarray(gres["deloc_matrix"][:], dtype=np.float64),
+                e_self=np.asarray(gres["e_self"][:], dtype=np.float64),
+                v_cl=np.asarray(gres["v_cl"][:], dtype=np.float64),
+                v_xc=np.asarray(gres["v_xc"][:], dtype=np.float64),
+                e_inter=np.asarray(gres["e_inter"][:], dtype=np.float64),
+                totals=totals,
+                diagnostics=diagnostics,
+                metadata=metadata,
+                exc_semi_basin=_opt_arr("exc_semi_basin"),
+                lambda_scale=_opt_arr("lambda_scale"),
+                vxc_intra=_opt_arr("vxc_intra"),
+                w_matrix=_opt_arr("w_matrix"),
+                corr_matrix=_opt_arr("corr_matrix"),
+                partition_kind=str(_decode_attr(gres.attrs.get("partition_kind", ""))),
+                basin_labels=basin_labels,
+            )

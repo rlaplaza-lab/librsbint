@@ -4,7 +4,7 @@
 All public C functions use explicit fixed-width types (`int32_t`, `int64_t`, `double`), opaque 64-bit integer handles (`librsbint_handle_t`), and return `int32_t` status codes (`0 = LIBRSBINT_OK`). Fortran `STOP` is never invoked across the ABI; retrieve error messages via `librsbint_last_error`.
 
 ### Key Entry Points
-- **Lifecycle & Introspection**: `librsbint_init`, `librsbint_finalize`, `librsbint_version`, `librsbint_features`, `librsbint_build_summary`, `librsbint_libxc_version`, `librsbint_last_error`, `librsbint_destroy_handle`, `librsbint_active_handles`.
+- **Lifecycle & Introspection**: `librsbint_init`, `librsbint_finalize`, `librsbint_version`, `librsbint_features`, `librsbint_build_summary`, `librsbint_libxc_version`, `librsbint_mpi_rank_size`, `librsbint_omp_max_threads`, `librsbint_last_error`, `librsbint_destroy_handle`, `librsbint_active_handles`.
 - **Model Construction**: `librsbint_create_system`, `librsbint_create_basis`, `librsbint_create_state`, `librsbint_state_set_mos`.
 - **Fields**: `librsbint_eval_ao`, `librsbint_eval_density_fields`.
 - **Partitions**: `librsbint_create_partition_qtaim`, `librsbint_create_partition_elf`, `librsbint_create_partition_field`, `librsbint_create_partition_implicit`, `librsbint_create_partition_boolean`, `librsbint_classify_points`.
@@ -136,15 +136,49 @@ with (
     res = wf.run_iqa(part, method="hf")
 ```
 
-### Supported `run_iqa` Methods & Scaling Controls
-- `method="hf"`: exact single-determinant Hartree-Fock IQA.
-- `method="dft_pendas2016"`: Francisco et al. (2016) atomic scaling DFT-IQA; presets `"lda"`, `"svwn"`, `"pbe"`, `"b3lyp"`, `"pbe0"`, or arbitrary `func_ids=[...]`, `func_weights=[...]`. Non-QTAIM partitions require `allow_experimental_non_atomic=True`.
-- `method="rdm"`: correlated 2-RDM IQA taking `dm1_mo`, `dm2_mo`, `rdm_ordering="chemist"|"physicist"`, `eig_tol`, `tol_invariant` (pass `tol_invariant=-1.0` for perturbative MP2 2-RDMs). For large CASSCF systems, pass `n_core=mc.ncore` together with compact active-space `(n_act, n_act)` / `(n_act, n_act, n_act, n_act)` RDMs to avoid constructing an $N_{\text{mo}}^4$ tensor.
-- **Scaling controls** (accepted by `run_iqa` / `wf.run_iqa`):
-  - `localize_mos=True`: runs exact orthogonal Löwdin Pipek–Mezey localization of occupied MOs before exchange screening (set `localize_mos=False` if you already pre-localized orbitals with e.g. PySCF `lo.PM`, `IBO`, or `Boys`).
-  - `eps_screen=1e-6`: energy-audited Young $L^1$–$L^2$ pair-screening budget in Eh (`0.0` disables screening).
-  - `max_memory_mb=4096`, `fmm_batch_cap=32`: FMM3D workspace budget per MPI rank and wide-batch `nd` cap.
-  - Detailed per-stage timings and pair counts are returned in `res.diagnostics` (`t_1e_s`, `t_coulomb_s`, `t_fmm_solve_s`, `t_nearfield_s`, `t_localize_s`, `t_exchange_s`, `t_xc_s`, `n_fmm_calls`, `n_pairs_total`, `n_pairs_kept`). See [parallel.md](parallel.md) for hybrid MPI+OpenMP sizing on fat nodes.
+### `run_iqa` Methods & Parameter Reference
+
+| Category | Parameter | Default | Description |
+|---|---|---|---|
+| **Method** | `method` | `"hf"` | `"hf"`, `"dft"` (alias for `"dft_pendas2016"`), or `"rdm"` |
+| | `functional` | `None` (`"pbe"`) | Libxc presets: `"lda"`, `"svwn"`, `"pbe"`, `"b3lyp"`, `"pbe0"` (or `func_ids`, `func_weights`, `exx_override`) |
+| | `dm1_mo`, `dm2_mo`, `n_core` | `None`, `None`, `0` | MO 1-/2-RDM arrays; pass `n_core=mc.ncore` with compact active-space RDMs for large CASSCF |
+| | `rdm_ordering`, `eig_tol`, `tol_invariant` | `"chemist"`, `1e-12`, `1e-6` | `"chemist"` or `"physicist"`; pass `tol_invariant=-1.0` for perturbative MP2 2-RDMs |
+| **Grid & Accuracy** | `grid` | `None` | Optional pre-built `Grid` (reusable across `part.describe` and `run_iqa`) |
+| | `quality` | `None` | Curated grid preset: `"coarse"`, `"standard"`, or `"tight"` (overridden by explicit `atol`/`max_depth`/`max_points`/`rule_order`) |
+| | `atol`, `max_depth`, `max_points`, `rule_order` | `1e-4`, `5`, `60000`, `4` | Explicit octree quadrature tolerances and limits |
+| | `duffy_order`, `nuclear_policy` | `6`, `"by_basin"` | Duffy nuclear quadrature order; `"by_basin"` or `"separate"` |
+| | `max_basins` | `256` | Output buffer cap; raises `ValueError` if exceeded (never truncates silently) |
+| **Scaling & Grouping** | `backend`, `eps_fmm` | `"auto"`, `1e-7` | `"auto"` picks `"fmm"` when FMM3D is built else `"direct"`; explicit `"fmm"` / `"direct"` |
+| | `localize_mos`, `eps_screen` | `True`, `1e-6` | Built-in Löwdin Pipek–Mezey localization (`False` keeps PySCF `lo.PM`/`IBO`/`Boys`) and Young pair screening budget (Eh; `0.0` disables) |
+| | `max_memory_mb`, `fmm_batch_cap` | `4096`, `32` | Per-rank FMM3D workspace budget and wide-batch `nd` cap |
+| | `basin_groups`, `unmapped_basins` | `None`, `"error"` | `BasinGroups`, named dict `{"Fe": ["Fe1"], ...}`, `{id: gid}`, or `[[id, ...]]`; unmapped policy `"error"` \| `"rest"` \| `"individual"` |
+
+Non-QTAIM DFT-IQA requires `allow_experimental_non_atomic=True`. Runtime helpers `lr.features()`, `lr.build_summary()`, `lr.mpi_rank_size()`, and `lr.omp_max_threads()` expose build features and active MPI/OpenMP configuration.
+
+---
+
+### `Results` Reference (Atomic Units Internally, Flexible Display Units)
+
+All NumPy arrays stored on `Results` are strictly in **atomic units** (bohr, Hartree $E_h$, elementary charge $e$). Display and query methods (`summary_table`, `interaction_table`, `interaction`) accept `units="hartree"` (default), `"kcal/mol"`, `"kj/mol"`, or `"ev"`.
+
+| Attribute / Method | Shape / Type | Meaning & Convention |
+|---|---|---|
+| `basin_ids`, `basin_labels` | `(nb,)`, `list[str]` | Sorted basin/group IDs and chemical or fragment names |
+| `populations`, `pop_alpha`, `pop_beta` | `(nb,)` | Integrated electron populations ($N_A = N_A^\alpha + N_A^\beta$) |
+| `kinetic_tau`, `kinetic_lap` | `(nb,)` | Positive-definite ($\tau$) and Laplacian ($K$) kinetic energies |
+| `v_en`, `v_nn` | `(nb, natom)`, `(natom, natom)` | Electron–nuclear attraction and nuclear–nuclear repulsion |
+| `j_matrix`, `x_matrix` | `(nb, nb)` | Raw ordered symmetric $J_{AB}$, $X_{AB}$ (`diagonal_includes_half=False`; $E_H = \frac{1}{2}\sum J_{AB}$) |
+| `loc_idx`, `deloc_matrix` | `(nb,)`, `(nb, nb)` | Localization $\lambda(A)$ and delocalization $\delta(A,B)$ ($\lambda(A) + \frac{1}{2}\sum_{B\ne A}\delta(A,B) = N_A$) |
+| `e_self`, `v_cl`, `v_xc`, `e_inter` | `(nb,)`, `(nb, nb)` | Assembled IQA intra-basin $E_{\text{self}}^A$ and unordered-pair $E_{\text{inter}}^{AB} = V_{\text{cl}}^{AB} + V_{\text{xc}}^{AB}$ ($E_{\text{tot}} = \sum E_{\text{self}} + \sum_{A<B} E_{\text{inter}}$) |
+| `totals`, `diagnostics`, `metadata` | `dict` | Global energy totals, audit residuals, per-stage timings (`t_1e_s`, `t_coulomb_s`, `t_localize_s`, `t_exchange_s`, `n_pairs_kept`, ...), and provenance |
+| `res.summary_table(units="hartree")` | `str` | Formatted basin population, $T_A$, and $E_{\text{self}}$ table |
+| `res.interaction(a, b, units="hartree")` | `dict[str, float]` | Pairwise `e_inter`, `v_cl`, `v_xc`, `j`, `x`, `deloc` by label or slot index |
+| `res.interaction_table(min_abs_e=0.0, units="hartree")` | `str` | Sorted pairwise interaction table |
+| `res.group(groups, unmapped="error")` | `Results` | Exact post-hoc fragment regrouping without re-integrating |
+| `res.coarsen("aim" \| "elf")` | `dict[str, ndarray]` | Exact projection of `aim+elf` results onto a parent partition axis |
+| `res.audit(expected_electrons=..., reference_e_total=...)` | `dict[str, float]` | Conservation, symmetry, kinetic-gauge, and delocalization audits |
+| `res.to_hdf5(path)` / `Results.from_hdf5(path)` | `Path` / `Results` | Atomic HDF5 archive write and full reload for offline analysis |
 
 ---
 
@@ -165,7 +199,7 @@ with lr.load("complex.fchk") as wf, wf.partition("elf") as part:
     with wf.grid(part, atol=1e-3, max_points=30000) as grid:
         report_1e = part.describe(wf, grid=grid)
         print(report_1e.summary_table())
-        report_1e.to_json("elf_basins.json")   # inspect interactively before a batch HPC job
+        report_1e.to_json("elf_basins.json")   # reload later via lr.PartitionReport.from_json(...)
 ```
 
 `PartitionReport` exposes:

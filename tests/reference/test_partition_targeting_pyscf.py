@@ -176,15 +176,25 @@ def test_aim_elf_describe_and_posthoc_dft_group() -> None:
         with (
             lr.from_pyscf(mol, mf_ks) as wf_ks,
             wf_ks.partition("aim", ngrid_axis=9) as aim,
-            wf_ks.grid(aim, atol=3e-3, max_depth=4, max_points=6000, rule_order=3) as g,
         ):
+            # Test method="dft" alias, backend="auto", quality="coarse" preset, max_basins guard
+            with pytest.raises(ValueError, match="exceeding max_basins=1"):
+                wf_ks.run_iqa(
+                    aim,
+                    method="dft",
+                    functional="pbe0",
+                    quality="coarse",
+                    max_points=4000,
+                    max_basins=1,
+                )
             res_dft = wf_ks.run_iqa(
                 aim,
-                grid=g,
-                method="dft_pendas2016",
+                method="dft",
                 functional="pbe0",
-                backend=_backend(),
+                quality="coarse",
+                max_points=4000,
             )
+            assert res_dft.backend == _backend()
             grouped = res_dft.group({"LiH_all": ["Li1", "H2"]})
             assert grouped.basin_labels == ["LiH_all"]
             assert grouped.diagnostics["assembly_residual"] < 1e-12

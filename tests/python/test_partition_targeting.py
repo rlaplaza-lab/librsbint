@@ -105,6 +105,12 @@ def test_partition_report_selection_tables_and_json(tmp_path: Path) -> None:
     loaded = json.loads(rep_path.read_text(encoding="utf-8"))
     assert loaded["partition_kind"] == "elf"
     assert len(loaded["basins"]) == 4
+    rep_reloaded = PartitionReport.from_json(rep_path)
+    assert rep_reloaded.partition_kind == rep.partition_kind
+    assert rep_reloaded.labels == rep.labels
+    assert rep_reloaded.atom_to_basin == rep.atom_to_basin
+    assert rep_reloaded.non_nuclear_basins == rep.non_nuclear_basins
+    assert np.allclose(rep_reloaded.basin(2).coords_bohr, rep.basin(2).coords_bohr)  # type: ignore[arg-type]
 
     # Error handling
     with pytest.raises(KeyError):
@@ -224,19 +230,50 @@ def test_results_group_interaction_and_hdf5(tmp_path: Path) -> None:
     assert np.isclose(inter["v_cl"], v_cl[0, 1] + v_cl[0, 2])
     assert np.isclose(inter["v_xc"], v_xc[0, 1] + v_xc[0, 2])
     assert np.isclose(inter["deloc"], deloc[0, 1] + deloc[0, 2])
+    inter_kcal = frag.interaction("O", "H_pair", units="kcal/mol")
+    assert np.isclose(inter_kcal["e_inter"], inter["e_inter"] * 627.5094740631)
+    assert np.isclose(inter_kcal["deloc"], inter["deloc"])
+    inter_kj = frag.interaction("O", "H_pair", units="kj/mol")
+    assert np.isclose(inter_kj["e_inter"], inter["e_inter"] * 2625.4996394799)
+    inter_ev = frag.interaction("O", "H_pair", units="ev")
+    assert np.isclose(inter_ev["e_inter"], inter["e_inter"] * 27.211386245988)
+    with pytest.raises(ValueError, match="Unknown energy units"):
+        frag.interaction("O", "H_pair", units="erg")
 
     aud = frag.audit(expected_electrons=10.0)
     assert aud["assembly_residual"] < 1e-12
     assert aud["max_deloc_sum_err"] < 1e-12
 
-    itbl = frag.interaction_table()
-    assert "O -- H_pair" in itbl
+    itbl = frag.interaction_table(units="kcal/mol")
+    assert "O -- H_pair" in itbl and "kcal/mol" in itbl
+    stbl = frag.summary_table(units="kcal/mol")
+    assert "kcal/mol" in stbl
 
-    # HDF5 round-trip with dict metadata ("fragment_groups") serialized cleanly
+    # HDF5 round-trip (to_hdf5 -> from_hdf5) preserving arrays, labels, diagnostics, metadata
     h5_path = frag.to_hdf5(tmp_path / "frag.h5")
     with h5py.File(h5_path, "r") as f:
         fg_json = f["provenance"].attrs["fragment_groups"]
         assert json.loads(fg_json) == {"O": [10], "H_pair": [20, 30]}
+
+    reloaded = Results.from_hdf5(h5_path)
+    assert reloaded.method == frag.method
+    assert reloaded.basin_labels == frag.basin_labels
+    assert np.allclose(reloaded.e_self, frag.e_self)
+    assert np.allclose(reloaded.e_inter, frag.e_inter)
+    assert np.allclose(reloaded.j_matrix, frag.j_matrix)
+    assert reloaded.metadata["fragment_groups"] == {"O": [10], "H_pair": [20, 30]}
+    assert np.isclose(
+        reloaded.interaction("O", "H_pair", units="kcal/mol")["e_inter"],
+        inter_kcal["e_inter"],
+    )
+    reloaded_all = reloaded.group({"All": ["O", "H_pair"]})
+    assert np.isclose(reloaded_all.e_self[0], e_tot)
+
+    bad_h5 = tmp_path / "empty.h5"
+    with h5py.File(bad_h5, "w"):
+        pass
+    with pytest.raises(ValueError, match="/results"):
+        Results.from_hdf5(bad_h5)
 
     # Also test BasinGroups, int-map, and list-of-lists inputs + error paths
     frag_int = res.group({10: 1, 20: 2, 30: 2})

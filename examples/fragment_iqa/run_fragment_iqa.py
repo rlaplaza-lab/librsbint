@@ -23,13 +23,12 @@ def main() -> None:
         verbose=0,
     )
     mf = scf.RHF(mol).run()
-    backend = "fmm" if lr.features()["fmm3d"] else "direct"
 
     with lr.from_pyscf(mol, mf) as wf:
         # 1. AIM: inspect basins -> upfront named fragment IQA -> post-hoc verification
         with (
             wf.partition("aim", ngrid_axis=9) as aim_part,
-            wf.grid(aim_part, atol=2e-3, max_depth=4, max_points=10000, rule_order=3) as grid,
+            wf.grid(aim_part, quality="coarse", max_points=10000) as grid,
         ):
             aim_report = aim_part.describe(wf, grid=grid)
             print("=== Stage 1: AIM Partition Inspection ===")
@@ -40,16 +39,18 @@ def main() -> None:
                 aim_part,
                 grid=grid,
                 method="hf",
-                backend=backend,
                 basin_groups=groups,
             )
             print("\n=== Stage 2: Upfront Fragment HF-IQA ===")
             print(res_frag.summary_table())
-            print(res_frag.interaction_table())
-            print("O_atom -- H_pair:", res_frag.interaction("O_atom", "H_pair"))
+            print(res_frag.interaction_table(units="kcal/mol"))
+            print(
+                "O_atom -- H_pair (kcal/mol):",
+                res_frag.interaction("O_atom", "H_pair", units="kcal/mol"),
+            )
 
             # Compare with post-hoc grouping from full atomic IQA
-            res_atom = wf.run_iqa(aim_part, grid=grid, method="hf", backend=backend)
+            res_atom = wf.run_iqa(aim_part, grid=grid, method="hf")
             res_post = res_atom.group({"O_atom": ["O1"]}, unmapped="rest", rest_label="H_pair")
             diff = abs(
                 res_frag.interaction("O_atom", "H_pair")["e_inter"]
@@ -60,7 +61,7 @@ def main() -> None:
         # 2. ELF: non-atomic core / bond / lone-pair basins -> target lone pairs vs rest
         with (
             wf.partition("elf", ngrid_axis=11) as elf_part,
-            wf.grid(elf_part, atol=3e-3, max_depth=4, max_points=10000, rule_order=3) as elf_grid,
+            wf.grid(elf_part, quality="coarse", max_points=10000) as elf_grid,
         ):
             elf_report = elf_part.describe(wf, grid=elf_grid)
             print("\n=== ELF Partition Inspection (Non-Atomic Basins) ===")
@@ -72,7 +73,6 @@ def main() -> None:
                 elf_part,
                 grid=elf_grid,
                 method="hf",
-                backend=backend,
                 basin_groups=elf_groups,
                 nuclear_policy="separate",
             )

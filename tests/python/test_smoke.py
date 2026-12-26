@@ -14,6 +14,10 @@ def test_version_and_features():
     assert isinstance(feats["mpi"], bool)
     summary = librsbint.build_summary()
     assert "librsbint 0.1.0" in summary
+    rank, nprocs = librsbint.mpi_rank_size()
+    assert 0 <= rank < nprocs
+    assert librsbint.omp_max_threads() >= 1
+    assert set(librsbint.GRID_QUALITY_PRESETS) == {"coarse", "standard", "tight"}
 
 
 def test_system_handle_lifecycle_and_errors():

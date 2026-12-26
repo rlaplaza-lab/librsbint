@@ -5,6 +5,8 @@ from ._ffi import (
     active_handles,
     build_summary,
     features,
+    mpi_rank_size,
+    omp_max_threads,
     version,
 )
 from .adapters import (
@@ -44,6 +46,7 @@ from .basins import (
 )
 from .elf import ELFResults, classify_elf_basins, integrate_elf
 from .integrate import (
+    GRID_QUALITY_PRESETS,
     Grid,
     basin_overlaps,
     compensated_sum,
@@ -89,6 +92,7 @@ __all__ = [
     "FIELD_RHO_ALPHA",
     "FIELD_RHO_BETA",
     "FIELD_TAU",
+    "GRID_QUALITY_PRESETS",
     "IMPLICIT_CUBE",
     "IMPLICIT_DUMBBELL",
     "IMPLICIT_ELLIPSOID",
@@ -137,6 +141,8 @@ __all__ = [
     "integrate_elf",
     "libxc_version",
     "load",
+    "mpi_rank_size",
+    "omp_max_threads",
     "read_fchk",
     "read_molden",
     "read_state_hdf5",

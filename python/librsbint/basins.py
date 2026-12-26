@@ -509,6 +509,53 @@ class PartitionReport:
         dest.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
         return dest
 
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PartitionReport:
+        basins: list[BasinInfo] = []
+        for entry in data.get("basins", []):
+            cb = entry.get("coords_bohr")
+            dp = entry.get("dipole")
+            near = tuple(
+                (int(n["atom_index"]), str(n["label"]), float(n["dist_bohr"]))
+                for n in entry.get("nearest_atoms", [])
+            )
+            basins.append(
+                BasinInfo(
+                    basin_id=int(entry["basin_id"]),
+                    label=str(entry["label"]),
+                    category=str(entry["category"]),
+                    coords_bohr=None if cb is None else np.asarray(cb, dtype=np.float64),
+                    field_value=None
+                    if entry.get("field_value") is None
+                    else float(entry["field_value"]),
+                    nearest_atoms=near,
+                    nucleus_index=None
+                    if entry.get("nucleus_index") is None
+                    else int(entry["nucleus_index"]),
+                    population=None
+                    if entry.get("population") is None
+                    else float(entry["population"]),
+                    pop_alpha=None if entry.get("pop_alpha") is None else float(entry["pop_alpha"]),
+                    pop_beta=None if entry.get("pop_beta") is None else float(entry["pop_beta"]),
+                    kinetic_tau=None
+                    if entry.get("kinetic_tau") is None
+                    else float(entry["kinetic_tau"]),
+                    dipole=None if dp is None else np.asarray(dp, dtype=np.float64),
+                )
+            )
+        return cls(
+            partition_kind=str(data.get("partition_kind", "generic")),
+            basins=basins,
+            atom_to_basin={int(k): int(v) for k, v in data.get("atom_to_basin", {}).items()},
+            unmatched_atoms=[int(k) for k in data.get("unmatched_atoms", [])],
+            non_nuclear_basins=[int(b) for b in data.get("non_nuclear_basins", [])],
+            diagnostics={str(k): float(v) for k, v in data.get("diagnostics", {}).items()},
+        )
+
+    @classmethod
+    def from_json(cls, path: str | Path) -> PartitionReport:
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
 
 def _unpack_wf_or_sbs(
     first: Any,

@@ -7,67 +7,67 @@
 
 CPU-only real-space basin integration and Interacting Quantum Atoms (IQA)
 energy-decomposition engine supporting QTAIM, ELF (exact analytic gradients),
-boolean intersections, disconnected domains, Hartree-Fock, Francisco et al.
-(2016) DFT-IQA via Libxc, and correlated 2-RDM wavefunctions (CASSCF, MP2).
-Fortran 2008/2018 core with a stable `ISO_C_BINDING` C ABI, Python 3 bindings,
-OpenMP shared-memory parallelism, optional MPI, and optional FMM3D acceleration.
-All quantities are in atomic units (bohr, hartree, elementary charge $e$).
-**[Documentation](https://rlaplaza-lab.github.io/librsbint/)** covers theory,
-conventions, HDF5 schemas, and APIs.
+boolean intersections (`aim+elf`), disconnected domains, Hartree-Fock,
+Francisco et al. (2016) DFT-IQA via Libxc, and correlated / active-space CAS
+2-RDM wavefunctions. Fortran 2008/2018 core with a stable `ISO_C_BINDING` C ABI,
+Python 3 bindings, OpenMP + hybrid MPI parallelism, built-in Löwdin Pipek–Mezey
+MO localization, and optional FMM3D acceleration.
+All internal quantities are in atomic units (bohr, hartree, elementary charge $e$).
+**[Documentation](https://rlaplaza-lab.github.io/librsbint/)** covers quickstart
+recipes, API reference, parallelism, HDF5 schemas, conventions, and theory.
 
 ```bash
+# Build & install Python package (pass FMM3D_ROOT / LIBXC_ROOT for full acceleration & DFT-IQA):
+CMAKE_ARGS="-DFMM3D_ROOT=/path/to/fmm3d -DLIBXC_ROOT=/path/to/libxc" pip install .
+
+# Or build native Fortran library & run ctest:
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j && ctest --test-dir build --output-on-failure
-# or build & install Python package via scikit-build-core:
-pip install .
 ```
 
 ## Python
 
-### Partition-First IQA (AIM, ELF, AIM+ELF, & Arbitrary Scalar Fields)
+### 1. Unified Wavefunction Loading & Partition-First IQA (AIM, ELF, AIM+ELF)
 ```python
 import librsbint as lr
 
-# Load from .wfn, .wfx, .fchk, .molden, .h5, PySCF, Psi4, or raw NumPy density matrices:
-with lr.load("h2o.wfx") as wf:  # or from_pyscf / from_psi4 / from_fchk / from_molden / from_density_matrix
-    for field in ("aim", "elf", "aim+elf"):  # also "rho_alpha", "rho_beta", "tau", "neg_lap_rho"
-        with wf.partition(field) as part:    # or compose booleans directly: aim & elf
-            res = wf.run_iqa(part, method="hf")
-            print(res.summary_table())
+# Load .wfn, .wfx, .fchk, .molden (ORCA/PySCF/Psi4), .h5, PySCF, Psi4, or raw NumPy DMs:
+with lr.load("h2o.fchk") as wf, wf.partition("aim") as part:
+    res = wf.run_iqa(part, method="dft", functional="pbe0", quality="standard")
+    print(res.summary_table())
+    print(res.interaction_table(units="kcal/mol"))
+    res.to_hdf5("h2o_pbe0_iqa.h5")
+
+# Reload saved HDF5 archives later for post-hoc fragment analysis:
+res = lr.Results.from_hdf5("h2o_pbe0_iqa.h5")
+frag = res.group({"O": ["O1"], "H_pair": ["H*"]})
+print(frag.interaction("O", "H_pair", units="kcal/mol"))
 ```
 
-### QTAIM HF / DFT-IQA & Correlated 2-RDM
+### 2. Inspect Partitions & Target Fragments (Metal–Ligand AIM, Non-Atomic ELF)
 ```python
 from pyscf import dft, gto
 import librsbint as lr
 
-mol = gto.M(atom="H 0 0 -0.7; H 0 0 0.7", basis="sto-3g", unit="Bohr", verbose=0)
-mf = dft.RKS(mol, xc="406").run()  # Libxc PBE0 (ID 406)
+mol = gto.M(atom="O 0 0 0; H 0 1.43 1.11; H 0 -1.43 1.11", basis="def2-svp", unit="Bohr", verbose=0)
+mf = dft.RKS(mol, xc="pbe0").run()
 
-with lr.from_pyscf(mol, mf) as wf, wf.partition("aim") as part:
-    res = wf.run_iqa(part, method="dft_pendas2016", functional="pbe0", backend="fmm")
-    print(res.summary_table())
-    res.to_hdf5("h2_pbe0_iqa.h5")
+with lr.from_pyscf(mol, mf) as wf, wf.partition("elf") as elf_part:
+    # Stage 1: inspect discovered basins (IDs, labels, synaptic types, coords, nearest atoms)
+    report = elf_part.describe(wf)
+    print(report.summary_table())
+
+    # Stage 2: target specific basins upfront (unmapped="rest" keeps all electrons)
+    lone_pairs = report.select(category="monosynaptic")
+    groups = report.make_groups({"LonePairs": lone_pairs}, unmapped="rest")
+    res = wf.run_iqa(elf_part, method="hf", quality="standard", basin_groups=groups)
+    print(res.interaction("LonePairs", "rest", units="kcal/mol"))
 ```
 
-### ELF Basin Integration & Silvi Population-Variance Analysis
+### 3. ELF Silvi Population-Variance Analysis
 ```python
-from pyscf import gto, scf
-import librsbint as lr
-
-mol = gto.M(atom="O 0 0 0; H 0 1.43 1.11; H 0 -1.43 1.11", basis="6-31g", unit="Bohr", verbose=0)
-mf = scf.RHF(mol).run()
-lr.export_pyscf_state(mol, mf, "h2o.h5")
-
-with (
-    lr.System.from_hdf5("h2o.h5") as sys_obj,
-    lr.GaussianBasis.from_hdf5("h2o.h5") as bas_obj,
-    lr.ElectronicState.from_hdf5("h2o.h5") as st_obj,
-):
-    elf = lr.integrate_elf(
-        sys_obj, bas_obj, st_obj,
-        include_iqa=True, include_qtaim_intersection=True,
-    )
+with lr.from_pyscf(mol, mf) as wf:
+    elf = wf.integrate_elf(include_iqa=True, include_qtaim_intersection=True)
     print(elf.summary_table())       # C(O), V(O,H), V(O) populations, sigma^2, lam_F, volume
     print(elf.covariance_matrix)     # inter-basin Silvi covariance matrix
     print(elf.qtaim_elf_populations) # Raub-Jansen QTAIM ∩ ELF atomic bond polarity
@@ -95,10 +95,9 @@ librsbint_finalize();
 
 ## Optional Dependencies & Parallelism
 
-- **OpenMP**: enabled by default; set `OPENBLAS_NUM_THREADS=1` alongside `OMP_NUM_THREADS` to avoid BLAS oversubscription.
-- **Libxc** (`-DLIBXC_ROOT=...`): enables `method="dft_pendas2016"` (LDA, GGA, meta-GGA, global hybrids).
-- **FMM3D** (`-DFMM3D_ROOT=...`): enables multi-density `backend="fmm"` far-field Coulomb acceleration; `backend="direct"` is always available.
-- **MPI**: auto-detected when a Fortran `mpi` module is available.
+- **OpenMP + Hybrid MPI**: enabled by default; set `OPENBLAS_NUM_THREADS=1` alongside `OMP_NUM_THREADS`. On fat multi-core nodes (32–128 cores), run hybrid MPI+OpenMP (e.g., `mpiexec -n 8` × `OMP_NUM_THREADS=8`); see [docs/parallel.md](docs/parallel.md).
+- **Libxc** (`-DLIBXC_ROOT=...`): enables `method="dft"` (`"dft_pendas2016"`).
+- **FMM3D** (`-DFMM3D_ROOT=...`): enables fast multi-density `backend="fmm"` far-field Coulomb/exchange (`backend="auto"` uses FMM3D when built and falls back to `"direct"` otherwise).
 
 ## License
 
