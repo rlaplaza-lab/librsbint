@@ -386,7 +386,7 @@ def extract_pyscf_casscf_data(mol: Any, mc: Any) -> dict[str, Any]:
         dm2_mo[core_idx, core_idx, act, act] += 2.0 * dm1_cas[None, :, :]
         dm2_mo[act, act, core_idx, core_idx] += 2.0 * dm1_cas[:, :, None]
         dm2_mo[core_idx, act, act, core_idx] -= dm1_cas[None, :, :]
-        dm2_mo[act, core_idx, core_idx, act] -= dm1_cas[:, :, None]
+        dm2_mo[act, core_idx, core_idx, act] -= dm1_cas[:, None, :]
 
     act = slice(ncore, nocc)
     dm1_mo[act, act] = dm1_cas

@@ -22,7 +22,7 @@ def test_stretched_h2_casscf22_iqa_vs_pyscf(tmp_path):
     raw = lr.read_state_hdf5(h5)
     pd = raw["pairdensity"]
 
-    c_mo = mc.mo_coeff
+    c_mo = raw["electronic"]["mo_coeff_alpha"]
     eri_mo = np.einsum("pqrs,pi,qj,rk,sl->ijkl", mol.intor("int2e"), c_mo, c_mo, c_mo, c_mo)
     e_ee_ref = float(0.5 * np.einsum("pqrs,pqrs->", pd["dm2_mo"], eri_mo))
 

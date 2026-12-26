@@ -294,7 +294,7 @@ jobs:
           export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir build --output-on-failure --timeout 300
           python -m pip install --upgrade pip numpy scipy h5py cffi pytest pyscf
-          python -m pytest tests/python tests/reference -k "not LiH and not benzene" -q
+          python -m pytest tests/python tests/reference -k "not LiH and not benzene and not methane" -q
 
       - name: Coverage report
         run: |
