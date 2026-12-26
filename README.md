@@ -64,13 +64,18 @@ with lr.from_pyscf(mol, mf) as wf, wf.partition("elf") as elf_part:
     print(res.interaction("LonePairs", "rest", units="kcal/mol"))
 ```
 
-### 3. ELF Silvi Population-Variance Analysis
+### 3. Delocalization Indices, Population Variance, & Covariance (Any Partition)
 ```python
-with lr.from_pyscf(mol, mf) as wf:
-    elf = wf.integrate_elf(include_iqa=True, include_qtaim_intersection=True)
-    print(elf.summary_table())       # C(O), V(O,H), V(O) populations, sigma^2, lam_F, volume
-    print(elf.covariance_matrix)     # inter-basin Silvi covariance matrix
-    print(elf.qtaim_elf_populations) # Raub-Jansen QTAIM ∩ ELF atomic bond polarity
+# Works identically for AIM/QTAIM, ELF, AIM+ELF, or arbitrary scalar fields (no 2e IQA needed):
+with lr.from_pyscf(mol, mf) as wf, wf.partition("aim") as part:
+    basins = wf.integrate_basins(part, quality="standard")
+    print(basins.delocalization_table())  # N, lambda(A), sigma^2, lam_F, delta(A,B), Cov(A,B)
+    print(basins.covariance_matrix)       # Cov(A,A) = sigma^2(A), Cov(A,B) = -0.5 * delta(A,B)
+
+# The same properties & table are also on every IQA Results object (including grouped fragments):
+#   res.delocalization_table(), res.variance, res.relative_fluctuation, res.covariance_matrix
+# For ELF synaptic classification (C, V(X,Y), V(X)) + optional QTAIM ∩ ELF polarity:
+#   elf = wf.integrate_elf(include_qtaim_intersection=True)
 ```
 
 ## C

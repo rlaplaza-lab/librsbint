@@ -167,6 +167,17 @@ with lr.from_pyscf(mol, mc) as wf, wf.partition("aim") as part:
     )
 ```
 
+### F. Fast Delocalization Indices & Covariances (Any Partition, No 2e IQA)
+Localization/delocalization indices, population variances $\sigma^2(\Omega_A)$, relative fluctuations $\lambda_F$, and covariances $\mathrm{Cov}(\Omega_A, \Omega_B)$ work identically on **AIM, ELF, AIM $\cap$ ELF, or any scalar-field partition**:
+```python
+with lr.load("complex.fchk") as wf, wf.partition("aim") as part:
+    basins = wf.integrate_basins(part, quality="standard")  # 1e + overlaps only (fast)
+    print(basins.summary_table())
+    print(basins.delocalization_table(min_deloc=0.05))
+    basins.to_hdf5("aim_deloc.h5")
+```
+Any IQA `Results` object (including grouped fragments from `res.group(...)`) exposes the exact same `res.delocalization_table()`, `res.variance`, `res.relative_fluctuation`, and `res.covariance_matrix`.
+
 ---
 
 ## 3. Choosing Grid Quality & Auditing Convergence

@@ -47,12 +47,14 @@ from .basins import (
 from .elf import ELFResults, classify_elf_basins, integrate_elf
 from .integrate import (
     GRID_QUALITY_PRESETS,
+    BasinResults,
     Grid,
     basin_overlaps,
     compensated_sum,
     coulomb_matrix,
     direct_coulomb,
     integrate_1e,
+    integrate_basins,
 )
 from .io import (
     export_pyscf_casscf,
@@ -102,6 +104,7 @@ __all__ = [
     "IMPLICIT_TWO_SPHERES",
     "BasinGroups",
     "BasinInfo",
+    "BasinResults",
     "ELFResults",
     "ElectronicState",
     "GaussianBasis",
@@ -138,6 +141,7 @@ __all__ = [
     "from_wfx",
     "hf_exchange",
     "integrate_1e",
+    "integrate_basins",
     "integrate_elf",
     "libxc_version",
     "load",

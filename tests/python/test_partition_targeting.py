@@ -252,6 +252,19 @@ def test_results_group_interaction_and_hdf5(tmp_path: Path) -> None:
     stbl = frag.summary_table(units="kcal/mol")
     assert "kcal/mol" in stbl
 
+    # Partition-agnostic variance, relative_fluctuation, covariance_matrix, delocalization_table
+    cov_atom = res.covariance_matrix
+    assert np.allclose(np.sum(cov_atom, axis=1), 0.0, atol=1e-12)
+    assert np.allclose(res.energy_matrix("covariance"), cov_atom)
+    cov_frag = frag.covariance_matrix
+    assert np.allclose(np.sum(cov_frag, axis=1), 0.0, atol=1e-12)
+    assert np.allclose(frag.variance, frag.populations - frag.loc_idx)
+    assert np.allclose(frag.relative_fluctuation, frag.variance / frag.populations)
+    dtbl = frag.delocalization_table()
+    assert "O -- H_pair" in dtbl and "Cov(A,B)" in dtbl
+    dtbl_nocov = frag.delocalization_table(show_covariance=False)
+    assert "Cov(A,B)" not in dtbl_nocov
+
     # HDF5 round-trip (to_hdf5 -> from_hdf5) preserving arrays, labels, diagnostics, metadata
     h5_path = frag.to_hdf5(tmp_path / "frag.h5")
     with h5py.File(h5_path, "r") as f:

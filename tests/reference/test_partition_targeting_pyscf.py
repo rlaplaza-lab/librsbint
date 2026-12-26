@@ -64,6 +64,15 @@ def test_aim_inspect_target_and_posthoc_group_parity(tmp_path: Path) -> None:
             eps_screen=0.0,
             eps_fmm=1e-7,
         )
+        # Fast partition-agnostic 1e + delocalization/covariance on AIM (no 2e IQA)
+        aim_basins = wf.integrate_basins(part, grid=grid)
+        assert aim_basins.partition_kind == "aim"
+        assert np.allclose(aim_basins.loc_idx, res_atom.loc_idx, atol=1e-12)
+        assert np.allclose(aim_basins.deloc_matrix, res_atom.deloc_matrix, atol=1e-12)
+        assert np.allclose(aim_basins.covariance_matrix, res_atom.covariance_matrix, atol=1e-12)
+        assert "O1" in aim_basins.summary_table()
+        assert "Cov(A,B)" in aim_basins.delocalization_table()
+        aim_basins.to_hdf5(tmp_path / "aim_basins.h5")
         res_upfront = wf.run_iqa(
             part,
             grid=grid,

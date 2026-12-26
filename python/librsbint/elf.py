@@ -1,4 +1,4 @@
-"""High-level ELF basin integration and Silvi quantum population-variance analysis."""
+"""ELF basin integration, synaptic classification, and optional QTAIM ∩ ELF polarity analysis."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from .integrate import Grid, basin_overlaps, integrate_1e
 from .io import SCHEMA_NAME, SCHEMA_VERSION
 from .iqa import run_iqa
 from .model import ElectronicState, GaussianBasis, System
-from .results import Results
+from .results import Results, format_delocalization_table
 
 _ELEMENT_SYMBOLS = [
     "X",
@@ -158,7 +158,7 @@ def classify_elf_basins(
 
 @dataclass
 class ELFResults:
-    """Structured ELF basin integration and Silvi quantum population-variance results."""
+    """Structured ELF basin integration results (synaptic labels, 1e, delocalization/covariance)."""
 
     basin_ids: np.ndarray
     labels: list[str]
@@ -185,12 +185,12 @@ class ELFResults:
 
     @property
     def variance(self) -> np.ndarray:
-        """Silvi quantum population variance sigma^2(Omega_A) = N_A - lambda(A)."""
+        """Basin electron-population variance ``sigma^2(Omega_A) = N_A - lambda(A)``."""
         return self.populations - self.loc_idx
 
     @property
     def relative_fluctuation(self) -> np.ndarray:
-        """Silvi relative fluctuation lambda_F(Omega_A) = sigma^2(Omega_A) / N_A."""
+        """Relative population fluctuation ``lambda_F(Omega_A) = sigma^2(Omega_A) / N_A``."""
         pops = self.populations
         return np.where(pops > 1e-12, self.variance / np.maximum(pops, 1e-12), 0.0)
 
@@ -200,6 +200,18 @@ class ELFResults:
         cov = -0.5 * self.deloc_matrix.copy()
         np.fill_diagonal(cov, self.variance)
         return cov
+
+    def delocalization_table(self, *, min_deloc: float = 0.0, show_covariance: bool = True) -> str:
+        """Format per-basin localization/fluctuation and pairwise delocalization/covariance."""
+        return format_delocalization_table(
+            self.labels,
+            self.populations,
+            self.loc_idx,
+            self.deloc_matrix,
+            title="Delocalization & Covariance (elf)",
+            min_deloc=min_deloc,
+            show_covariance=show_covariance,
+        )
 
     def summary_table(self) -> str:
         """Format a TopMod/Critic2-style ELF basin population & fluctuation table."""
@@ -298,7 +310,7 @@ def integrate_elf(
     qtaim_ngrid_axis: int = 9,
     max_basins: int = 256,
 ) -> ELFResults:
-    """Integrate 1e properties, Silvi variances/covariances, and optional IQA on ELF basins."""
+    """Integrate 1e properties, delocalization/covariance, and synaptic labels on ELF basins."""
     system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
     basis = bas
     state = st

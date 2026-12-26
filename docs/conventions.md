@@ -35,7 +35,15 @@
     $E_{ee}^{\text{inter}}(A,B) = \frac{1}{2}(W_{AB} + W_{BA}) = W_{AB}$.
   - Conservation identity: $E_{ee} = \sum_A E_{ee}^{\text{intra}}(A) + \sum_{A < B} E_{ee}^{\text{inter}}(A,B)$.
 
-## 5. ELF Convention
+## 5. Localization, Delocalization, Variance, & Covariance (Any Partition)
+For any exhaustive real-space partition $\{\Omega_A\}$ (QTAIM, ELF, QTAIM $\cap$ ELF, arbitrary scalar fields, or grouped fragments), with spin-resolved orbital overlap integrals $S_{ij}^\sigma(\Omega_A) = \int_{\Omega_A} \phi_{i,\sigma}(\mathbf{r})\phi_{j,\sigma}(\mathbf{r})\,d\mathbf{r}$:
+- **Localization index**: $\lambda(A) = \sum_\sigma \sum_{i,j} S_{ij}^\sigma(\Omega_A)^2$.
+- **Delocalization index** ($A \ne B$): $\delta(A, B) = 2 \sum_\sigma \sum_{i,j} S_{ij}^\sigma(\Omega_A) S_{ij}^\sigma(\Omega_B)$, satisfying $\lambda(A) + \frac{1}{2}\sum_{B \ne A} \delta(A, B) = N_A$.
+- **Population variance**: $\sigma^2(\Omega_A) = \langle N_A^2 \rangle - \langle N_A \rangle^2 = N_A - \lambda(A) = \frac{1}{2}\sum_{B \ne A} \delta(A, B)$.
+- **Relative fluctuation**: $\lambda_F(\Omega_A) = \sigma^2(\Omega_A) / N_A$.
+- **Inter-basin covariance matrix**: $\mathrm{Cov}(\Omega_A, \Omega_A) = \sigma^2(\Omega_A)$ and $\mathrm{Cov}(\Omega_A, \Omega_B) = -\frac{1}{2}\delta(A, B)$ ($A \ne B$), satisfying the exact zero-row-sum rule $\sum_B \mathrm{Cov}(\Omega_A, \Omega_B) = 0$.
+
+## 6. ELF Convention
 Using positive-definite $\tau_\sigma = \frac{1}{2}\sum_i |\nabla\phi_{i,\sigma}|^2$:
 $$D_\sigma(\mathbf{r}) = \tau_\sigma(\mathbf{r}) - \frac{|\nabla\rho_\sigma(\mathbf{r})|^2}{8\rho_\sigma(\mathbf{r})}, \qquad D_\sigma^0(\mathbf{r}) = \frac{3}{10}(6\pi^2)^{2/3}\rho_\sigma(\mathbf{r})^{5/3}.$$
 - Spin-polarized total ELF (Becke–Edgecombe / Savin): $\chi = \frac{D_\alpha + D_\beta}{D_\alpha^0 + D_\beta^0}$ (identical to $D_\alpha/D_\alpha^0$ for closed-shell $\rho_\alpha=\rho_\beta$).
@@ -43,7 +51,7 @@ $$D_\sigma(\mathbf{r}) = \tau_\sigma(\mathbf{r}) - \frac{|\nabla\rho_\sigma(\mat
 - Exact limits: $\mathrm{ELF} \equiv 1$ for any single-spatial-orbital state (H, closed-shell He); $\mathrm{ELF} = 1/2$ for uniform electron gas ($D_\sigma = D_\sigma^0$).
 - Vacuum handling: guarded denominator when $\rho_\sigma < \rho_{\min}$ (default $\rho_{\min} = 10^{-12}\,a_0^{-3}$) with optional Savin regularization $\epsilon_{\text{reg}}$ (default `0.0`); masked points are counted diagnostically.
 
-## 6. Gaussian AO Ordering & Normalization
+## 7. Gaussian AO Ordering & Normalization
 - Primitive Cartesian Gaussian: $g_{\alpha, ijk}(\mathbf{r}-\mathbf{R}) = N_{\alpha,ijk}\,x^i y^j z^k e^{-\alpha r^2}$, with
   $$N_{\alpha,ijk} = \left(\frac{2\alpha}{\pi}\right)^{3/4} \sqrt{\frac{(4\alpha)^{i+j+k}}{(2i-1)!!(2j-1)!!(2k-1)!!}}.$$
 - Contracted shells store explicit `normalization_convention` (`"pyscf_cart"` or `"unit_primitive"`) and are validated against the analytic AO overlap diagonal $S_{\mu\mu} = 1$.

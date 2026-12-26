@@ -170,9 +170,11 @@ All NumPy arrays stored on `Results` are strictly in **atomic units** (bohr, Har
 | `v_en`, `v_nn` | `(nb, natom)`, `(natom, natom)` | Electron–nuclear attraction and nuclear–nuclear repulsion |
 | `j_matrix`, `x_matrix` | `(nb, nb)` | Raw ordered symmetric $J_{AB}$, $X_{AB}$ (`diagonal_includes_half=False`; $E_H = \frac{1}{2}\sum J_{AB}$) |
 | `loc_idx`, `deloc_matrix` | `(nb,)`, `(nb, nb)` | Localization $\lambda(A)$ and delocalization $\delta(A,B)$ ($\lambda(A) + \frac{1}{2}\sum_{B\ne A}\delta(A,B) = N_A$) |
+| `variance`, `relative_fluctuation`, `covariance_matrix` | `(nb,)`, `(nb,)`, `(nb, nb)` | Population variance $\sigma^2(\Omega_A) = N_A - \lambda(A)$, relative fluctuation $\lambda_F = \sigma^2/N_A$, and inter-basin covariance $\mathrm{Cov}(\Omega_A,\Omega_B) = -\tfrac{1}{2}\delta(A,B)$ ($A \ne B$) — available on all partitions & grouped fragments |
 | `e_self`, `v_cl`, `v_xc`, `e_inter` | `(nb,)`, `(nb, nb)` | Assembled IQA intra-basin $E_{\text{self}}^A$ and unordered-pair $E_{\text{inter}}^{AB} = V_{\text{cl}}^{AB} + V_{\text{xc}}^{AB}$ ($E_{\text{tot}} = \sum E_{\text{self}} + \sum_{A<B} E_{\text{inter}}$) |
 | `totals`, `diagnostics`, `metadata` | `dict` | Global energy totals, audit residuals, per-stage timings (`t_1e_s`, `t_coulomb_s`, `t_localize_s`, `t_exchange_s`, `n_pairs_kept`, ...), and provenance |
 | `res.summary_table(units="hartree")` | `str` | Formatted basin population, $T_A$, and $E_{\text{self}}$ table |
+| `res.delocalization_table(min_deloc=0.0, show_covariance=True)` | `str` | Per-basin $\lambda(A), \sigma^2, \lambda_F$ and pairwise $\delta(A,B), \mathrm{Cov}(A,B)$ table |
 | `res.interaction(a, b, units="hartree")` | `dict[str, float]` | Pairwise `e_inter`, `v_cl`, `v_xc`, `j`, `x`, `deloc` by label or slot index |
 | `res.interaction_table(min_abs_e=0.0, units="hartree")` | `str` | Sorted pairwise interaction table |
 | `res.group(groups, unmapped="error")` | `Results` | Exact post-hoc fragment regrouping without re-integrating |
@@ -251,5 +253,9 @@ print(frag_res.interaction("Fe", "CO1"))
 > **Upfront vs. Post-Hoc Grouping in Francisco (2016) DFT-IQA**:
 > For HF-IQA and correlated 2-RDM IQA, upfront `run_iqa(..., basin_groups=...)` and post-hoc `res.group(...)` are mathematically identical. For Francisco (2016) DFT-IQA, upfront grouping computes fragment-level scaling factors $\lambda_F = E_{xc,\text{semi}}^F / X_{FF}$ (fast and strictly additive to $E_{\text{DFT}}$), whereas post-hoc `res.group(...)` sums the atomic-scaled $\lambda_A X_{AB}$ terms. Choose upfront grouping for speed on large complexes, or post-hoc `res.group(...)` when you specifically want summed atomic-scaled DFT-IQA fragments.
 
-### ELF Basin Integration (`integrate_elf`)
-- `lr.integrate_elf(system, basis, state, *, include_iqa=False, include_qtaim_intersection=False, ...)`: discovers exact analytic-gradient ELF attractors, classifies core/valence/lone-pair basins (`classify_elf_basins`), computes basin populations, volumes, Silvi variance $\sigma^2(\Omega_i)$, covariance $\mathrm{Cov}(\Omega_i, \Omega_j)$, relative fluctuation $\lambda_F$, and optional Raub-Jansen QTAIM $\cap$ ELF bond polarity decomposition.
+### Localization, Delocalization, & Covariance Analysis (Any Partition)
+Localization indices $\lambda(A)$, delocalization indices $\delta(A,B)$, population variances $\sigma^2(\Omega_A) = N_A - \lambda(A)$, relative fluctuations $\lambda_F(\Omega_A) = \sigma^2(\Omega_A)/N_A$, and covariances $\mathrm{Cov}(\Omega_A, \Omega_B) = -\tfrac{1}{2}\delta(A,B)$ ($A \ne B$) are computed identically for **any** partition (`"aim"`, `"elf"`, `"aim+elf"`, `"tau"`, `"neg_lap_rho"`, boolean domains, and grouped fragments):
+
+- **From any IQA `Results`** (including post-hoc `res.group(...)`): access `res.loc_idx`, `res.deloc_matrix`, `res.variance`, `res.relative_fluctuation`, `res.covariance_matrix`, and `print(res.delocalization_table())`.
+- **Fast 1e-only integration (no 2e IQA)**: `wf.integrate_basins(part, quality="standard")` (or `lr.integrate_basins(...)`) returns a `BasinResults` object with populations, volumes, $T_A$, $\lambda(A)$, $\delta(A,B)$, $\sigma^2$, $\lambda_F$, `covariance_matrix`, `summary_table()`, `delocalization_table()`, and `to_hdf5(path)` for any partition.
+- **ELF synaptic convenience wrapper**: `lr.integrate_elf(...)` / `wf.integrate_elf(...)` wraps ELF basin integration with core/valence/lone-pair synaptic classification (`classify_elf_basins`) and optional QTAIM $\cap$ ELF bond polarity decomposition (`include_qtaim_intersection=True`).

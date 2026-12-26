@@ -132,8 +132,14 @@ class Wavefunction:
 
         return run_iqa(self, partition, **kwargs)
 
+    def integrate_basins(self, partition: Any, **kwargs: Any) -> Any:
+        """Integrate 1e observables, delocalization indices, and covariances on ``partition``."""
+        from .integrate import integrate_basins
+
+        return integrate_basins(self, partition, **kwargs)
+
     def integrate_elf(self, **kwargs: Any) -> Any:
-        """Run specialized ELF basin integration with Silvi population-variance analysis."""
+        """Run ELF basin integration with synaptic labels and optional QTAIM ∩ ELF polarity."""
         from .elf import integrate_elf
 
         return integrate_elf(self, **kwargs)

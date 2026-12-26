@@ -55,6 +55,75 @@ def _decode_attr(val: Any) -> Any:
     return val
 
 
+def compute_population_fluctuations(
+    populations: np.ndarray,
+    loc_idx: np.ndarray,
+    deloc_matrix: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(variance, relative_fluctuation, covariance_matrix)`` for any partition.
+
+    Uses the standard real-space localization/delocalization identities:
+      - ``variance[A] = N_A - lambda(A)``
+      - ``relative_fluctuation[A] = variance[A] / N_A``
+      - ``covariance[A, A] = variance[A]``, ``covariance[A, B] = -0.5 * delta(A, B)`` (``A != B``)
+    """
+    var = populations - loc_idx
+    lam_f = np.where(populations > 1e-12, var / np.maximum(populations, 1e-12), 0.0)
+    cov = -0.5 * deloc_matrix.copy()
+    np.fill_diagonal(cov, var)
+    return var, lam_f, cov
+
+
+def format_delocalization_table(
+    labels: list[str],
+    populations: np.ndarray,
+    loc_idx: np.ndarray,
+    deloc_matrix: np.ndarray,
+    *,
+    title: str = "Localization, Delocalization, & Covariance",
+    min_deloc: float = 0.0,
+    show_covariance: bool = True,
+) -> str:
+    """Format per-basin localization/fluctuation and pairwise delocalization/covariance tables."""
+    var, lam_f, cov = compute_population_fluctuations(populations, loc_idx, deloc_matrix)
+    nb = len(labels)
+
+    col1 = f"{'Basin':<18s} {'N(e)':>9s} {'lambda(A)':>10s} {'sigma^2':>10s} {'lam_F':>9s}"
+    sep1 = "-" * len(col1)
+    lines = [title, col1, sep1]
+    for i in range(nb):
+        lines.append(
+            f"{labels[i]:<18s} {populations[i]:9.4f} {loc_idx[i]:10.4f} "
+            f"{var[i]:10.4f} {lam_f[i]:9.4f}"
+        )
+    lines.append(sep1)
+
+    pairs: list[tuple[float, int, int]] = []
+    for i in range(nb):
+        for j in range(i + 1, nb):
+            d_ij = float(deloc_matrix[i, j])
+            if abs(d_ij) >= min_deloc:
+                pairs.append((abs(d_ij), i, j))
+    pairs.sort(key=lambda item: item[0], reverse=True)
+
+    if pairs:
+        if show_covariance:
+            col2 = f"{'Pair':<28s} {'delta(A,B)':>12s} {'Cov(A,B)':>12s}"
+        else:
+            col2 = f"{'Pair':<28s} {'delta(A,B)':>12s}"
+        sep2 = "-" * len(col2)
+        lines.extend(["", col2, sep2])
+        for _, i, j in pairs:
+            pair_lbl = f"{labels[i]} -- {labels[j]}"
+            if show_covariance:
+                lines.append(f"{pair_lbl:<28s} {deloc_matrix[i, j]:12.4f} {cov[i, j]:12.4f}")
+            else:
+                lines.append(f"{pair_lbl:<28s} {deloc_matrix[i, j]:12.4f}")
+        lines.append(sep2)
+
+    return "\n".join(lines)
+
+
 @dataclass
 class Results:
     """Structured IQA decomposition results (Hartree, bohr, elementary charge)."""
@@ -96,6 +165,38 @@ class Results:
     @property
     def populations(self) -> np.ndarray:
         return self.pop_alpha + self.pop_beta
+
+    @property
+    def variance(self) -> np.ndarray:
+        """Basin electron-population variance ``sigma^2(Omega_A) = N_A - lambda(A)``."""
+        return self.populations - self.loc_idx
+
+    @property
+    def relative_fluctuation(self) -> np.ndarray:
+        """Relative population fluctuation ``lambda_F(Omega_A) = sigma^2(Omega_A) / N_A``."""
+        pops = self.populations
+        return np.where(pops > 1e-12, self.variance / np.maximum(pops, 1e-12), 0.0)
+
+    @property
+    def covariance_matrix(self) -> np.ndarray:
+        """Inter-basin covariance: ``cov(A,A) = sigma^2(A)``, ``cov(A,B) = -0.5*delta(A,B)``."""
+        _, _, cov = compute_population_fluctuations(
+            self.populations, self.loc_idx, self.deloc_matrix
+        )
+        return cov
+
+    def delocalization_table(self, *, min_deloc: float = 0.0, show_covariance: bool = True) -> str:
+        """Format localization, variance, delocalization, and covariance tables."""
+        kind = self.partition_kind or "generic"
+        return format_delocalization_table(
+            self._resolved_labels(),
+            self.populations,
+            self.loc_idx,
+            self.deloc_matrix,
+            title=f"Delocalization & Covariance ({kind} | {self.method})",
+            min_deloc=min_deloc,
+            show_covariance=show_covariance,
+        )
 
     def _resolved_labels(self) -> list[str]:
         nb = self.basin_ids.size
@@ -444,6 +545,8 @@ class Results:
             "v_en": self.v_en,
             "v_nn": self.v_nn,
             "deloc": self.deloc_matrix,
+            "cov": self.covariance_matrix,
+            "covariance": self.covariance_matrix,
         }
         if self.w_matrix is not None:
             mapping["w"] = self.w_matrix
