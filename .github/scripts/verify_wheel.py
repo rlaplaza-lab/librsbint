@@ -59,6 +59,7 @@ def main() -> None:
         diff_e = abs(res_fmm.totals["e_total_assembled"] - res_dir.totals["e_total_assembled"])
         assert res_fmm.backend == "fmm"
         assert diff_e < 1e-5, f"FMM vs direct mismatch: {diff_e}"
+        assert abs(res_fmm.totals["e_total_assembled"] - (-1.116714)) < 5e-3
         assert res_fmm.diagnostics["assembly_residual"] < 1e-12
 
         res_dft = wf.run_iqa(part, grid=grid, method="dft", functional="pbe0", backend="fmm")

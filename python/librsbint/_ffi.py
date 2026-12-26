@@ -1,10 +1,13 @@
-"""Low-level CFFI binding to librsbint.so via include/librsbint.h."""
+"""Low-level CFFI binding to librsbint shared library via include/librsbint.h."""
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import os
 import re
 from pathlib import Path
+from typing import Any, TypeVar
 
 from cffi import FFI
 
@@ -26,7 +29,10 @@ def _repo_root() -> Path:
 def _header_path() -> Path:
     env = os.environ.get("LIBRSBINT_HEADER")
     if env:
-        return Path(env)
+        p = Path(env)
+        if not p.exists():
+            raise FileNotFoundError(f"LIBRSBINT_HEADER points to nonexistent file: {p}")
+        return p
     pkg_hdr = Path(__file__).resolve().parent / "librsbint.h"
     if pkg_hdr.exists():
         return pkg_hdr
@@ -35,47 +41,67 @@ def _header_path() -> Path:
 
 def _strip_preprocessor(header_text: str) -> str:
     """Extract clean C declarations from librsbint.h for cffi.cdef."""
-    lines = []
+    lines: list[str] = []
+    skip_cplusplus = 0
     for line in header_text.splitlines():
         s = line.strip()
-        if s.startswith("#"):
-            # Preserve simple integer #define macros as cffi '...' or skip complex expressions
+        if s.startswith("#ifdef __cplusplus"):
+            skip_cplusplus += 1
             continue
-        if s in ('extern "C" {', "}"):
+        if skip_cplusplus > 0:
+            if s.startswith("#if"):
+                skip_cplusplus += 1
+            elif s.startswith("#endif"):
+                skip_cplusplus -= 1
+            continue
+        if s.startswith("#"):
             continue
         lines.append(line)
     text = "\n".join(lines)
-    # Remove C comments safely
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    return text
+    return re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
 
 
 def _find_library() -> Path:
     env = os.environ.get("LIBRSBINT_LIB")
-    if env and Path(env).exists():
-        return Path(env)
+    if env:
+        p = Path(env)
+        if not p.exists():
+            raise FileNotFoundError(f"LIBRSBINT_LIB points to nonexistent file: {p}")
+        return p
 
     root = _repo_root()
-    candidates = [
-        Path(__file__).resolve().parent / "librsbint.so",
-        Path(__file__).resolve().parent / "librsbint.dylib",
-        root / "build" / "librsbint.so",
-        root / "build-release" / "librsbint.so",
-        root / "build-repro" / "librsbint.so",
-        root / "build-debug" / "librsbint.so",
+    pkg_dir = Path(__file__).resolve().parent
+    search_dirs = [
+        pkg_dir,
+        root / "build",
+        root / "build-release",
+        root / "build-repro",
+        root / "build-debug",
     ]
-    for cand in candidates:
-        if cand.exists():
-            return cand
-    raise FileNotFoundError("Could not locate librsbint.so. Build with CMake or set LIBRSBINT_LIB.")
+    for directory in search_dirs:
+        for name in ("librsbint.so", "librsbint.dylib"):
+            cand = directory / name
+            if cand.exists():
+                return cand
+    raise FileNotFoundError(
+        "Could not locate librsbint.so / librsbint.dylib. Build with CMake or set LIBRSBINT_LIB."
+    )
 
 
 _FFI: FFI | None = None
-_LIB = None
+_LIB: Any = None
 _INITIALIZED = False
 
 
-def get_ffi_and_lib():
+def _finalize_at_exit() -> None:
+    global _INITIALIZED
+    if _LIB is not None and _INITIALIZED:
+        with contextlib.suppress(Exception):
+            _LIB.librsbint_finalize()
+        _INITIALIZED = False
+
+
+def get_ffi_and_lib() -> tuple[FFI, Any]:
     global _FFI, _LIB, _INITIALIZED
     if _LIB is None:
         ffi = FFI()
@@ -90,6 +116,8 @@ def get_ffi_and_lib():
         if rc != LIBRSBINT_OK:
             raise LibRsbIntError(rc, "librsbint_init failed")
         _INITIALIZED = True
+        atexit.register(_finalize_at_exit)
+    assert _FFI is not None
     return _FFI, _LIB
 
 
@@ -104,6 +132,39 @@ def check_status(rc: int) -> None:
     if not msg:
         msg = "Unknown librsbint error"
     raise LibRsbIntError(rc, msg)
+
+
+_H = TypeVar("_H", bound="_OwnedHandle")
+
+
+class _OwnedHandle:
+    """Mixin/base for Python objects owning an opaque Fortran ``librsbint_handle_t``."""
+
+    _handle: int = 0
+
+    @property
+    def handle(self) -> int:
+        if self._handle == 0:
+            raise RuntimeError(f"{type(self).__name__} handle has been closed")
+        return self._handle
+
+    def close(self) -> None:
+        if getattr(self, "_handle", 0) != 0:
+            _, lib = get_ffi_and_lib()
+            rc = lib.librsbint_destroy_handle(self._handle)
+            self._handle = 0
+            check_status(rc)
+
+    def __enter__(self: _H) -> _H:
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        if getattr(self, "_handle", 0) != 0:
+            with contextlib.suppress(Exception):
+                self.close()
 
 
 def version() -> tuple[int, int, int]:

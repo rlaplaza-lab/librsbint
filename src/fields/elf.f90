@@ -10,10 +10,49 @@ module librsbint_elf
   real(dp), parameter, public :: ELF_DEFAULT_RHO_MIN = 1.0e-12_dp
   real(dp), parameter, public :: ELF_DEFAULT_REG_EPS = 0.0_dp
   real(dp), parameter, public :: ELF_DEFAULT_FD_STEP = 1.0e-5_dp
+  real(dp), parameter         :: CHI_OVERFLOW_CAP    = 1.0e150_dp
 
-  public :: elf_from_spin_ingredients, elf_and_grad_from_spin_ingredients, eval_elf_batch
+  public :: elf_from_spin_ingredients, eval_elf_batch
 
 contains
+
+  pure subroutine spin_pauli_ueg(rho, grad, tau, rho_cut, d_s, d0_s)
+    real(dp), intent(in)  :: rho, grad(3), tau, rho_cut
+    real(dp), intent(out) :: d_s, d0_s
+    real(dp) :: g2
+    if (rho >= rho_cut) then
+      g2   = grad(1)**2 + grad(2)**2 + grad(3)**2
+      d_s  = max(0.0_dp, tau - g2 / (8.0_dp * rho))
+      d0_s = CF_SPIN_UEG * (rho**(5.0_dp / 3.0_dp))
+    else
+      d_s  = 0.0_dp
+      d0_s = 0.0_dp
+    end if
+  end subroutine spin_pauli_ueg
+
+  pure subroutine spin_pauli_ueg_grad(rho, grad, hess, tau, gtau, rho_cut, d_s, d0_s, gd_s, gd0_s)
+    real(dp), intent(in)  :: rho, grad(3), hess(6), tau, gtau(3), rho_cut
+    real(dp), intent(out) :: d_s, d0_s, gd_s(3), gd0_s(3)
+    real(dp) :: g2, d_raw, hg(3)
+    if (rho >= rho_cut) then
+      g2    = grad(1)**2 + grad(2)**2 + grad(3)**2
+      d_raw = tau - g2 / (8.0_dp * rho)
+      d0_s  = CF_SPIN_UEG * (rho**(5.0_dp / 3.0_dp))
+      gd0_s = (5.0_dp / 3.0_dp) * CF_SPIN_UEG * (rho**(2.0_dp / 3.0_dp)) * grad
+      if (d_raw > 0.0_dp) then
+        d_s   = d_raw
+        hg(1) = hess(1) * grad(1) + hess(2) * grad(2) + hess(3) * grad(3)
+        hg(2) = hess(2) * grad(1) + hess(4) * grad(2) + hess(5) * grad(3)
+        hg(3) = hess(3) * grad(1) + hess(5) * grad(2) + hess(6) * grad(3)
+        gd_s  = gtau - hg / (4.0_dp * rho) + (g2 / (8.0_dp * rho * rho)) * grad
+      else
+        d_s  = 0.0_dp
+        gd_s = 0.0_dp
+      end if
+    else
+      d_s = 0.0_dp; d0_s = 0.0_dp; gd_s = 0.0_dp; gd0_s = 0.0_dp
+    end if
+  end subroutine spin_pauli_ueg_grad
 
   ! Becke-Edgecombe / Savin ELF from spin-resolved ingredients (positive-definite tau_sigma):
   !   D_s  = tau_s - |grad rho_s|^2 / (8 * rho_s)
@@ -26,48 +65,21 @@ contains
     real(dp), intent(in)  :: rho_min, reg_eps
     real(dp), intent(out) :: elf_val
     logical,  intent(out) :: masked
-
-    real(dp) :: d_a, d_b, d0_a, d0_b, d_tot, d0_tot, chi, g2_a, g2_b
+    real(dp) :: d_a, d_b, d0_a, d0_b, d0_tot, chi
 
     if (rho_a + rho_b < rho_min) then
-      elf_val = 0.0_dp
-      masked  = .true.
-      return
+      elf_val = 0.0_dp; masked = .true.; return
     end if
     masked = .false.
+    call spin_pauli_ueg(rho_a, grad_a, tau_a, 0.5_dp * rho_min, d_a, d0_a)
+    call spin_pauli_ueg(rho_b, grad_b, tau_b, 0.5_dp * rho_min, d_b, d0_b)
 
-    if (rho_a >= rho_min * 0.5_dp) then
-      g2_a = grad_a(1)**2 + grad_a(2)**2 + grad_a(3)**2
-      d_a  = max(0.0_dp, tau_a - g2_a / (8.0_dp * rho_a))
-      d0_a = CF_SPIN_UEG * (rho_a**(5.0_dp / 3.0_dp))
-    else
-      d_a  = 0.0_dp
-      d0_a = 0.0_dp
-    end if
-
-    if (rho_b >= rho_min * 0.5_dp) then
-      g2_b = grad_b(1)**2 + grad_b(2)**2 + grad_b(3)**2
-      d_b  = max(0.0_dp, tau_b - g2_b / (8.0_dp * rho_b))
-      d0_b = CF_SPIN_UEG * (rho_b**(5.0_dp / 3.0_dp))
-    else
-      d_b  = 0.0_dp
-      d0_b = 0.0_dp
-    end if
-
-    d_tot  = d_a + d_b + reg_eps
     d0_tot = d0_a + d0_b
     if (d0_tot <= 0.0_dp) then
-      elf_val = 0.0_dp
-      masked  = .true.
-      return
+      elf_val = 0.0_dp; masked = .true.; return
     end if
-
-    chi = d_tot / d0_tot
-    if (chi > 1.0e150_dp) then
-      elf_val = 0.0_dp
-    else
-      elf_val = 1.0_dp / (1.0_dp + chi * chi)
-    end if
+    chi = (d_a + d_b + reg_eps) / d0_tot
+    elf_val = merge(0.0_dp, 1.0_dp / (1.0_dp + chi * chi), chi > CHI_OVERFLOW_CAP)
   end subroutine elf_from_spin_ingredients
 
   ! Exact analytic ELF value AND gradient grad(ELF) from spin-resolved density, gradient,
@@ -77,79 +89,29 @@ contains
                                                      gtau_a, gtau_b, rho_min, reg_eps, &
                                                      elf_val, elf_grad, masked)
     real(dp), intent(in)  :: rho_a, rho_b, grad_a(3), grad_b(3), hess_a(6), hess_b(6)
-    real(dp), intent(in)  :: tau_a, tau_b, gtau_a(3), gtau_b(3)
-    real(dp), intent(in)  :: rho_min, reg_eps
+    real(dp), intent(in)  :: tau_a, tau_b, gtau_a(3), gtau_b(3), rho_min, reg_eps
     real(dp), intent(out) :: elf_val, elf_grad(3)
     logical,  intent(out) :: masked
+    real(dp) :: d_a, d_b, d0_a, d0_b, d0_tot, chi, denom, scale
+    real(dp) :: gd_a(3), gd_b(3), gd0_a(3), gd0_b(3), gchi(3)
 
-    real(dp) :: d_a, d_b, d0_a, d0_b, d_tot, d0_tot, chi, denom, g2, d_raw, scale
-    real(dp) :: gd_a(3), gd_b(3), gd0_a(3), gd0_b(3), gd_tot(3), gd0_tot(3), gchi(3), hg(3)
-
-    elf_val  = 0.0_dp
-    elf_grad = 0.0_dp
-
+    elf_val = 0.0_dp; elf_grad = 0.0_dp
     if (rho_a + rho_b < rho_min) then
-      masked = .true.
-      return
+      masked = .true.; return
     end if
     masked = .false.
+    call spin_pauli_ueg_grad(rho_a, grad_a, hess_a, tau_a, gtau_a, 0.5_dp * rho_min, d_a, d0_a, gd_a, gd0_a)
+    call spin_pauli_ueg_grad(rho_b, grad_b, hess_b, tau_b, gtau_b, 0.5_dp * rho_min, d_b, d0_b, gd_b, gd0_b)
 
-    if (rho_a >= rho_min * 0.5_dp) then
-      g2    = grad_a(1)**2 + grad_a(2)**2 + grad_a(3)**2
-      d_raw = tau_a - g2 / (8.0_dp * rho_a)
-      d0_a  = CF_SPIN_UEG * (rho_a**(5.0_dp / 3.0_dp))
-      gd0_a = (5.0_dp / 3.0_dp) * CF_SPIN_UEG * (rho_a**(2.0_dp / 3.0_dp)) * grad_a
-      if (d_raw > 0.0_dp) then
-        d_a   = d_raw
-        hg(1) = hess_a(1) * grad_a(1) + hess_a(2) * grad_a(2) + hess_a(3) * grad_a(3)
-        hg(2) = hess_a(2) * grad_a(1) + hess_a(4) * grad_a(2) + hess_a(5) * grad_a(3)
-        hg(3) = hess_a(3) * grad_a(1) + hess_a(5) * grad_a(2) + hess_a(6) * grad_a(3)
-        gd_a  = gtau_a - hg / (4.0_dp * rho_a) + (g2 / (8.0_dp * rho_a * rho_a)) * grad_a
-      else
-        d_a  = 0.0_dp
-        gd_a = 0.0_dp
-      end if
-    else
-      d_a = 0.0_dp; d0_a = 0.0_dp; gd_a = 0.0_dp; gd0_a = 0.0_dp
-    end if
-
-    if (rho_b >= rho_min * 0.5_dp) then
-      g2    = grad_b(1)**2 + grad_b(2)**2 + grad_b(3)**2
-      d_raw = tau_b - g2 / (8.0_dp * rho_b)
-      d0_b  = CF_SPIN_UEG * (rho_b**(5.0_dp / 3.0_dp))
-      gd0_b = (5.0_dp / 3.0_dp) * CF_SPIN_UEG * (rho_b**(2.0_dp / 3.0_dp)) * grad_b
-      if (d_raw > 0.0_dp) then
-        d_b   = d_raw
-        hg(1) = hess_b(1) * grad_b(1) + hess_b(2) * grad_b(2) + hess_b(3) * grad_b(3)
-        hg(2) = hess_b(2) * grad_b(1) + hess_b(4) * grad_b(2) + hess_b(5) * grad_b(3)
-        hg(3) = hess_b(3) * grad_b(1) + hess_b(5) * grad_b(2) + hess_b(6) * grad_b(3)
-        gd_b  = gtau_b - hg / (4.0_dp * rho_b) + (g2 / (8.0_dp * rho_b * rho_b)) * grad_b
-      else
-        d_b  = 0.0_dp
-        gd_b = 0.0_dp
-      end if
-    else
-      d_b = 0.0_dp; d0_b = 0.0_dp; gd_b = 0.0_dp; gd0_b = 0.0_dp
-    end if
-
-    d_tot   = d_a + d_b + reg_eps
-    d0_tot  = d0_a + d0_b
-    gd_tot  = gd_a + gd_b
-    gd0_tot = gd0_a + gd0_b
-
+    d0_tot = d0_a + d0_b
     if (d0_tot <= 0.0_dp) then
-      masked = .true.
-      return
+      masked = .true.; return
     end if
-
-    chi = d_tot / d0_tot
-    if (chi > 1.0e150_dp) then
-      elf_val  = 0.0_dp
-      elf_grad = 0.0_dp
-    else
+    chi = (d_a + d_b + reg_eps) / d0_tot
+    if (chi <= CHI_OVERFLOW_CAP) then
       denom    = 1.0_dp + chi * chi
       elf_val  = 1.0_dp / denom
-      gchi     = (gd_tot - chi * gd0_tot) / d0_tot
+      gchi     = ((gd_a + gd_b) - chi * (gd0_a + gd0_b)) / d0_tot
       scale    = -2.0_dp * chi / (denom * denom)
       elf_grad = scale * gchi
     end if
@@ -167,12 +129,11 @@ contains
     real(dp), intent(in),  optional :: rho_min, reg_eps, fd_step
     integer(i64), intent(out), optional :: n_masked
 
-    real(dp) :: rmin, reps, h, inv2h
+    real(dp) :: rmin, reps, h, inv2h, dgd(3, 3)
     integer(i32) :: npts, q, c, idx, ntot
     integer(i64) :: masked_cnt
     real(dp), allocatable :: spts(:,:), ra(:), rb(:), ga(:,:), gb(:,:), ta(:), tb(:)
     real(dp), allocatable :: ha(:,:), hb(:,:), gta(:,:), gtb(:,:), evals(:), egrads(:,:)
-    real(dp) :: g_dummy(3), dgd(3, 3)
     logical :: need_grad, need_hess, mflag
 
     npts = size(pts, 2, kind=i32)
@@ -188,7 +149,6 @@ contains
     need_grad = present(elf_grad)
     need_hess = present(elf_hess)
 
-    ! Value only: single pass without AO Hessian
     if (.not. need_grad .and. .not. need_hess) then
       allocate(ra(npts), rb(npts), ga(3, npts), gb(3, npts), ta(npts), tb(npts))
       call eval_density_batch(basis, state, pts, ra, rb, grad_a=ga, grad_b=gb, tau_a=ta, tau_b=tb)
@@ -203,7 +163,6 @@ contains
       return
     end if
 
-    ! Value + exact analytic gradient: single pass with zero FD stencil!
     if (.not. need_hess) then
       allocate(ra(npts), rb(npts), ga(3, npts), gb(3, npts), ta(npts), tb(npts), &
                ha(6, npts), hb(6, npts), gta(3, npts), gtb(3, npts))
@@ -223,7 +182,7 @@ contains
       return
     end if
 
-    ! Hessian requested (critical-point Newton steps only): 7-point central FD of exact analytic gradient
+    ! Hessian requested (critical-point Newton steps only): 7-point central FD of analytic gradient
     ntot = npts * 7_i32
     allocate(spts(3, ntot), ra(ntot), rb(ntot), ga(3, ntot), gb(3, ntot), &
              ta(ntot), tb(ntot), ha(6, ntot), hb(6, ntot), gta(3, ntot), gtb(3, ntot), &
@@ -255,8 +214,7 @@ contains
     do q = 1_i32, npts
       idx = (q - 1_i32) * 7_i32 + 1_i32
       elf_val(q) = evals(idx)
-      g_dummy    = egrads(:, idx)
-      if (need_grad) elf_grad(:, q) = g_dummy
+      if (need_grad) elf_grad(:, q) = egrads(:, idx)
       do c = 1_i32, 3_i32
         dgd(:, c) = (egrads(:, idx + 2*c - 1) - egrads(:, idx + 2*c)) * inv2h
       end do

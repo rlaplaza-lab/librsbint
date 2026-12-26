@@ -1,16 +1,15 @@
 program test_fmm_adapter
   use librsbint_kinds,          only: dp, i32, i64
-  use librsbint_constants,      only: PI
   use librsbint_errors,         only: error_t
   use librsbint_timers,         only: perf_counters_t, peak_rss_mb, estimate_coulomb_memory_mb
-  use librsbint_field_api,      only: field_t, field_make_analytic_gauss, field_eval_batch
-  use librsbint_partition,      only: partition_t, PART_KIND_GRADIENT_FIELD
-  use librsbint_attractors,     only: partition_from_field
-  use librsbint_adaptive,       only: quadrature_t, build_adaptive_quadrature
+  use librsbint_field_api,      only: field_t, field_eval_batch
+  use librsbint_partition,      only: partition_t
+  use librsbint_adaptive,       only: quadrature_t
   use librsbint_nearfield,      only: nearfield_kernel_t, nearfield_kernel_init
   use librsbint_coulomb_direct, only: compute_direct_coulomb_matrix
   use librsbint_fmm_adapter,    only: fmm3d_is_available, fmm_eval_potentials_vec, &
                                       compute_fmm_coulomb_matrix
+  use librsbint_test_utils,     only: assert_ok, make_double_gauss_quad
   implicit none
 
   type(error_t) :: err
@@ -22,7 +21,6 @@ program test_fmm_adapter
 
   real(dp) :: pts2(3, 2), chg2(2, 2), pot2(2, 2), r12
   real(dp) :: pts64(3, 64), chg64(3, 64), pot64(3, 64), ref64(3, 64), dvec(3), dist
-  real(dp) :: centers(3, 2), alphas(2), amps(2), bmin(3), bmax(3)
   real(dp) :: j_dir(2, 2), j_fmm(2, 2), max_diff, mem_est
   real(dp), allocatable :: rho(:)
   integer(i64) :: bid2(2)
@@ -30,7 +28,7 @@ program test_fmm_adapter
 
   if (.not. fmm3d_is_available()) then
     write(*, '(A)') "test_fmm_adapter SKIPPED (FMM3D not built)"
-    stop 0
+    stop 77
   end if
 
   ! 1. Exact 2-point analytic check of 4*pi Laplace kernel normalization
@@ -80,28 +78,22 @@ program test_fmm_adapter
     error stop "64-pt FMM accuracy check failed"
   end if
 
-  ! 3. Full continuous-cell Coulomb matrix J_AB: FMM3D + near-field vs M4 Direct reference
-  centers(:, 1) = [0.0_dp, 0.0_dp, -1.5_dp]
-  centers(:, 2) = [0.0_dp, 0.0_dp,  1.5_dp]
-  alphas = [2.0_dp, 2.0_dp]
-  amps   = [(2.0_dp / PI)**1.5_dp, (2.0_dp / PI)**1.5_dp]
-  bmin   = [-4.0_dp, -4.0_dp, -5.0_dp]
-  bmax   = [ 4.0_dp,  4.0_dp,  5.0_dp]
-  bid2   = [1_i64, 2_i64]
-
-  call field_make_analytic_gauss(centers, alphas, amps, f_g2, err)
-  call partition_from_field(PART_KIND_GRADIENT_FIELD, f_g2, bmin, bmax, p_g2, err, ngrid_axis=9_i32)
-  call build_adaptive_quadrature(p_g2, bmin, bmax, quad, err, fld=f_g2, atol=5.0e-4_dp, &
-                                 init_level=2_i32, max_depth=3_i32, max_points=40000_i64, rule_order=4_i32)
+  ! 3. Full continuous-cell Coulomb matrix J_AB: FMM3D + near-field vs Direct reference
+  bid2 = [1_i64, 2_i64]
+  call make_double_gauss_quad(2.0_dp, 3.0_dp, 5.0e-4_dp, 3_i32, 40000_i64, f_g2, p_g2, quad, err)
+  call assert_ok(err, "make_double_gauss_quad")
   call nearfield_kernel_init(4_i32, kern, err)
+  call assert_ok(err, "nearfield_kernel_init")
   allocate(rho(quad%nq))
   call field_eval_batch(f_g2, quad%x, rho, err=err)
+  call assert_ok(err, "field_eval_batch")
 
   call compute_direct_coulomb_matrix(quad, rho, rho, bid2, 2_i32, j_dir, err, kern_in=kern)
+  call assert_ok(err, "direct coulomb")
   call compute_fmm_coulomb_matrix(quad, rho, rho, bid2, 2_i32, j_fmm, err, &
                                   eps_fmm=1.0e-8_dp, kern_in=kern, perf=perf)
   deallocate(rho)
-  if (.not. err%is_ok()) error stop "compute_fmm_coulomb_matrix failed"
+  call assert_ok(err, "compute_fmm_coulomb_matrix")
 
   max_diff = maxval(abs(j_fmm - j_dir))
   mem_est  = estimate_coulomb_memory_mb(quad%nq, 2_i32, .true.)

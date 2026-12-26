@@ -6,18 +6,10 @@ module librsbint_omp_utils
   implicit none
   private
 
-  public :: omp_is_enabled, omp_max_threads_safe, omp_thread_num_safe
+  public :: omp_max_threads_safe, omp_thread_num_safe
   public :: compensated_sum_dp, pairwise_sum_dp
 
 contains
-
-  pure logical function omp_is_enabled()
-#ifdef HAVE_OPENMP
-    omp_is_enabled = .true.
-#else
-    omp_is_enabled = .false.
-#endif
-  end function omp_is_enabled
 
   integer(i32) function omp_max_threads_safe()
 #ifdef HAVE_OPENMP
@@ -35,18 +27,14 @@ contains
 #endif
   end function omp_thread_num_safe
 
-  ! Neumaier compensated summation for deterministic low-roundoff reductions
-  pure real(dp) function compensated_sum_dp(arr) result(total)
-    real(dp), intent(in) :: arr(:)
-    real(dp) :: s, c, t, x
+  ! Neumaier compensated summation returning (s, c) pair
+  pure subroutine neumaier_sum_pair(arr, s, c)
+    real(dp), intent(in)  :: arr(:)
+    real(dp), intent(out) :: s, c
+    real(dp) :: t, x
     integer(i64) :: i, n
 
     n = size(arr, kind=i64)
-    if (n <= 0_i64) then
-      total = 0.0_dp
-      return
-    end if
-
     s = 0.0_dp
     c = 0.0_dp
     do i = 1_i64, n
@@ -59,6 +47,13 @@ contains
       end if
       s = t
     end do
+  end subroutine neumaier_sum_pair
+
+  ! Neumaier compensated summation for deterministic low-roundoff reductions
+  pure real(dp) function compensated_sum_dp(arr) result(total)
+    real(dp), intent(in) :: arr(:)
+    real(dp) :: s, c
+    call neumaier_sum_pair(arr, s, c)
     total = s + c
   end function compensated_sum_dp
 
@@ -71,29 +66,15 @@ contains
   end function pairwise_sum_dp
 
   pure recursive subroutine pairwise_sum_rec(arr, s, c)
-    real(dp), intent(in) :: arr(:)
+    real(dp), intent(in)  :: arr(:)
     real(dp), intent(out) :: s, c
-    integer(i64) :: n, mid, i
     integer(i64), parameter :: LEAF_N = 64_i64
-    real(dp) :: s1, c1, s2, c2, t, x
+    integer(i64) :: n, mid
+    real(dp) :: s1, c1, s2, c2, t
 
     n = size(arr, kind=i64)
-    if (n <= 0_i64) then
-      s = 0.0_dp
-      c = 0.0_dp
-    else if (n <= LEAF_N) then
-      s = 0.0_dp
-      c = 0.0_dp
-      do i = 1_i64, n
-        x = arr(i)
-        t = s + x
-        if (abs(s) >= abs(x)) then
-          c = c + ((s - t) + x)
-        else
-          c = c + ((x - t) + s)
-        end if
-        s = t
-      end do
+    if (n <= LEAF_N) then
+      call neumaier_sum_pair(arr, s, c)
     else
       mid = n / 2_i64
       call pairwise_sum_rec(arr(1_i64:mid), s1, c1)

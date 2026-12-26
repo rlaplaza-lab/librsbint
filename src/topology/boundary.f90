@@ -1,11 +1,11 @@
 module librsbint_boundary
   use librsbint_kinds,      only: dp, i32, i64
+  use librsbint_constants,  only: DEFAULT_NUC_H_TARGET
   use librsbint_errors,     only: error_t
-  use librsbint_labels,     only: CLASS_OK, CLASS_OUTSIDE, CLASS_AMBIGUOUS, BASIN_NONE, BASIN_OUTSIDE
+  use librsbint_labels,     only: CLASS_OK, CLASS_OUTSIDE, BASIN_NONE, BASIN_OUTSIDE
   use librsbint_cell,       only: octree_cell_t, cell_center, CELL_STATE_INTERIOR, &
                                   CELL_STATE_EXTERIOR, CELL_STATE_BOUNDARY, CELL_STATE_AMBIGUOUS
-  use librsbint_partition,  only: partition_t, PART_KIND_IMPLICIT, implicit_signed_distance, &
-                                  implicit_is_lipschitz_unit
+  use librsbint_partition,  only: partition_t, PART_KIND_IMPLICIT, implicit_signed_distance
   use librsbint_classifier, only: classify_points_cell_batch
   implicit none
   private
@@ -17,7 +17,6 @@ contains
   ! Classify an octree cube cell using:
   !   1. Exact 1-Lipschitz signed-distance certification for analytic implicit domains
   !   2. 27-point stencil (8 corners + 1 center + 6 face centers + 12 edge midpoints)
-  !      NEVER certifies a cell from 8 corners alone!
   subroutine classify_octree_cell(part, cell, err, nuc_coords, nuc_h_targets)
     type(partition_t),   intent(in)    :: part
     type(octree_cell_t), intent(inout) :: cell
@@ -34,12 +33,11 @@ contains
     ctr = cell_center(cell)
     half_diag = 0.5_dp * sqrt(3.0_dp) * cell%side
 
-    ! Check if any nucleus lies inside or within core-scale halo of a face of this cell
     cell%has_nucleus  = .false.
     cell%nuc_h_target = 0.0_dp
     if (present(nuc_coords)) then
       do k = 1_i32, size(nuc_coords, 2, kind=i32)
-        hk = 0.35_dp
+        hk = DEFAULT_NUC_H_TARGET
         if (present(nuc_h_targets)) then
           if (k <= size(nuc_h_targets, kind=i32)) hk = nuc_h_targets(k)
         end if
@@ -56,29 +54,23 @@ contains
       end do
     end if
 
-    ! 1. Exact Lipschitz certification for analytic implicit domains
-    if (part%kind == PART_KIND_IMPLICIT .and. implicit_is_lipschitz_unit(part%implicit_kind)) then
+    ! 1. Exact 1-Lipschitz certification for all valid analytic implicit domains
+    if (part%kind == PART_KIND_IMPLICIT) then
       sdf_c = implicit_signed_distance(part, ctr)
       if (sdf_c < -half_diag - 1.0e-14_dp) then
-        cell%state     = CELL_STATE_INTERIOR
-        cell%basin_id  = part%implicit_basin_id
-        cell%certified = .true.
-        call err%clear(); return
+        cell%state    = CELL_STATE_INTERIOR
+        cell%basin_id = part%implicit_basin_id
       else if (sdf_c > half_diag + 1.0e-14_dp) then
-        cell%state     = CELL_STATE_EXTERIOR
-        cell%basin_id  = BASIN_OUTSIDE
-        cell%certified = .true.
-        call err%clear(); return
+        cell%state    = CELL_STATE_EXTERIOR
+        cell%basin_id = BASIN_OUTSIDE
       else
-        ! Sphere/surface may intersect this cell -> conservatively mark BOUNDARY
-        cell%state     = CELL_STATE_BOUNDARY
-        cell%basin_id  = BASIN_NONE
-        cell%certified = .false.
-        call err%clear(); return
+        cell%state    = CELL_STATE_BOUNDARY
+        cell%basin_id = BASIN_NONE
       end if
+      call err%clear(); return
     end if
 
-    ! 2. 27-point stencil classification (batched vectorized RK45 across all 27 points)
+    ! 2. 27-point stencil classification (batched vectorized RK45)
     idx = 0_i32
     do iz = 0_i32, 2_i32
       do iy = 0_i32, 2_i32
@@ -94,9 +86,7 @@ contains
     call classify_points_cell_batch(part, st_pts, st_bids, st_confs, st_sts, err)
     if (.not. err%is_ok()) return
 
-    n_ok  = 0_i32
-    n_out = 0_i32
-    n_amb = 0_i32
+    n_ok = 0_i32; n_out = 0_i32; n_amb = 0_i32
     first_bid    = BASIN_NONE
     mixed_basins = .false.
     do idx = 1_i32, 27_i32
@@ -114,8 +104,9 @@ contains
       end if
     end do
 
-    ! Safeguard: if multiple attractors (or a foreign attractor) sit inside this cell, force BOUNDARY
-    n_attr_in = 0_i32
+    ! Safeguard: if multiple attractors, a foreign attractor, or an attractor with any OUTSIDE
+    ! stencil point sits inside this cell, force BOUNDARY so the attractor is never dropped.
+    n_attr_in   = 0_i32
     attr_inside = .false.
     if (part%nbasins > 0_i32 .and. allocated(part%basins)) then
       do k = 1_i32, part%nbasins
@@ -128,21 +119,18 @@ contains
     end if
 
     if (n_amb > 0_i32) then
-      cell%state     = CELL_STATE_AMBIGUOUS
-      cell%basin_id  = BASIN_NONE
-      cell%certified = .false.
-    else if (mixed_basins .or. (n_ok > 0_i32 .and. n_out > 0_i32) .or. attr_inside .or. n_attr_in > 1_i32) then
-      cell%state     = CELL_STATE_BOUNDARY
-      cell%basin_id  = BASIN_NONE
-      cell%certified = .false.
+      cell%state    = CELL_STATE_AMBIGUOUS
+      cell%basin_id = BASIN_NONE
+    else if (mixed_basins .or. (n_ok > 0_i32 .and. n_out > 0_i32) .or. &
+             attr_inside .or. n_attr_in > 1_i32 .or. (n_attr_in > 0_i32 .and. n_out > 0_i32)) then
+      cell%state    = CELL_STATE_BOUNDARY
+      cell%basin_id = BASIN_NONE
     else if (n_ok == 27_i32) then
-      cell%state     = CELL_STATE_INTERIOR
-      cell%basin_id  = first_bid
-      cell%certified = .true.
+      cell%state    = CELL_STATE_INTERIOR
+      cell%basin_id = first_bid
     else
-      cell%state     = CELL_STATE_EXTERIOR
-      cell%basin_id  = BASIN_OUTSIDE
-      cell%certified = .true.
+      cell%state    = CELL_STATE_EXTERIOR
+      cell%basin_id = BASIN_OUTSIDE
     end if
 
     call err%clear()

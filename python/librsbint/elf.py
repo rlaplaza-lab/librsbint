@@ -2,67 +2,25 @@
 
 from __future__ import annotations
 
-import datetime as dt
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import h5py
 import numpy as np
 
-from ._ffi import build_summary, version
+from ._common import (
+    align_basin_overlaps,
+    atomic_hdf5_write,
+    decode_refinement_ids,
+    element_symbol,
+    write_hdf5_provenance,
+    write_hdf5_strings,
+)
 from .basins import Partition, _unpack_wf_or_sbs
 from .integrate import Grid, basin_overlaps, integrate_1e
-from .io import SCHEMA_NAME, SCHEMA_VERSION
 from .iqa import run_iqa
 from .model import ElectronicState, GaussianBasis, System
-from .results import Results, format_delocalization_table
-
-_ELEMENT_SYMBOLS = [
-    "X",
-    "H",
-    "He",
-    "Li",
-    "Be",
-    "B",
-    "C",
-    "N",
-    "O",
-    "F",
-    "Ne",
-    "Na",
-    "Mg",
-    "Al",
-    "Si",
-    "P",
-    "S",
-    "Cl",
-    "Ar",
-    "K",
-    "Ca",
-    "Sc",
-    "Ti",
-    "V",
-    "Cr",
-    "Mn",
-    "Fe",
-    "Co",
-    "Ni",
-    "Cu",
-    "Zn",
-    "Ga",
-    "Ge",
-    "As",
-    "Se",
-    "Br",
-    "Kr",
-]
-
-
-def _symbol(z: int) -> str:
-    if 0 < z < len(_ELEMENT_SYMBOLS):
-        return _ELEMENT_SYMBOLS[z]
-    return f"Z{z}"
+from .results import Results, _FluctuationMixin, format_delocalization_table
 
 
 def classify_elf_basins(
@@ -74,10 +32,7 @@ def classify_elf_basins(
     bond_angle_cos_max: float = -0.02,
     bond_max_dist_bohr: float = 3.2,
 ) -> tuple[list[str], list[str]]:
-    """Assign chemical ELF synaptic labels (C(X), V(X,H), V(X,Y), V(X)) to ELF attractors.
-
-    Returns ``(labels, synaptic_types)`` aligned with ``attractors["basin_ids"]``.
-    """
+    """Assign chemical ELF synaptic labels (C(X), V(X,H), V(X,Y), V(X)) to ELF attractors."""
     coords = np.asarray(system.coords_bohr, dtype=np.float64)
     z_arr = np.asarray(system.atomic_numbers, dtype=np.int32)
     natom = coords.shape[0]
@@ -97,16 +52,20 @@ def classify_elf_basins(
 
         # 1. Heavy-atom core basin C(X)
         if z0 > 2 and d0 <= core_radius_bohr:
-            raw_labels.append(f"C({_symbol(z0)}{k0 + 1})")
+            raw_labels.append(f"C({element_symbol(z0)}{k0 + 1})")
             syn_types.append("core")
             continue
 
         # 2. Protonated valence basin V(X,H) (attractor near H nucleus)
         if z0 == 1 and d0 <= proton_radius_bohr:
-            if natom > 1:
+            if natom > 1 and float(dists[int(order[1])]) <= bond_max_dist_bohr:
                 k1 = int(order[1])
                 z1 = int(z_arr[k1])
-                raw_labels.append(f"V({_symbol(z1)}{k1 + 1},H{k0 + 1})")
+                if z1 == 1:
+                    ia, ib = (k0, k1) if k0 < k1 else (k1, k0)
+                    raw_labels.append(f"V(H{ia + 1},H{ib + 1})")
+                else:
+                    raw_labels.append(f"V({element_symbol(z1)}{k1 + 1},H{k0 + 1})")
             else:
                 raw_labels.append(f"V(H{k0 + 1})")
             syn_types.append("protonated")
@@ -127,20 +86,20 @@ def classify_elf_basins(
             ):
                 ia, ib = (k0, k1) if k0 < k1 else (k1, k0)
                 raw_labels.append(
-                    f"V({_symbol(int(z_arr[ia]))}{ia + 1},{_symbol(int(z_arr[ib]))}{ib + 1})"
+                    f"V({element_symbol(int(z_arr[ia]))}{ia + 1},"
+                    f"{element_symbol(int(z_arr[ib]))}{ib + 1})"
                 )
                 syn_types.append("disynaptic")
                 continue
 
         # 4. Monosynaptic valence / lone-pair basin V(X)
         if d0 <= bond_max_dist_bohr:
-            raw_labels.append(f"V({_symbol(z0)}{k0 + 1})")
+            raw_labels.append(f"V({element_symbol(z0)}{k0 + 1})")
             syn_types.append("monosynaptic")
         else:
             raw_labels.append("NNA")
             syn_types.append("nna")
 
-    # Disambiguate duplicate labels (e.g., two lone pairs V(O1)_1, V(O1)_2 or banana V(C1,C2)_1, _2)
     counts: dict[str, int] = {}
     for lbl in raw_labels:
         counts[lbl] = counts.get(lbl, 0) + 1
@@ -157,7 +116,7 @@ def classify_elf_basins(
 
 
 @dataclass
-class ELFResults:
+class ELFResults(_FluctuationMixin):
     """Structured ELF basin integration results (synaptic labels, 1e, delocalization/covariance)."""
 
     basin_ids: np.ndarray
@@ -178,28 +137,6 @@ class ELFResults:
     iqa: Results | None = None
     qtaim_elf_populations: dict[str, dict[int, float]] | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def populations(self) -> np.ndarray:
-        return self.pop_alpha + self.pop_beta
-
-    @property
-    def variance(self) -> np.ndarray:
-        """Basin electron-population variance ``sigma^2(Omega_A) = N_A - lambda(A)``."""
-        return self.populations - self.loc_idx
-
-    @property
-    def relative_fluctuation(self) -> np.ndarray:
-        """Relative population fluctuation ``lambda_F(Omega_A) = sigma^2(Omega_A) / N_A``."""
-        pops = self.populations
-        return np.where(pops > 1e-12, self.variance / np.maximum(pops, 1e-12), 0.0)
-
-    @property
-    def covariance_matrix(self) -> np.ndarray:
-        """Inter-basin covariance matrix: cov(A,A)=sigma^2(A), cov(A,B)=-0.5*delta(A,B) (A!=B)."""
-        cov = -0.5 * self.deloc_matrix.copy()
-        np.fill_diagonal(cov, self.variance)
-        return cov
 
     def delocalization_table(self, *, min_deloc: float = 0.0, show_covariance: bool = True) -> str:
         """Format per-basin localization/fluctuation and pairwise delocalization/covariance."""
@@ -241,46 +178,32 @@ class ELFResults:
     def to_hdf5(self, path: str | Path) -> Path:
         """Atomically write ELF basin properties and covariance matrices to HDF5."""
         dest = Path(path)
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
-        with h5py.File(tmp, "w") as f:
-            f.attrs["schema_name"] = SCHEMA_NAME
-            f.attrs["schema_version"] = SCHEMA_VERSION
-            f.attrs["units_length"] = "bohr"
-            f.attrs["units_energy"] = "hartree"
-            f.attrs["units_charge"] = "e"
-
+        with atomic_hdf5_write(dest) as f:
             g = f.create_group("elf_results")
             g.create_dataset("basin_ids", data=np.ascontiguousarray(self.basin_ids))
-            g.create_dataset("labels", data=np.asarray(self.labels, dtype="S32"))
-            g.create_dataset("synaptic_types", data=np.asarray(self.synaptic_types, dtype="S32"))
-            g.create_dataset("attractor_coords", data=np.ascontiguousarray(self.attractor_coords))
-            g.create_dataset("attractor_values", data=np.ascontiguousarray(self.attractor_values))
-            g.create_dataset("populations", data=np.ascontiguousarray(self.populations))
-            g.create_dataset("pop_alpha", data=np.ascontiguousarray(self.pop_alpha))
-            g.create_dataset("pop_beta", data=np.ascontiguousarray(self.pop_beta))
-            g.create_dataset("volumes", data=np.ascontiguousarray(self.volumes))
-            g.create_dataset("kinetic_tau", data=np.ascontiguousarray(self.kinetic_tau))
-            g.create_dataset("kinetic_lap", data=np.ascontiguousarray(self.kinetic_lap))
-            g.create_dataset("v_en", data=np.ascontiguousarray(self.v_en))
-            g.create_dataset("dipoles", data=np.ascontiguousarray(self.dipoles))
-            g.create_dataset("loc_idx", data=np.ascontiguousarray(self.loc_idx))
-            g.create_dataset("deloc_matrix", data=np.ascontiguousarray(self.deloc_matrix))
-            g.create_dataset("variance", data=np.ascontiguousarray(self.variance))
-            g.create_dataset(
-                "relative_fluctuation", data=np.ascontiguousarray(self.relative_fluctuation)
-            )
-            g.create_dataset("covariance_matrix", data=np.ascontiguousarray(self.covariance_matrix))
+            write_hdf5_strings(g, "labels", self.labels)
+            write_hdf5_strings(g, "synaptic_types", self.synaptic_types)
+            for name, arr in [
+                ("attractor_coords", self.attractor_coords),
+                ("attractor_values", self.attractor_values),
+                ("populations", self.populations),
+                ("pop_alpha", self.pop_alpha),
+                ("pop_beta", self.pop_beta),
+                ("volumes", self.volumes),
+                ("kinetic_tau", self.kinetic_tau),
+                ("kinetic_lap", self.kinetic_lap),
+                ("v_en", self.v_en),
+                ("dipoles", self.dipoles),
+                ("loc_idx", self.loc_idx),
+                ("deloc_matrix", self.deloc_matrix),
+                ("variance", self.variance),
+                ("relative_fluctuation", self.relative_fluctuation),
+                ("covariance_matrix", self.covariance_matrix),
+            ]:
+                g.create_dataset(name, data=np.ascontiguousarray(arr))
             for k, v in self.diagnostics.items():
                 g.attrs[k] = float(v)
-
-            gp = f.create_group("provenance")
-            gp.attrs["library_version"] = ".".join(str(x) for x in version())
-            gp.attrs["build_summary"] = build_summary()
-            gp.attrs["timestamp_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
-            for k, v in self.metadata.items():
-                gp.attrs[str(k)] = v
-
-        tmp.replace(dest)
+            write_hdf5_provenance(f, extra=self.metadata)
         return dest
 
 
@@ -312,34 +235,31 @@ def integrate_elf(
 ) -> ELFResults:
     """Integrate 1e properties, delocalization/covariance, and synaptic labels on ELF basins."""
     system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
-    basis = bas
-    state = st
     owns_part = partition is None
-    elf_part = (
-        Partition.elf(system, basis, state, ngrid_axis=ngrid_axis) if owns_part else partition
-    )
+    elf_part = Partition.elf(system, bas, st, ngrid_axis=ngrid_axis) if owns_part else partition
     assert elf_part is not None
 
     owns_grid = grid is None
-    active_grid = (
-        Grid.build(
-            system,
-            basis,
-            state,
-            elf_part,
-            atol=atol,
-            rtol=rtol,
-            init_level=init_level,
-            max_depth=max_depth,
-            max_points=max_points,
-            rule_order=rule_order,
-        )
-        if owns_grid
-        else grid
-    )
-    assert active_grid is not None
-
+    active_grid: Grid | None = None
     try:
+        active_grid = (
+            Grid.build(
+                system,
+                bas,
+                st,
+                elf_part,
+                atol=atol,
+                rtol=rtol,
+                init_level=init_level,
+                max_depth=max_depth,
+                max_points=max_points,
+                rule_order=rule_order,
+            )
+            if owns_grid
+            else grid
+        )
+        assert active_grid is not None
+
         attr = elf_part.attractors()
         all_labels, all_syn = classify_elf_basins(system, attr)
         attr_by_id = {
@@ -356,38 +276,16 @@ def integrate_elf(
             active_grid,
             elf_part,
             system,
-            basis,
-            state,
+            bas,
+            st,
             duffy_order=duffy_order,
             max_basins=max_basins,
         )
-        ovlp = basin_overlaps(
-            active_grid, basis, state, rho_vol_cut=rho_vol_cut, max_basins=max_basins
-        )
+        ovlp = basin_overlaps(active_grid, bas, st, rho_vol_cut=rho_vol_cut, max_basins=max_basins)
 
         bids = np.asarray(res1e["basin_ids"], dtype=np.int64)
-        pa_arr = np.asarray(res1e["pop_alpha"], dtype=np.float64)
-        pb_arr = np.asarray(res1e["pop_beta"], dtype=np.float64)
-        kt_arr = np.asarray(res1e["kinetic_tau"], dtype=np.float64)
-        kl_arr = np.asarray(res1e["kinetic_lap"], dtype=np.float64)
-        ven_arr = np.asarray(res1e["v_en"], dtype=np.float64)
-        dip_arr = np.asarray(res1e["dipoles"], dtype=np.float64)
         nb = bids.size
-
-        # Align overlap & volume arrays with res1e basin_ids (both sorted ascending)
-        ovlp_idx = {int(ovlp["basin_ids"][i]): i for i in range(ovlp["basin_ids"].size)}
-        loc_aligned = np.zeros(nb, dtype=np.float64)
-        deloc_aligned = np.zeros((nb, nb), dtype=np.float64)
-        vol_aligned = np.zeros(nb, dtype=np.float64)
-        for i in range(nb):
-            ii = ovlp_idx.get(int(bids[i]))
-            if ii is not None:
-                loc_aligned[i] = ovlp["loc_idx"][ii]
-                vol_aligned[i] = ovlp["volumes"][ii]
-                for j in range(nb):
-                    jj = ovlp_idx.get(int(bids[j]))
-                    if jj is not None:
-                        deloc_aligned[i, j] = ovlp["deloc_matrix"][ii, jj]
+        loc_aligned, deloc_aligned, vol_aligned = align_basin_overlaps(bids, ovlp)
 
         labels: list[str] = []
         syn_types: list[str] = []
@@ -409,8 +307,8 @@ def integrate_elf(
         if include_iqa:
             iqa_res = run_iqa(
                 system,
-                basis,
-                state,
+                bas,
+                st,
                 elf_part,
                 grid=active_grid,
                 method=iqa_method,
@@ -427,12 +325,12 @@ def integrate_elf(
         if include_qtaim_intersection:
             qtaim_elf = {}
             with (
-                Partition.qtaim(system, basis, state, ngrid_axis=qtaim_ngrid_axis) as qpart,
+                Partition.qtaim(system, bas, st, ngrid_axis=qtaim_ngrid_axis) as qpart,
                 Partition.intersection(qpart, elf_part, common_refinement=True) as inter_part,
                 Grid.build(
                     system,
-                    basis,
-                    state,
+                    bas,
+                    st,
                     inter_part,
                     atol=atol,
                     rtol=rtol,
@@ -446,19 +344,17 @@ def integrate_elf(
                     igrid,
                     inter_part,
                     system,
-                    basis,
-                    state,
+                    bas,
+                    st,
                     duffy_order=duffy_order,
                     max_basins=max_basins * 4,
                 )
-                # Fortran combine_basin_ids(b1, b2) = (b1 << 31) | b2
-                ibids = np.asarray(ires["basin_ids"], dtype=np.int64)
+                q_ids, e_ids = decode_refinement_ids(np.asarray(ires["basin_ids"], dtype=np.int64))
                 ipops = np.asarray(ires["populations"], dtype=np.float64)
-                for cid, pop in zip(ibids, ipops, strict=True):
-                    q_id = int(int(cid) >> 31)
-                    e_id = int(int(cid) & 0x7FFFFFFF)
-                    lbl = attr_by_id[e_id][0] if e_id in attr_by_id else f"Basin_{e_id}"
-                    qtaim_elf.setdefault(lbl, {})[q_id] = float(pop)
+                for q_id, e_id, pop in zip(q_ids, e_ids, ipops, strict=True):
+                    ei = int(e_id)
+                    lbl = attr_by_id[ei][0] if ei in attr_by_id else f"Basin_{ei}"
+                    qtaim_elf.setdefault(lbl, {})[int(q_id)] = float(pop)
 
         ginfo = active_grid.info()
         return ELFResults(
@@ -467,13 +363,13 @@ def integrate_elf(
             synaptic_types=syn_types,
             attractor_coords=a_coords,
             attractor_values=a_vals,
-            pop_alpha=pa_arr.copy(),
-            pop_beta=pb_arr.copy(),
+            pop_alpha=np.asarray(res1e["pop_alpha"], dtype=np.float64).copy(),
+            pop_beta=np.asarray(res1e["pop_beta"], dtype=np.float64).copy(),
             volumes=vol_aligned,
-            kinetic_tau=kt_arr.copy(),
-            kinetic_lap=kl_arr.copy(),
-            v_en=ven_arr.copy(),
-            dipoles=dip_arr.copy(),
+            kinetic_tau=np.asarray(res1e["kinetic_tau"], dtype=np.float64).copy(),
+            kinetic_lap=np.asarray(res1e["kinetic_lap"], dtype=np.float64).copy(),
+            v_en=np.asarray(res1e["v_en"], dtype=np.float64).copy(),
+            dipoles=np.asarray(res1e["dipoles"], dtype=np.float64).copy(),
             loc_idx=loc_aligned,
             deloc_matrix=deloc_aligned,
             diagnostics={
@@ -490,7 +386,7 @@ def integrate_elf(
             metadata={"rho_vol_cut": float(rho_vol_cut), "ngrid_axis": int(ngrid_axis)},
         )
     finally:
-        if owns_grid:
+        if owns_grid and active_grid is not None:
             active_grid.close()
         if owns_part:
             elf_part.close()

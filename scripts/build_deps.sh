@@ -10,7 +10,7 @@
 #   JOBS           Parallel build jobs (default: nproc / sysctl -n hw.ncpu)
 #   FC, CC, CXX    Compilers (default: gfortran, gcc, g++)
 #   ARCH_FLAGS     Target arch flags (default: "" portable; set "-march=native" on HPC)
-#   FMM3D_REF      Git ref for Flatiron FMM3D (default: v1.0.4)
+#   FMM3D_REF      Git ref for Flatiron FMM3D (default: v2.1.0)
 #   LIBXC_VERSION  Libxc release version (default: 6.2.2)
 #   BUILD_FMM3D    1 to build FMM3D (default: 1)
 #   BUILD_LIBXC    1 to build Libxc (default: 1)

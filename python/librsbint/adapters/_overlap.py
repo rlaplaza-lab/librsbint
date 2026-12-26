@@ -8,10 +8,13 @@ C^T S C = I without requiring an external quantum-chemistry package.
 
 from __future__ import annotations
 
+import functools
 import math
 from typing import Any
 
 import numpy as np
+
+from .._common import OCC_TOL, resolve_norm_mode
 
 FOUR_PI = 4.0 * math.pi
 
@@ -51,16 +54,25 @@ def get_libcint_cart_angular_norm(ang_l: int) -> float:
     return 1.0
 
 
+@functools.lru_cache(maxsize=16)
 def get_cart_exponents(ang_l: int) -> list[tuple[int, int, int]]:
     """Lexicographic descending (ix, iy, iz) matching PySCF/libcint and ``basis.f90``."""
-    out: list[tuple[int, int, int]] = []
-    for ix in range(ang_l, -1, -1):
-        for iy in range(ang_l - ix, -1, -1):
-            iz = ang_l - ix - iy
-            out.append((ix, iy, iz))
-    return out
+    return [
+        (ix, iy, ang_l - ix - iy) for ix in range(ang_l, -1, -1) for iy in range(ang_l - ix, -1, -1)
+    ]
 
 
+@functools.lru_cache(maxsize=16)
+def _cart_exp_arrays(ang_l: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    exps = get_cart_exponents(ang_l)
+    return (
+        np.array([e[0] for e in exps], dtype=np.intp),
+        np.array([e[1] for e in exps], dtype=np.intp),
+        np.array([e[2] for e in exps], dtype=np.intp),
+    )
+
+
+@functools.lru_cache(maxsize=16)
 def get_cart_to_sph_matrix(ang_l: int) -> np.ndarray:
     """Exact real solid-harmonic matrix T(nsph, ncart) matching ``src/fields/basis.f90``."""
     mat = np.zeros((nsph_for_l(ang_l), ncart_for_l(ang_l)), dtype=np.float64)
@@ -69,83 +81,68 @@ def get_cart_to_sph_matrix(ang_l: int) -> np.ndarray:
         mat[0, 0] = 1.0 / math.sqrt(FOUR_PI)
     elif ang_l == 1:
         c = math.sqrt(3.0 / FOUR_PI)
-        mat[0, 0] = c
-        mat[1, 1] = c
-        mat[2, 2] = c
+        mat[0, 0] = mat[1, 1] = mat[2, 2] = c
     elif ang_l == 2:
-        mat[0, 1] = math.sqrt(15.0 / FOUR_PI)
-        mat[1, 4] = math.sqrt(15.0 / FOUR_PI)
+        mat[0, 1] = mat[1, 4] = mat[3, 2] = math.sqrt(15.0 / FOUR_PI)
         c = math.sqrt(5.0 / (16.0 * pi))
-        mat[2, 0] = -c
-        mat[2, 3] = -c
+        mat[2, 0] = mat[2, 3] = -c
         mat[2, 5] = 2.0 * c
-        mat[3, 2] = math.sqrt(15.0 / FOUR_PI)
         c = math.sqrt(15.0 / (16.0 * pi))
-        mat[4, 0] = c
-        mat[4, 3] = -c
+        mat[4, 0], mat[4, 3] = c, -c
     elif ang_l == 3:
         c = math.sqrt(35.0 / (32.0 * pi))
-        mat[0, 1] = 3.0 * c
-        mat[0, 6] = -c
+        mat[0, 1], mat[0, 6] = 3.0 * c, -c
         mat[1, 4] = math.sqrt(105.0 / FOUR_PI)
         c = math.sqrt(21.0 / (32.0 * pi))
-        mat[2, 1] = -c
-        mat[2, 6] = -c
+        mat[2, 1] = mat[2, 6] = -c
         mat[2, 8] = 4.0 * c
         c = math.sqrt(7.0 / (16.0 * pi))
-        mat[3, 2] = -3.0 * c
-        mat[3, 7] = -3.0 * c
+        mat[3, 2] = mat[3, 7] = -3.0 * c
         mat[3, 9] = 2.0 * c
         c = math.sqrt(21.0 / (32.0 * pi))
-        mat[4, 0] = -c
-        mat[4, 3] = -c
+        mat[4, 0] = mat[4, 3] = -c
         mat[4, 5] = 4.0 * c
         c = math.sqrt(105.0 / (16.0 * pi))
-        mat[5, 2] = c
-        mat[5, 7] = -c
+        mat[5, 2], mat[5, 7] = c, -c
         c = math.sqrt(35.0 / (32.0 * pi))
-        mat[6, 0] = c
-        mat[6, 3] = -3.0 * c
+        mat[6, 0], mat[6, 3] = c, -3.0 * c
     elif ang_l == 4:
         c = math.sqrt(315.0 / (16.0 * pi))
-        mat[0, 1] = c
-        mat[0, 6] = -c
+        mat[0, 1], mat[0, 6] = c, -c
         c = math.sqrt(315.0 / (32.0 * pi))
-        mat[1, 4] = 3.0 * c
-        mat[1, 11] = -c
+        mat[1, 4], mat[1, 11] = 3.0 * c, -c
         c = math.sqrt(45.0 / (16.0 * pi))
-        mat[2, 1] = -c
-        mat[2, 6] = -c
+        mat[2, 1] = mat[2, 6] = -c
         mat[2, 8] = 6.0 * c
         c = math.sqrt(45.0 / (32.0 * pi))
-        mat[3, 4] = -3.0 * c
-        mat[3, 11] = -3.0 * c
+        mat[3, 4] = mat[3, 11] = -3.0 * c
         mat[3, 13] = 4.0 * c
         c = math.sqrt(9.0 / (256.0 * pi))
-        mat[4, 0] = 3.0 * c
+        mat[4, 0] = mat[4, 10] = 3.0 * c
         mat[4, 3] = 6.0 * c
-        mat[4, 5] = -24.0 * c
-        mat[4, 10] = 3.0 * c
-        mat[4, 12] = -24.0 * c
+        mat[4, 5] = mat[4, 12] = -24.0 * c
         mat[4, 14] = 8.0 * c
         c = math.sqrt(45.0 / (32.0 * pi))
-        mat[5, 2] = -3.0 * c
-        mat[5, 7] = -3.0 * c
+        mat[5, 2] = mat[5, 7] = -3.0 * c
         mat[5, 9] = 4.0 * c
         c = math.sqrt(45.0 / (64.0 * pi))
-        mat[6, 0] = -c
-        mat[6, 5] = 6.0 * c
-        mat[6, 10] = c
-        mat[6, 12] = -6.0 * c
+        mat[6, 0], mat[6, 5], mat[6, 10], mat[6, 12] = -c, 6.0 * c, c, -6.0 * c
         c = math.sqrt(315.0 / (32.0 * pi))
-        mat[7, 2] = c
-        mat[7, 7] = -3.0 * c
+        mat[7, 2], mat[7, 7] = c, -3.0 * c
         c = math.sqrt(315.0 / (256.0 * pi))
-        mat[8, 0] = c
-        mat[8, 3] = -6.0 * c
-        mat[8, 10] = c
+        mat[8, 0], mat[8, 3], mat[8, 10] = c, -6.0 * c, c
     else:
         raise ValueError(f"Unsupported angular momentum l={ang_l} (supported: 0..4)")
+    mat.setflags(write=False)
+    return mat
+
+
+@functools.lru_cache(maxsize=32)
+def _shell_ao_transform(ang_l: int, is_spherical: bool) -> np.ndarray:
+    if is_spherical:
+        return get_cart_to_sph_matrix(ang_l)
+    mat = get_libcint_cart_angular_norm(ang_l) * np.eye(ncart_for_l(ang_l), dtype=np.float64)
+    mat.setflags(write=False)
     return mat
 
 
@@ -172,6 +169,18 @@ def _os_overlap_1d(
     return out
 
 
+def shell_radial_norm(ang_l: int, exps: np.ndarray, rad_coeffs: np.ndarray) -> float:
+    """Compute contracted radial L2 norm sqrt(int_0^inf r^(2l+2) R(r)^2 dr)."""
+    e = np.asarray(exps, dtype=np.float64)
+    r = np.asarray(rad_coeffs, dtype=np.float64)
+    gam = math.gamma(float(ang_l) + 1.5)
+    ov = 0.5 * gam / ((e[:, None] + e[None, :]) ** (float(ang_l) + 1.5))
+    s_norm = float(r @ ov @ r)
+    if s_norm <= 0.0:
+        raise ValueError("Zero or negative contracted shell radial norm")
+    return math.sqrt(s_norm)
+
+
 def normalize_shell_rad_coeffs(
     ang_l: int, exps: np.ndarray, coeffs: np.ndarray, norm_mode: int
 ) -> np.ndarray:
@@ -182,14 +191,9 @@ def normalize_shell_rad_coeffs(
         return c.copy()
     if norm_mode != 1:
         raise ValueError(f"Invalid norm_mode={norm_mode}; expected 0 or 1")
-    rad = np.array([c[p] * gto_radial_norm(ang_l, float(e[p])) for p in range(e.size)])
     gam = math.gamma(float(ang_l) + 1.5)
-    apq = e[:, None] + e[None, :]
-    ov = 0.5 * gam / (apq ** (float(ang_l) + 1.5))
-    s_norm = float(rad @ ov @ rad)
-    if s_norm <= 0.0:
-        raise ValueError("Zero or negative contracted shell radial norm")
-    return rad / math.sqrt(s_norm)
+    rad = c * np.sqrt(2.0 * ((2.0 * e) ** (float(ang_l) + 1.5)) / gam)
+    return rad / shell_radial_norm(ang_l, e, rad)
 
 
 def compute_ao_overlap(coords_bohr: np.ndarray, basis: dict[str, Any]) -> np.ndarray:
@@ -201,13 +205,12 @@ def compute_ao_overlap(coords_bohr: np.ndarray, basis: dict[str, Any]) -> np.nda
     offsets = np.asarray(basis["shell_prim_offsets"], dtype=np.int32)
     prim_exps = np.asarray(basis["prim_exponents"], dtype=np.float64)
     prim_coeffs = np.asarray(basis["prim_coeffs"], dtype=np.float64)
-    norm_mode = 0 if basis.get("normalization_convention", "pyscf_radial") == "pyscf_radial" else 1
+    norm_mode = resolve_norm_mode(basis)
 
     nshell = int(centers.size)
     shell_exps: list[np.ndarray] = []
     shell_rads: list[np.ndarray] = []
     shell_trans: list[np.ndarray] = []
-    shell_ijk: list[list[tuple[int, int, int]]] = []
     shell_slices: list[slice] = []
 
     ao_pos = 0
@@ -215,19 +218,11 @@ def compute_ao_overlap(coords_bohr: np.ndarray, basis: dict[str, Any]) -> np.nda
         ang_l = int(ang_moms[s])
         p0, p1 = int(offsets[s]), int(offsets[s + 1])
         exps_s = prim_exps[p0:p1]
-        rads_s = normalize_shell_rad_coeffs(ang_l, exps_s, prim_coeffs[p0:p1], norm_mode)
         shell_exps.append(exps_s)
-        shell_rads.append(rads_s)
-        shell_ijk.append(get_cart_exponents(ang_l))
-        if int(is_sph[s]) != 0:
-            tmat = get_cart_to_sph_matrix(ang_l)
-            nao_s = nsph_for_l(ang_l)
-        else:
-            af = get_libcint_cart_angular_norm(ang_l)
-            nc = ncart_for_l(ang_l)
-            tmat = af * np.eye(nc, dtype=np.float64)
-            nao_s = nc
+        shell_rads.append(normalize_shell_rad_coeffs(ang_l, exps_s, prim_coeffs[p0:p1], norm_mode))
+        tmat = _shell_ao_transform(ang_l, bool(int(is_sph[s]) != 0))
         shell_trans.append(tmat)
+        nao_s = tmat.shape[0]
         shell_slices.append(slice(ao_pos, ao_pos + nao_s))
         ao_pos += nao_s
 
@@ -236,20 +231,16 @@ def compute_ao_overlap(coords_bohr: np.ndarray, basis: dict[str, Any]) -> np.nda
     for s1 in range(nshell):
         l1 = int(ang_moms[s1])
         r1 = coords[int(centers[s1])]
-        e1 = shell_exps[s1]
-        c1 = shell_rads[s1]
-        ijk1 = shell_ijk[s1]
-        t1 = shell_trans[s1]
-        sl1 = shell_slices[s1]
+        e1, c1 = shell_exps[s1], shell_rads[s1]
+        ia1, ja1, ka1 = _cart_exp_arrays(l1)
+        t1, sl1 = shell_trans[s1], shell_slices[s1]
 
         for s2 in range(s1, nshell):
             l2 = int(ang_moms[s2])
             r2 = coords[int(centers[s2])]
-            e2 = shell_exps[s2]
-            c2 = shell_rads[s2]
-            ijk2 = shell_ijk[s2]
-            t2 = shell_trans[s2]
-            sl2 = shell_slices[s2]
+            e2, c2 = shell_exps[s2], shell_rads[s2]
+            ia2, ja2, ka2 = _cart_exp_arrays(l2)
+            t2, sl2 = shell_trans[s2], shell_slices[s2]
 
             p = e1[:, None] + e2[None, :]
             mu = (e1[:, None] * e2[None, :]) / p
@@ -267,13 +258,13 @@ def compute_ao_overlap(coords_bohr: np.ndarray, basis: dict[str, Any]) -> np.nda
             iz_tab = _os_overlap_1d(l1, l2, pa[:, :, 2], pb[:, :, 2], p, sz0)
 
             w_pq = c1[:, None] * c2[None, :]
-            nc1, nc2 = len(ijk1), len(ijk2)
-            s_cart = np.empty((nc1, nc2), dtype=np.float64)
-            for a_idx, (ia, ja, ka) in enumerate(ijk1):
-                for b_idx, (ib, jb, kb) in enumerate(ijk2):
-                    s_cart[a_idx, b_idx] = float(
-                        np.sum(w_pq * ix_tab[ia, ib] * iy_tab[ja, jb] * iz_tab[ka, kb])
-                    )
+            s_cart = np.einsum(
+                "pq,abpq,abpq,abpq->ab",
+                w_pq,
+                ix_tab[ia1[:, None], ia2[None, :]],
+                iy_tab[ja1[:, None], ja2[None, :]],
+                iz_tab[ka1[:, None], ka2[None, :]],
+            )
 
             blk = t1 @ s_cart @ t2.T
             smat[sl1, sl2] = blk
@@ -292,8 +283,8 @@ def recover_natural_orbitals(
 ) -> tuple[np.ndarray, np.ndarray, bool, float]:
     """Recover natural orbitals (C, occ) from a single-spin AO density matrix via Lowdin S^{1/2}.
 
-    Returns ``(mo_coeff, mo_occ, is_idempotent, idemp_err)`` where ``mo_coeff`` has shape
-    ``(nao, nmo)`` with ``C^T S C = I`` and ``mo_occ`` is sorted descending.
+    Diagonalizes in the reduced ``n_indep``-dimensional linearly independent subspace so near-null
+    overlap eigenvectors never mix with zero-occupancy virtual orbitals.
     """
     s = 0.5 * (overlap + overlap.T)
     d = 0.5 * (dm_spin + dm_spin.T)
@@ -304,30 +295,21 @@ def recover_natural_orbitals(
         raise ValueError("AO overlap matrix has no positive eigenvalues")
     vs = evecs_s[:, keep]
     es = evals_s[keep]
-    s_half = (vs * np.sqrt(es)) @ vs.T
-    s_mhalf = (vs / np.sqrt(es)) @ vs.T
+    x_orth = vs / np.sqrt(es)[None, :]  # (nao, n_indep), X^T S X = I
+    s_half_red = vs * np.sqrt(es)[None, :]  # (nao, n_indep)
 
     dsd = d @ s @ d
     idemp_err = float(np.max(np.abs(dsd - d)))
 
-    m_orth = s_half @ d @ s_half
+    m_orth = s_half_red.T @ d @ s_half_red  # (n_indep, n_indep)
     m_orth = 0.5 * (m_orth + m_orth.T)
     occ, u_mat = np.linalg.eigh(m_orth)
     order = np.argsort(occ)[::-1]
     occ = occ[order]
     u_mat = u_mat[:, order]
 
-    # Restrict to the linearly independent subspace spanned by keep
-    c_no = s_mhalf @ u_mat
-    # Filter near-zero norms if linear dependency reduced rank
-    norms = np.einsum("ij,ik,kj->j", c_no, s, c_no)
-    valid = norms > 0.5
-    c_no = c_no[:, valid]
-    occ = occ[valid]
-
-    is_idempotent = idemp_err <= tol_idemp and float(np.max(np.abs(occ * (1.0 - occ)))) <= max(
-        tol_idemp, 1e-4
-    )
+    c_no = x_orth @ u_mat  # exact C^T S C = I in linearly independent subspace
+    is_idempotent = idemp_err <= tol_idemp and float(np.max(np.abs(occ * (1.0 - occ)))) <= tol_idemp
     occ = np.where(occ > 0.5, 1.0, 0.0) if is_idempotent else np.clip(occ, 0.0, 1.0)
     return (
         np.ascontiguousarray(c_no, dtype=np.float64),
@@ -335,6 +317,43 @@ def recover_natural_orbitals(
         is_idempotent,
         idemp_err,
     )
+
+
+def pad_mos_orthonormal(
+    overlap: np.ndarray,
+    mo_coeff: np.ndarray,
+    mo_occ: np.ndarray,
+    target_nmo: int,
+    *,
+    eig_cut: float = 1e-12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pad MO matrix with zero-occupancy S-orthonormal virtual columns up to ``target_nmo``."""
+    cur = mo_coeff.shape[1]
+    if cur >= target_nmo:
+        return mo_coeff, mo_occ
+    n_add = target_nmo - cur
+    s = 0.5 * (overlap + overlap.T)
+    evals_s, evecs_s = np.linalg.eigh(s)
+    keep = evals_s > eig_cut
+    vs = evecs_s[:, keep]
+    es = evals_s[keep]
+    if vs.shape[1] < target_nmo:
+        raise ValueError(
+            f"Cannot pad MOs to {target_nmo} columns: overlap rank is only {vs.shape[1]}"
+        )
+    x_orth = vs / np.sqrt(es)[None, :]
+    s_half_red = vs * np.sqrt(es)[None, :]
+    q_occ = s_half_red.T @ mo_coeff  # (n_indep, cur)
+    p_perp = np.eye(vs.shape[1], dtype=np.float64) - q_occ @ q_occ.T
+    p_perp = 0.5 * (p_perp + p_perp.T)
+    _, u_perp = np.linalg.eigh(p_perp)
+    q_virt = u_perp[:, -n_add:]
+    c_virt = x_orth @ q_virt
+    c_pad = np.ascontiguousarray(np.hstack([mo_coeff, c_virt]), dtype=np.float64)
+    o_pad = np.ascontiguousarray(
+        np.concatenate([mo_occ, np.zeros(n_add, dtype=np.float64)]), dtype=np.float64
+    )
+    return c_pad, o_pad
 
 
 def audit_wavefunction_data(
@@ -368,7 +387,7 @@ def audit_wavefunction_data(
         if c is not None and o is not None:
             c_arr = np.asarray(c, dtype=np.float64)
             o_arr = np.asarray(o, dtype=np.float64)
-            occ_mask = o_arr > 1e-8
+            occ_mask = o_arr > OCC_TOL
             if np.any(occ_mask):
                 c_occ = c_arr[:, occ_mask]
                 gram = c_occ.T @ s @ c_occ

@@ -255,7 +255,7 @@ int32_t librsbint_integrate_1e(
     double *pop_beta,
     double *kinetic_tau,
     double *kinetic_lap,
-    double *v_en,                     /* (max_basins, natom) C-order == (natom, max_basins) F? No: we pass flattened (nb, natom) */
+    double *v_en,                     /* (max_basins, natom) C-order */
     double *dipoles,                  /* (max_basins, 3) C-order */
     double *unassigned_electrons,
     double *tail_electrons

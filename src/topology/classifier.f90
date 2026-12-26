@@ -7,7 +7,7 @@ module librsbint_classifier
                                      PART_KIND_GRADIENT_FIELD, PART_KIND_IMPLICIT, PART_KIND_BOOLEAN, &
                                      BOOL_INTERSECTION, BOOL_UNION, BOOL_DIFFERENCE, &
                                      BOOL_COMMON_REFINEMENT, implicit_signed_distance
-  use librsbint_gradient_flow, only: trace_gradient_ascent, trace_gradient_ascent_batch
+  use librsbint_gradient_flow, only: trace_gradient_ascent_batch
   implicit none
   private
 
@@ -15,7 +15,7 @@ module librsbint_classifier
 
 contains
 
-  recursive subroutine classify_point(part, r, basin_id, confidence, status, err)
+  subroutine classify_point(part, r, basin_id, confidence, status, err)
     type(partition_t), intent(in)  :: part
     real(dp),          intent(in)  :: r(3)
     integer(i64),      intent(out) :: basin_id
@@ -23,98 +23,15 @@ contains
     integer(i32),      intent(out) :: status
     type(error_t),     intent(inout) :: err
 
-    real(dp) :: sdf, c1, c2
-    integer(i64) :: b1, b2
-    integer(i32) :: s1, s2
+    real(dp)     :: pts(3, 1), confs(1)
+    integer(i64) :: bids(1)
+    integer(i32) :: sts(1)
 
-    basin_id   = BASIN_INVALID
-    confidence = 0.0_dp
-    status     = CLASS_INVALID
-
-    select case (part%kind)
-    case (PART_KIND_IMPLICIT)
-      sdf = implicit_signed_distance(part, r)
-      if (sdf <= 0.0_dp) then
-        basin_id   = part%implicit_basin_id
-        status     = CLASS_OK
-        confidence = 1.0_dp
-      else
-        basin_id   = BASIN_OUTSIDE
-        status     = CLASS_OUTSIDE
-        confidence = 1.0_dp
-      end if
-      call err%clear()
-
-    case (PART_KIND_QTAIM, PART_KIND_ELF, PART_KIND_GRADIENT_FIELD)
-      call trace_gradient_ascent(part, r, basin_id, confidence, status, err)
-
-    case (PART_KIND_BOOLEAN)
-      if (.not. associated(part%parent1) .or. .not. associated(part%parent2)) then
-        call err%set(LIBRSBINT_ERR_INVALID_ARG, "Boolean partition missing parent pointers")
-        return
-      end if
-      call classify_point(part%parent1, r, b1, c1, s1, err)
-      if (.not. err%is_ok()) return
-      call classify_point(part%parent2, r, b2, c2, s2, err)
-      if (.not. err%is_ok()) return
-
-      if (s1 == CLASS_INVALID .or. s2 == CLASS_INVALID) then
-        basin_id = BASIN_INVALID; status = CLASS_INVALID; confidence = 0.0_dp
-        return
-      end if
-      if (s1 == CLASS_AMBIGUOUS .or. s2 == CLASS_AMBIGUOUS) then
-        basin_id = BASIN_AMBIGUOUS; status = CLASS_AMBIGUOUS; confidence = 0.0_dp
-        return
-      end if
-
-      select case (part%bool_op)
-      case (BOOL_INTERSECTION)
-        if (s1 == CLASS_OK .and. s2 == CLASS_OK .and. b1 > 0_i64 .and. b2 > 0_i64) then
-          basin_id   = 1_i64
-          status     = CLASS_OK
-          confidence = min(c1, c2)
-        else
-          basin_id   = BASIN_OUTSIDE
-          status     = CLASS_OUTSIDE
-          confidence = 1.0_dp
-        end if
-
-      case (BOOL_UNION)
-        if (s1 == CLASS_OK .and. b1 > 0_i64) then
-          basin_id = 1_i64; status = CLASS_OK; confidence = c1
-        else if (s2 == CLASS_OK .and. b2 > 0_i64) then
-          basin_id = 1_i64; status = CLASS_OK; confidence = c2
-        else
-          basin_id = BASIN_OUTSIDE; status = CLASS_OUTSIDE; confidence = 1.0_dp
-        end if
-
-      case (BOOL_DIFFERENCE)
-        if (s1 == CLASS_OK .and. b1 > 0_i64 .and. .not. (s2 == CLASS_OK .and. b2 > 0_i64)) then
-          basin_id = b1; status = CLASS_OK; confidence = min(c1, c2)
-        else
-          basin_id = BASIN_OUTSIDE; status = CLASS_OUTSIDE; confidence = 1.0_dp
-        end if
-
-      case (BOOL_COMMON_REFINEMENT)
-        if (s1 == CLASS_OK .and. s2 == CLASS_OK .and. b1 > 0_i64 .and. b2 > 0_i64) then
-          basin_id   = combine_basin_ids(b1, b2)
-          status     = CLASS_OK
-          confidence = min(c1, c2)
-        else
-          basin_id   = BASIN_OUTSIDE
-          status     = CLASS_OUTSIDE
-          confidence = 1.0_dp
-        end if
-
-      case default
-        basin_id   = BASIN_INVALID
-        status     = CLASS_INVALID
-        confidence = 0.0_dp
-      end select
-
-    case default
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unsupported partition kind in classify_point")
-    end select
+    pts(:, 1) = r
+    call classify_points_cell_batch(part, pts, bids, confs, sts, err)
+    basin_id   = bids(1)
+    confidence = confs(1)
+    status     = sts(1)
   end subroutine classify_point
 
   ! Single-thread vectorized point-batch classifier (safe to call from inside OpenMP cell loops).
@@ -136,6 +53,9 @@ contains
     if (npts <= 0_i32) then
       call err%clear(); return
     end if
+    basin_ids(1:npts)   = BASIN_INVALID
+    confidences(1:npts) = 0.0_dp
+    statuses(1:npts)    = CLASS_INVALID
 
     select case (part%kind)
     case (PART_KIND_IMPLICIT)

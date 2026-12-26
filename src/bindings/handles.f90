@@ -12,10 +12,11 @@ module librsbint_handles
   integer(i32), parameter, public :: HANDLE_KIND_SYSTEM     = 1_i32
   integer(i32), parameter, public :: HANDLE_KIND_BASIS      = 2_i32
   integer(i32), parameter, public :: HANDLE_KIND_STATE      = 3_i32
-  integer(i32), parameter, public :: HANDLE_KIND_FIELD      = 4_i32
   integer(i32), parameter, public :: HANDLE_KIND_PARTITION  = 5_i32
   integer(i32), parameter, public :: HANDLE_KIND_QUADRATURE = 6_i32
-  integer(i32), parameter, public :: HANDLE_KIND_RESULTS    = 7_i32
+
+  integer(i64), parameter :: IDX_MASK    = int(z'7FFFFFFF', i64)
+  integer(i64), parameter :: BIT31_MASK  = int(z'80000000', i64)
 
   abstract interface
     subroutine handle_dtor_iface(ptr)
@@ -70,34 +71,37 @@ contains
   end subroutine handle_registry_init
 
   subroutine handle_registry_shutdown()
-    integer(i32) :: i
+    type(slot_t), allocatable :: snapshot(:)
+    integer(i32) :: i, n_snap
+
     if (.not. registry_initialized) return
     call lock_acquire()
-    do i = 1_i32, capacity
-      if (slots(i)%in_use) then
-        if (associated(slots(i)%dtor) .and. c_associated(slots(i)%ptr)) then
-          call slots(i)%dtor(slots(i)%ptr)
-        end if
-        slots(i)%in_use  = .false.
-        slots(i)%kind_id = HANDLE_KIND_NONE
-        slots(i)%ptr     = c_null_ptr
-        slots(i)%dtor    => null()
-      end if
-    end do
+    n_snap = capacity
+    allocate(snapshot(n_snap))
+    snapshot(1:n_snap) = slots(1:n_snap)
     deallocate(slots)
     capacity = 0_i32
     n_active = 0_i32
+    registry_initialized = .false.
     call lock_release()
 #ifdef HAVE_OPENMP
     call omp_destroy_lock(reg_lock)
 #endif
-    registry_initialized = .false.
+
+    do i = 1_i32, n_snap
+      if (snapshot(i)%in_use) then
+        if (associated(snapshot(i)%dtor) .and. c_associated(snapshot(i)%ptr)) then
+          call snapshot(i)%dtor(snapshot(i)%ptr)
+        end if
+      end if
+    end do
+    deallocate(snapshot)
   end subroutine handle_registry_shutdown
 
   subroutine ensure_initialized()
-    if (.not. registry_initialized) then
-      call handle_registry_init()
-    end if
+    !$omp critical(handle_reg_init)
+    if (.not. registry_initialized) call handle_registry_init()
+    !$omp end critical(handle_reg_init)
   end subroutine ensure_initialized
 
   subroutine grow_table(err)
@@ -111,9 +115,7 @@ contains
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to grow handle registry")
       return
     end if
-    if (capacity > 0_i32) then
-      new_slots(1:capacity) = slots(1:capacity)
-    end if
+    if (capacity > 0_i32) new_slots(1:capacity) = slots(1:capacity)
     call move_alloc(new_slots, slots)
     capacity = new_cap
     call err%clear()
@@ -134,8 +136,7 @@ contains
     idx = 0_i32
     do i = 1_i32, capacity
       if (.not. slots(i)%in_use) then
-        idx = i
-        exit
+        idx = i; exit
       end if
     end do
 
@@ -143,8 +144,7 @@ contains
       idx = capacity + 1_i32
       call grow_table(err)
       if (.not. err%is_ok()) then
-        call lock_release()
-        return
+        call lock_release(); return
       end if
     end if
 
@@ -167,12 +167,12 @@ contains
     integer(i32) :: idx, gen
 
     ptr = c_null_ptr
-    if (.not. registry_initialized .or. handle <= 0_i64) then
+    if (.not. registry_initialized .or. handle <= 0_i64 .or. iand(handle, BIT31_MASK) /= 0_i64) then
       call err%set(LIBRSBINT_ERR_HANDLE, "Invalid handle")
       return
     end if
 
-    idx = int(iand(handle, int(z'7FFFFFFF', i64)), i32)
+    idx = int(iand(handle, IDX_MASK), i32)
     gen = int(ishft(handle, -32), i32)
 
     call lock_acquire()
@@ -181,13 +181,11 @@ contains
       call err%set(LIBRSBINT_ERR_HANDLE, "Handle index out of range")
       return
     end if
-
     if (.not. slots(idx)%in_use .or. slots(idx)%gen /= gen) then
       call lock_release()
       call err%set(LIBRSBINT_ERR_HANDLE, "Stale or destroyed handle")
       return
     end if
-
     if (expected_kind /= HANDLE_KIND_NONE .and. slots(idx)%kind_id /= expected_kind) then
       call lock_release()
       call err%set(LIBRSBINT_ERR_HANDLE, "Handle type mismatch")
@@ -206,12 +204,12 @@ contains
     type(c_ptr)  :: ptr_to_free
     procedure(handle_dtor_iface), pointer :: dtor_to_call
 
-    if (.not. registry_initialized .or. handle <= 0_i64) then
+    if (.not. registry_initialized .or. handle <= 0_i64 .or. iand(handle, BIT31_MASK) /= 0_i64) then
       call err%set(LIBRSBINT_ERR_HANDLE, "Invalid handle in destroy")
       return
     end if
 
-    idx = int(iand(handle, int(z'7FFFFFFF', i64)), i32)
+    idx = int(iand(handle, IDX_MASK), i32)
     gen = int(ishft(handle, -32), i32)
 
     call lock_acquire()
@@ -240,8 +238,7 @@ contains
 
   integer(i32) function handle_active_count() result(cnt)
     if (.not. registry_initialized) then
-      cnt = 0_i32
-      return
+      cnt = 0_i32; return
     end if
     call lock_acquire()
     cnt = n_active

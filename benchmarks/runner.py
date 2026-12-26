@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import json
 import sys
-import tempfile
-from pathlib import Path
 
 from pyscf import dft, gto, mcscf, scf
 
@@ -32,90 +30,45 @@ def run_benchmarks() -> dict:
     feats = lr.features()
     cases: list[dict] = []
 
-    with tempfile.TemporaryDirectory() as td:
-        td_path = Path(td)
+    # 1. H2 STO-3G HF: Direct vs FMM3D at fixed quadrature grid
+    mol_h2 = gto.M(atom="H 0 0 -0.7; H 0 0 0.7", basis="sto-3g", unit="Bohr", verbose=0)
+    mf_h2 = scf.RHF(mol_h2).run()
+    with (
+        lr.from_pyscf(mol_h2, mf_h2) as wf,
+        wf.partition("aim", ngrid_axis=9) as p,
+        wf.grid(p, atol=4e-4, init_level=2, max_depth=4, max_points=20000, rule_order=4) as g,
+    ):
+        for be in ["direct", "fmm"] if feats["fmm3d"] else ["direct"]:
+            res = wf.run_iqa(p, grid=g, method="hf", backend=be, eps_fmm=1e-7)
+            cases.append(_bench_case("H2/STO-3G", "hf", be, res, mf_h2.e_tot))
 
-        # 1. H2 STO-3G HF: Direct vs FMM3D at fixed quadrature grid
-        mol_h2 = gto.M(atom="H 0 0 -0.7; H 0 0 0.7", basis="sto-3g", unit="Bohr", verbose=0)
-        mf_h2 = scf.RHF(mol_h2).run()
-        h5_h2 = td_path / "h2_hf.h5"
-        lr.export_pyscf_state(mol_h2, mf_h2, h5_h2)
+    # 2. H2 STO-3G PBE0 DFT-IQA (Francisco 2016)
+    if feats["libxc"]:
+        mf_pbe0 = dft.RKS(mol_h2)
+        mf_pbe0.xc = "406"
+        mf_pbe0.grids.level = 4
+        mf_pbe0.kernel()
         with (
-            lr.System.from_hdf5(h5_h2) as s,
-            lr.GaussianBasis.from_hdf5(h5_h2) as b,
-            lr.ElectronicState.from_hdf5(h5_h2) as st,
-            lr.Partition.qtaim(s, b, st, ngrid_axis=9) as p,
-            lr.Grid.build(
-                s, b, st, p, atol=4e-4, init_level=2, max_depth=4, max_points=20000, rule_order=4
-            ) as g,
+            lr.from_pyscf(mol_h2, mf_pbe0) as wf,
+            wf.partition("aim", ngrid_axis=9) as p,
+            wf.grid(p, atol=4e-4, init_level=2, max_depth=4, max_points=20000, rule_order=4) as g,
         ):
-            for be in ["direct", "fmm"] if feats["fmm3d"] else ["direct"]:
-                res = lr.run_iqa(s, b, st, p, grid=g, method="hf", backend=be, eps_fmm=1e-7)
-                cases.append(_bench_case("H2/STO-3G", "hf", be, res, mf_h2.e_tot))
-
-        # 2. H2 STO-3G PBE0 DFT-IQA (Francisco 2016)
-        if feats["libxc"]:
-            mf_pbe0 = dft.RKS(mol_h2)
-            mf_pbe0.xc = "406"
-            mf_pbe0.grids.level = 4
-            mf_pbe0.kernel()
-            h5_pbe0 = td_path / "h2_pbe0.h5"
-            lr.export_pyscf_state(mol_h2, mf_pbe0, h5_pbe0)
-            be = "fmm" if feats["fmm3d"] else "direct"
-            with (
-                lr.System.from_hdf5(h5_pbe0) as s,
-                lr.GaussianBasis.from_hdf5(h5_pbe0) as b,
-                lr.ElectronicState.from_hdf5(h5_pbe0) as st,
-                lr.Partition.qtaim(s, b, st, ngrid_axis=9) as p,
-                lr.Grid.build(
-                    s,
-                    b,
-                    st,
-                    p,
-                    atol=4e-4,
-                    init_level=2,
-                    max_depth=4,
-                    max_points=20000,
-                    rule_order=4,
-                ) as g,
-            ):
-                res = lr.run_iqa(
-                    s, b, st, p, grid=g, method="dft_pendas2016", functional="pbe0", backend=be
-                )
-                cases.append(
-                    _bench_case("H2/STO-3G/PBE0", "dft_pendas2016", be, res, mf_pbe0.e_tot)
-                )
-
-        # 3. Stretched H2 (R=2.5 bohr, 6-31G) CASSCF(2,2) correlated 2-RDM IQA
-        mol_cas = gto.M(atom="H 0 0 -1.25; H 0 0 1.25", basis="6-31g", unit="Bohr", verbose=0)
-        mf_cas = scf.RHF(mol_cas).run()
-        mc = mcscf.CASSCF(mf_cas, 2, 2).run()
-        h5_cas = td_path / "h2_cas.h5"
-        lr.export_pyscf_casscf(mol_cas, mc, h5_cas)
-        raw_cas = lr.read_state_hdf5(h5_cas)
-        be = "fmm" if feats["fmm3d"] else "direct"
-        with (
-            lr.System.from_hdf5(h5_cas) as s,
-            lr.GaussianBasis.from_hdf5(h5_cas) as b,
-            lr.ElectronicState.from_hdf5(h5_cas) as st,
-            lr.Partition.qtaim(s, b, st, ngrid_axis=9) as p,
-            lr.Grid.build(
-                s, b, st, p, atol=5e-4, init_level=2, max_depth=4, max_points=20000, rule_order=4
-            ) as g,
-        ):
-            res = lr.run_iqa(
-                s,
-                b,
-                st,
-                p,
-                grid=g,
-                method="rdm",
-                dm1_mo=raw_cas["pairdensity"]["dm1_mo"],
-                dm2_mo=raw_cas["pairdensity"]["dm2_mo"],
-                tol_invariant=1e-10,
-                backend=be,
+            res = wf.run_iqa(p, grid=g, method="dft_pendas2016", functional="pbe0", backend="auto")
+            cases.append(
+                _bench_case("H2/STO-3G/PBE0", "dft_pendas2016", res.backend, res, mf_pbe0.e_tot)
             )
-            cases.append(_bench_case("H2(2.5)/6-31G/CAS(2,2)", "rdm", be, res, mc.e_tot))
+
+    # 3. Stretched H2 (R=2.5 bohr, 6-31G) CASSCF(2,2) correlated 2-RDM IQA
+    mol_cas = gto.M(atom="H 0 0 -1.25; H 0 0 1.25", basis="6-31g", unit="Bohr", verbose=0)
+    mf_cas = scf.RHF(mol_cas).run()
+    mc = mcscf.CASSCF(mf_cas, 2, 2).run()
+    with (
+        lr.from_pyscf(mol_cas, mc) as wf,
+        wf.partition("aim", ngrid_axis=9) as p,
+        wf.grid(p, atol=5e-4, init_level=2, max_depth=4, max_points=20000, rule_order=4) as g,
+    ):
+        res = wf.run_iqa(p, grid=g, method="rdm", tol_invariant=1e-10, backend="auto")
+        cases.append(_bench_case("H2(2.5)/6-31G/CAS(2,2)", "rdm", res.backend, res, mc.e_tot))
 
     return {
         "library_version": ".".join(str(x) for x in lr.version()),

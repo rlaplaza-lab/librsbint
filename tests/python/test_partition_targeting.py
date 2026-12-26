@@ -309,4 +309,276 @@ def test_results_group_interaction_and_hdf5(tmp_path: Path) -> None:
         frag.basin_index(99)
     with pytest.raises(ValueError, match="Unmapped basins"):
         res.group({"O": ["O1"]}, unmapped="error")
+    with pytest.raises(ValueError, match="at least one group"):
+        res.group([])
     assert hasattr(lr, "PartitionReport") and hasattr(lr, "BasinGroups")
+
+
+def test_results_utf8_hdf5_coarsen_rdm_audit_and_ven_vnn_grouping(tmp_path: Path) -> None:
+    # Composite aim+elf IDs: (q << 31) | e for (1,1), (1,2), (2,2)
+    cids = np.array([(1 << 31) | 1, (1 << 31) | 2, (2 << 31) | 2], dtype=np.int64)
+    v_en = np.array([[-10.0, -2.0], [-5.0, -3.0], [-1.0, -4.0]])
+    v_nn = np.array([[0.0, 1.5], [1.5, 0.0]])
+    j_mat = np.array([[6.0, 1.0, 0.5], [1.0, 4.0, 0.4], [0.5, 0.4, 3.0]])
+    x_mat = np.array([[-2.0, -0.3, -0.1], [-0.3, -1.5, -0.2], [-0.1, -0.2, -1.0]])
+    pops = np.array([2.0, 3.0, 1.0])
+    e_self = np.array([-8.0, -4.0, -3.5])
+    v_cl = np.array([[0.0, 0.2, -0.4], [0.2, 0.0, -0.1], [-0.4, -0.1, 0.0]])
+    v_xc = x_mat.copy()
+    np.fill_diagonal(v_xc, 0.0)
+    e_inter = v_cl + v_xc
+    e_tot = float(np.sum(e_self) + 0.5 * np.sum(e_inter))
+    utf8_labels = ["O1 ∩ C(O1)", "O1 ∩ V(O1,H2)", "H2 ∩ V(O1,H2)"]
+
+    res = Results(
+        method="hf",
+        backend="direct",
+        nuclear_policy="by_basin",
+        all_nuclei_assigned=True,
+        basin_ids=cids,
+        nucleus_to_basin=np.array([1, 3], dtype=np.int32),
+        pop_alpha=0.5 * pops,
+        pop_beta=0.5 * pops,
+        kinetic_tau=np.array([4.0, 2.0, 1.0]),
+        kinetic_lap=np.array([4.0, 2.0, 1.0]),
+        v_en=v_en,
+        v_nn=v_nn,
+        j_matrix=j_mat,
+        x_matrix=x_mat,
+        loc_idx=np.array([1.8, 2.5, 0.8]),
+        deloc_matrix=np.array([[0.0, 0.3, 0.1], [0.3, 0.0, 0.3], [0.1, 0.3, 0.0]]),
+        e_self=e_self,
+        v_cl=v_cl,
+        v_xc=v_xc,
+        e_inter=e_inter,
+        totals={"e_total_components": e_tot, "e_total_assembled": e_tot},
+        diagnostics={
+            "assembly_residual": 0.0,
+            "unassigned_electrons": 0.0,
+            "tail_electrons": 0.0,
+            "nq": 100.0,
+        },
+        partition_kind="aim+elf",
+        basin_labels=utf8_labels,
+    )
+
+    # UTF-8 round-trip preserves ∩ labels and exact diagnostics keys (no leaked audit keys)
+    h5 = res.to_hdf5(tmp_path / "utf8_res.h5")
+    reloaded = Results.from_hdf5(h5)
+    assert reloaded.basin_labels == utf8_labels
+    assert set(reloaded.diagnostics) == {
+        "assembly_residual",
+        "unassigned_electrons",
+        "tail_electrons",
+        "nq",
+    }
+
+    # Vectorized coarsen onto aim & elf axes
+    c_aim = res.coarsen("aim")
+    c_elf = res.coarsen("elf")
+    assert list(c_aim["basin_ids"]) == [1, 2]
+    assert list(c_elf["basin_ids"]) == [1, 2]
+    assert np.allclose(c_aim["populations"], [5.0, 1.0])
+    assert np.allclose(c_elf["populations"], [2.0, 4.0])
+    assert np.isclose(np.sum(c_aim["j_matrix"]), np.sum(j_mat))
+    assert np.isclose(np.sum(c_elf["x_matrix"]), np.sum(x_mat))
+
+    # Grouping preserves non-zero v_en and v_nn sums
+    grp = res.group({"G1": [int(cids[0]), int(cids[1])], "G2": [int(cids[2])]})
+    assert np.allclose(grp.v_en, np.array([[-15.0, -5.0], [-1.0, -4.0]]))
+    assert np.allclose(grp.v_nn, v_nn)
+
+    # RDM audit does not report bogus HF delocalization sum error
+    res_rdm = Results(
+        method="rdm",
+        backend="direct",
+        nuclear_policy="by_basin",
+        all_nuclei_assigned=True,
+        basin_ids=np.array([1, 2], dtype=np.int64),
+        nucleus_to_basin=np.array([1, 2], dtype=np.int32),
+        pop_alpha=np.array([0.5, 0.5]),
+        pop_beta=np.array([0.5, 0.5]),
+        kinetic_tau=np.array([0.5, 0.5]),
+        kinetic_lap=np.array([0.5, 0.5]),
+        v_en=np.zeros((2, 2)),
+        v_nn=np.zeros((2, 2)),
+        j_matrix=np.eye(2),
+        x_matrix=np.zeros((2, 2)),
+        loc_idx=np.zeros(2),
+        deloc_matrix=np.zeros((2, 2)),
+        e_self=np.array([-0.5, -0.5]),
+        v_cl=np.zeros((2, 2)),
+        v_xc=np.zeros((2, 2)),
+        e_inter=np.zeros((2, 2)),
+        totals={"e_total_components": -1.0, "e_total_assembled": -1.0},
+        diagnostics={
+            "assembly_residual": 0.0,
+            "unassigned_electrons": 0.0,
+            "tail_electrons": 0.0,
+        },
+    )
+    assert res_rdm.audit(expected_electrons=2.0)["max_deloc_sum_err"] == 0.0
+
+    # BasinResults and ELFResults UTF-8 HDF5 round-trip
+    br = lr.BasinResults(
+        partition_kind="aim+elf",
+        basin_ids=cids[:2],
+        labels=utf8_labels[:2],
+        pop_alpha=np.array([1.0, 1.5]),
+        pop_beta=np.array([1.0, 1.5]),
+        volumes=np.array([1.0, 2.0]),
+        kinetic_tau=np.array([1.0, 2.0]),
+        kinetic_lap=np.array([1.0, 2.0]),
+        v_en=np.zeros((2, 2)),
+        dipoles=np.zeros((2, 3)),
+        loc_idx=np.array([1.8, 2.8]),
+        deloc_matrix=np.array([[0.0, 0.4], [0.4, 0.0]]),
+        diagnostics={"unassigned_electrons": 0.0, "tail_electrons": 0.0, "nq": 10.0},
+    )
+    br_h5 = br.to_hdf5(tmp_path / "br_utf8.h5")
+    with h5py.File(br_h5, "r") as f:
+        assert [
+            s.decode() if isinstance(s, bytes) else s for s in f["basin_results/labels"][:]
+        ] == (utf8_labels[:2])
+
+    er = lr.ELFResults(
+        basin_ids=np.array([1, 2], dtype=np.int64),
+        labels=["C(O1)", "V(O1,H2) ∩ O1"],
+        synaptic_types=["core", "protonated"],
+        attractor_coords=np.zeros((2, 3)),
+        attractor_values=np.array([0.99, 0.85]),
+        pop_alpha=np.array([1.0, 1.0]),
+        pop_beta=np.array([1.0, 1.0]),
+        volumes=np.array([1.0, 2.0]),
+        kinetic_tau=np.array([1.0, 1.0]),
+        kinetic_lap=np.array([1.0, 1.0]),
+        v_en=np.zeros((2, 2)),
+        dipoles=np.zeros((2, 3)),
+        loc_idx=np.array([1.9, 1.9]),
+        deloc_matrix=np.array([[0.0, 0.2], [0.2, 0.0]]),
+        diagnostics={"unassigned_electrons": 0.0, "tail_electrons": 0.0, "nq": 10.0},
+    )
+    er_h5 = er.to_hdf5(tmp_path / "er_utf8.h5")
+    with h5py.File(er_h5, "r") as f:
+        assert [s.decode() if isinstance(s, bytes) else s for s in f["elf_results/labels"][:]] == (
+            er.labels
+        )
+
+
+def test_pure_numpy_adapter_and_elf_regressions(tmp_path: Path) -> None:
+    from librsbint.adapters._conventions import shell_ao_transform_to_pyscf
+    from librsbint.adapters._overlap import recover_natural_orbitals
+    from librsbint.elf import classify_elf_basins
+
+    # 1. Rank-deficient overlap matrix in recover_natural_orbitals -> exact C^T S C == I
+    s_mat = np.array([[1.0, 1.0, 0.0], [1.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    c_true = np.array([[0.5], [0.5], [0.0]])
+    dm = c_true @ c_true.T
+    c_rec, occ, is_idemp, max_err = recover_natural_orbitals(s_mat, dm)
+    assert is_idemp and max_err < 1e-12
+    assert c_rec.shape == (3, 2)
+    assert np.allclose(c_rec.T @ s_mat @ c_rec, np.eye(2), atol=1e-12)
+    assert np.allclose(c_rec @ np.diag(occ) @ c_rec.T, dm, atol=1e-12)
+
+    # 2. Convention and angular momentum validation
+    with pytest.raises(ValueError, match="Unknown"):
+        shell_ao_transform_to_pyscf(1, is_spherical=True, convention="unknown_code")
+    with pytest.raises(ValueError, match="Unsupported"):
+        shell_ao_transform_to_pyscf(5, is_spherical=True, convention="gaussian")
+
+    # 3. WFN parser: coords <= -10.0 bohr, ROHF occupations, footer ENERGY not overwriting TOTAL
+    s12 = float(np.exp(-0.5 * 1.4**2))  # overlap of two alpha=1.0 s-GTOs separated by 1.4 bohr
+    c_sym = 1.0 / np.sqrt(2.0 * (1.0 + s12))
+    c_anti = 1.0 / np.sqrt(2.0 * (1.0 - s12))
+    n0 = (2.0 / np.pi) ** 0.75
+    w_sym, w_anti = c_sym * n0, c_anti * n0
+    wfn_text = "\n".join(
+        [
+            "H2+ ROHF negative coords",
+            "GAUSSIAN             2 MOL ORBITALS      2 PRIMITIVES        2 NUCLEI",
+            "  H    1    (CENTRE  1) -12.34567890-10.12345678 -0.70000000  CHARGE =  1.0",
+            "  H    2    (CENTRE  2) -12.34567890-10.12345678  0.70000000  CHARGE =  1.0",
+            "CENTRE ASSIGNMENTS    1  2",
+            "TYPE ASSIGNMENTS      1  1",
+            "EXPONENTS  1.0000000D+00 1.0000000D+00",
+            "MO    1     MO 0.0        OCC NO =  2.0000000  ORB. ENERGY = -0.5000000",
+            f" {w_sym:15.8E} {w_sym:15.8E}".replace("E", "D"),
+            "MO    2     MO 0.0        OCC NO =  1.0000000  ORB. ENERGY = -0.1000000",
+            f" {w_anti:15.8E}{-w_anti:15.8E}".replace("E", "D"),
+            "END DATA",
+            "TOTAL ENERGY = -1.234567890000 THE VIRIAL(-V/T)= 2.00000000",
+            "CORRELATION ENERGY = -0.050000000000",
+        ]
+    )
+    wfn_path = tmp_path / "neg_rohf.wfn"
+    wfn_path.write_text(wfn_text + "\n", encoding="utf-8")
+    wfn_data = lr.read_wfn(wfn_path)
+    assert np.allclose(wfn_data["system"]["coords_bohr"][0], [-12.3456789, -10.12345678, -0.7])
+    assert wfn_data["electronic"]["is_restricted"] is False
+    assert np.isclose(wfn_data["electronic"]["n_alpha"], 2.0)
+    assert np.isclose(wfn_data["electronic"]["n_beta"], 1.0)
+    assert np.isclose(wfn_data["system"]["reference_e_total"], -1.23456789)
+
+    # 4. write_fchk + read_fchk round-trip from norm_mode=1 (uncontracted raw_unit) basis
+    fchk_path = lr.write_fchk(tmp_path / "raw_unit.fchk", wfn_data)
+    pts = np.array([[-12.3456789, -10.12345678, 0.0], [-12.0, -10.0, 0.3]])
+    with lr.from_wfn(wfn_path) as wf_wfn, lr.from_fchk(fchk_path) as wf_fchk:
+        f_wfn = wf_wfn.state.eval_fields(wf_wfn.basis, pts)
+        f_fchk = wf_fchk.state.eval_fields(wf_fchk.basis, pts)
+        assert np.allclose(f_fchk["rho"], f_wfn["rho"], atol=1e-7)
+        assert np.allclose(f_fchk["rho_alpha"], f_wfn["rho_alpha"], atol=1e-7)
+        assert np.allclose(f_fchk["rho_beta"], f_wfn["rho_beta"], atol=1e-7)
+
+    # 5. Molden parser: ROHF, spaces around '=', [5d7f9g], and unsupported h-shell rejection
+    molden_text = "\n".join(
+        [
+            "[Molden Format]",
+            "[Atoms] AU",
+            "H 1 1 0.0 0.0 -0.7",
+            "H 2 1 0.0 0.0  0.7",
+            "[GTO]",
+            "1 0",
+            "s 1 1.0",
+            "1.0 1.0",
+            "",
+            "2 0",
+            "s 1 1.0",
+            "1.0 1.0",
+            "",
+            "[5d7f9g]",
+            "[MO]",
+            "Ene = -0.5",
+            "Spin = Alpha",
+            "Occup = 2.0",
+            f"1 {c_sym:.12f}",
+            f"2 {c_sym:.12f}",
+            "Ene = -0.1",
+            "Spin = Alpha",
+            "Occup = 1.0",
+            f"1 {c_anti:.12f}",
+            f"2 {-c_anti:.12f}",
+        ]
+    )
+    mld_path = tmp_path / "rohf.molden"
+    mld_path.write_text(molden_text + "\n", encoding="utf-8")
+    mld_data = lr.read_molden(mld_path)
+    assert mld_data["electronic"]["is_restricted"] is False
+    assert np.isclose(mld_data["electronic"]["n_alpha"], 2.0)
+    assert np.isclose(mld_data["electronic"]["n_beta"], 1.0)
+
+    bad_mld = tmp_path / "hshell.molden"
+    bad_mld.write_text(molden_text.replace("s 1 1.0", "h 1 1.0", 1), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported Molden shell"):
+        lr.read_molden(bad_mld)
+
+    # 6. ELF basin classification: canonical V(H1,H2) and distant-H V(H1)
+    with lr.System(np.array([1, 1], dtype=np.int32), np.array([[0, 0, 0], [0, 0, 1.4]])) as sys_h2:
+        lbls, types = classify_elf_basins(
+            sys_h2, {"coords": np.array([[0.0, 0.0, 0.72], [0.0, 0.0, 10.0]])}
+        )
+        assert lbls[0] == "V(H1,H2)" and types[0] == "protonated"
+    with lr.System(
+        np.array([1, 1], dtype=np.int32), np.array([[0, 0, 0], [0, 0, 20.0]])
+    ) as sys_far:
+        lbls_far, types_far = classify_elf_basins(sys_far, {"coords": np.array([[0.0, 0.0, 0.1]])})
+        assert lbls_far == ["V(H1)"] and types_far == ["protonated"]

@@ -32,7 +32,7 @@ module librsbint_errors
   !$omp threadprivate(tls_last_code, tls_last_msg)
 #endif
 
-  public :: set_last_error, clear_last_error, get_last_error, record_error
+  public :: clear_last_error, get_last_error, record_error
 
 contains
 
@@ -57,16 +57,6 @@ contains
       this%message = msg(1:min(len_trim(msg), LIBRSBINT_ERR_MSG_LEN))
     end if
   end subroutine error_set
-
-  subroutine set_last_error(code, msg)
-    integer(i32), intent(in) :: code
-    character(len=*), intent(in) :: msg
-    tls_last_code = code
-    tls_last_msg = ""
-    if (len_trim(msg) > 0) then
-      tls_last_msg = msg(1:min(len_trim(msg), LIBRSBINT_ERR_MSG_LEN))
-    end if
-  end subroutine set_last_error
 
   subroutine record_error(err)
     type(error_t), intent(in) :: err

@@ -10,17 +10,21 @@ module librsbint_c_api
   use librsbint_config,     only: runtime_config_t, default_config
   use librsbint_omp_utils,  only: omp_max_threads_safe, compensated_sum_dp
   use librsbint_mpi_context,only: mpi_context_t, mpi_ctx_init, mpi_ctx_finalize
+  use librsbint_utils,      only: find_basin_slot, sort_i64_asc, &
+                                  build_point_slot_map_raw => build_point_slot_map
   use librsbint_provenance, only: build_provenance_summary
   use librsbint_handles,    only: HANDLE_KIND_SYSTEM, HANDLE_KIND_BASIS, HANDLE_KIND_STATE, &
                                   HANDLE_KIND_PARTITION, HANDLE_KIND_QUADRATURE, &
-                                  handle_registry_init, &
-                                  handle_registry_shutdown, handle_register, &
-                                  handle_lookup, handle_destroy, handle_active_count
+                                  handle_registry_init, handle_registry_shutdown, &
+                                  handle_register, handle_lookup, handle_destroy, &
+                                  handle_active_count
   use librsbint_basis,      only: gaussian_basis_t, basis_build, basis_atom_nuclear_h_targets
   use librsbint_gaussian_eval, only: eval_ao_batch
-  use librsbint_orbitals,   only: electronic_state_t, state_build, state_cache_occ_mos
+  use librsbint_orbitals,   only: electronic_state_t, state_build, state_cache_occ_mos, &
+                                  check_mo_orthonormality
   use librsbint_density,    only: eval_density_batch
-  use librsbint_elf,        only: eval_elf_batch
+  use librsbint_elf,        only: elf_from_spin_ingredients, &
+                                  ELF_DEFAULT_RHO_MIN, ELF_DEFAULT_REG_EPS
   use librsbint_field_api,  only: field_t, FIELD_RHO, FIELD_RHO_ALPHA, FIELD_RHO_BETA, &
                                   FIELD_TAU, FIELD_LAP_RHO, FIELD_ELF, FIELD_NEG_LAP_RHO, &
                                   field_make_electronic
@@ -32,14 +36,18 @@ module librsbint_c_api
   use librsbint_adaptive,   only: quadrature_t, build_adaptive_quadrature
   use librsbint_one_electron, only: one_electron_results_t, select_molecular_domain, &
                                     integrate_one_electron
+  use librsbint_nearfield,  only: nearfield_kernel_t, nearfield_kernel_init, &
+                                  nearfield_graph_t, nearfield_graph_build
   use librsbint_coulomb_direct, only: compute_direct_coulomb_matrix
   use librsbint_fmm_adapter,    only: compute_fmm_coulomb_matrix
   use librsbint_orbital_products, only: compute_basin_overlaps_and_deloc
   use librsbint_exchange_hf,    only: compute_hf_exchange_matrix
   use librsbint_two_electron,   only: compute_hf_two_electron
-  use librsbint_rdm,            only: rdm2_factors_t, rdm2_diagnostics_t, rdm2_validate_and_factorize, &
+  use librsbint_rdm,            only: rdm2_factors_t, rdm2_diagnostics_t, &
+                                      rdm2_validate_and_factorize, &
                                       compute_rdm2_basin_matrix, compute_cas_rdm2_xc_matrix
-  use librsbint_libxc_adapter,  only: xc_functional_t, libxc_get_version, xc_functional_init
+  use librsbint_libxc_adapter,  only: xc_functional_t, libxc_get_version, &
+                                      xc_functional_init, xc_functional_destroy
   use librsbint_ks_energy,      only: integrate_semilocal_xc
   use librsbint_pendas_2016,    only: dft_iqa_xc_t, compute_pendas_2016_partition
   use librsbint_assembly,       only: iqa_results_t, assemble_hf_iqa, assemble_dft_iqa, &
@@ -48,6 +56,8 @@ module librsbint_c_api
   use librsbint_labels,     only: CLASS_OK
   implicit none
   private
+
+  real(dp), parameter :: COINCIDENT_NUC_R2_TOL = 1.0e-12_dp
 
   type, public :: system_t
     integer(i32) :: natom = 0_i32
@@ -88,6 +98,12 @@ module librsbint_c_api
 
 contains
 
+  integer(c_int32_t) function fail_rc(err) result(rc)
+    type(error_t), intent(in) :: err
+    call record_error(err)
+    rc = int(err%code, c_int32_t)
+  end function fail_rc
+
   subroutine copy_f_to_c_str(fstr, cbuf, buf_len)
     character(len=*), intent(in) :: fstr
     character(kind=c_char), intent(out) :: cbuf(*)
@@ -115,9 +131,7 @@ contains
         dy = coords(2, i) - coords(2, j)
         dz = coords(3, i) - coords(3, j)
         r = sqrt(dx*dx + dy*dy + dz*dz)
-        if (r > 0.0_dp) then
-          vnn = vnn + z(i) * z(j) / r
-        end if
+        if (r > 0.0_dp) vnn = vnn + z(i) * z(j) / r
       end do
     end do
   end function system_compute_vnn
@@ -132,6 +146,130 @@ contains
     end if
   end subroutine system_dtor
 
+  subroutine basis_dtor(ptr)
+    type(c_ptr), intent(inout) :: ptr
+    type(gaussian_basis_t), pointer :: bas
+    if (c_associated(ptr)) then
+      call c_f_pointer(ptr, bas)
+      deallocate(bas)
+      ptr = c_null_ptr
+    end if
+  end subroutine basis_dtor
+
+  subroutine state_dtor(ptr)
+    type(c_ptr), intent(inout) :: ptr
+    type(electronic_state_t), pointer :: st
+    if (c_associated(ptr)) then
+      call c_f_pointer(ptr, st)
+      deallocate(st)
+      ptr = c_null_ptr
+    end if
+  end subroutine state_dtor
+
+  subroutine partition_dtor(ptr)
+    type(c_ptr), intent(inout) :: ptr
+    type(partition_t), pointer :: part
+    if (c_associated(ptr)) then
+      call c_f_pointer(ptr, part)
+      if (associated(part%field)) then
+        deallocate(part%field)
+        nullify(part%field)
+      end if
+      deallocate(part)
+      ptr = c_null_ptr
+    end if
+  end subroutine partition_dtor
+
+  subroutine quadrature_dtor(ptr)
+    type(c_ptr), intent(inout) :: ptr
+    type(quadrature_t), pointer :: q
+    if (c_associated(ptr)) then
+      call c_f_pointer(ptr, q)
+      deallocate(q)
+      ptr = c_null_ptr
+    end if
+  end subroutine quadrature_dtor
+
+  subroutine lookup_qbs_handles(quad_h, basis_h, state_h, q, bas, st, err)
+    integer(c_int64_t), intent(in)  :: quad_h, basis_h, state_h
+    type(quadrature_t),       pointer, intent(out) :: q
+    type(gaussian_basis_t),   pointer, intent(out) :: bas
+    type(electronic_state_t), pointer, intent(out) :: st
+    type(error_t), intent(inout) :: err
+    type(c_ptr) :: qp, bp, stp
+
+    nullify(q, bas, st)
+    call handle_lookup(int(quad_h,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
+    if (.not. err%is_ok()) return
+    call handle_lookup(int(basis_h, i64), HANDLE_KIND_BASIS,      bp,  err)
+    if (.not. err%is_ok()) return
+    call handle_lookup(int(state_h, i64), HANDLE_KIND_STATE,      stp, err)
+    if (.not. err%is_ok()) return
+    call c_f_pointer(qp,  q)
+    call c_f_pointer(bp,  bas)
+    call c_f_pointer(stp, st)
+  end subroutine lookup_qbs_handles
+
+  subroutine lookup_iqa_handles(quad_h, part_h, sys_h, basis_h, state_h, &
+                                q, part, sys, bas, st, err)
+    integer(c_int64_t), intent(in) :: quad_h, part_h, sys_h, basis_h, state_h
+    type(quadrature_t),       pointer, intent(out) :: q
+    type(partition_t),        pointer, intent(out) :: part
+    type(system_t),           pointer, intent(out) :: sys
+    type(gaussian_basis_t),   pointer, intent(out) :: bas
+    type(electronic_state_t), pointer, intent(out) :: st
+    type(error_t), intent(inout) :: err
+    type(c_ptr) :: pp, sp
+
+    nullify(q, part, sys, bas, st)
+    call lookup_qbs_handles(quad_h, basis_h, state_h, q, bas, st, err)
+    if (.not. err%is_ok()) return
+    call handle_lookup(int(part_h, i64), HANDLE_KIND_PARTITION, pp, err)
+    if (.not. err%is_ok()) return
+    call handle_lookup(int(sys_h,  i64), HANDLE_KIND_SYSTEM,    sp, err)
+    if (.not. err%is_ok()) return
+    call c_f_pointer(pp, part)
+    call c_f_pointer(sp, sys)
+  end subroutine lookup_iqa_handles
+
+  subroutine collect_unique_basins(q, uniq_ids, nb)
+    type(quadrature_t), intent(in) :: q
+    integer(i64), allocatable, intent(out) :: uniq_ids(:)
+    integer(i32), intent(out) :: nb
+    integer(i64), allocatable :: tmp(:)
+    integer(i32) :: cap, k
+    integer(i64) :: iq, bid
+    logical :: found
+
+    cap = 32_i32
+    allocate(uniq_ids(cap))
+    nb = 0_i32
+    do iq = 1_i64, q%nq
+      bid = q%basin_id(iq)
+      if (q%status(iq) /= CLASS_OK .or. bid <= 0_i64) cycle
+      found = .false.
+      do k = 1_i32, nb
+        if (uniq_ids(k) == bid) then
+          found = .true.
+          exit
+        end if
+      end do
+      if (.not. found) then
+        if (nb == cap) then
+          cap = cap * 2_i32
+          allocate(tmp(cap))
+          tmp(1:nb) = uniq_ids(1:nb)
+          call move_alloc(tmp, uniq_ids)
+        end if
+        nb = nb + 1_i32
+        uniq_ids(nb) = bid
+      end if
+    end do
+    if (nb > 1_i32) call sort_i64_asc(uniq_ids, nb)
+  end subroutine collect_unique_basins
+
+  ! ---------------- Lifecycle & diagnostics ----------------
+
   integer(c_int32_t) function librsbint_init() bind(C, name="librsbint_init") result(rc)
     type(error_t) :: err
     call clear_last_error()
@@ -139,11 +277,7 @@ contains
       global_cfg = default_config()
       call handle_registry_init()
       call mpi_ctx_init(global_mpi_ctx, err)
-      if (.not. err%is_ok()) then
-        call record_error(err)
-        rc = err%code
-        return
-      end if
+      if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
       call log_set_rank(global_mpi_ctx%rank)
       lib_initialized = .true.
     end if
@@ -162,11 +296,7 @@ contains
       call handle_registry_shutdown()
       call mpi_ctx_finalize(global_mpi_ctx, err)
       lib_initialized = .false.
-      if (.not. err%is_ok()) then
-        call record_error(err)
-        rc = err%code
-        return
-      end if
+      if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     end if
     rc = LIBRSBINT_OK
   end function librsbint_finalize
@@ -199,10 +329,11 @@ contains
     character(kind=c_char), intent(out) :: buf(*)
     integer(c_int32_t), value, intent(in) :: buf_len
     character(len=256) :: summary
+    type(error_t) :: err
     call clear_last_error()
     if (buf_len <= 0_c_int32_t) then
-      rc = LIBRSBINT_ERR_INVALID_ARG
-      return
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "buf_len must be positive")
+      rc = fail_rc(err); return
     end if
     call build_provenance_summary(summary)
     call copy_f_to_c_str(summary, buf, buf_len)
@@ -250,8 +381,8 @@ contains
     type(error_t) :: err
     call clear_last_error()
     call handle_destroy(int(handle, i64), err)
-    if (.not. err%is_ok()) call record_error(err)
-    rc = int(err%code, c_int32_t)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    rc = LIBRSBINT_OK
   end function librsbint_destroy_handle
 
   integer(c_int32_t) function librsbint_active_handles(count) &
@@ -261,13 +392,31 @@ contains
     rc = LIBRSBINT_OK
   end function librsbint_active_handles
 
+  integer(c_int32_t) function librsbint_compensated_sum(n, values, out_sum) &
+      bind(C, name="librsbint_compensated_sum") result(rc)
+    integer(c_int64_t), value, intent(in) :: n
+    real(c_double), intent(in) :: values(*)
+    real(c_double), intent(out) :: out_sum
+    type(error_t) :: err
+
+    call clear_last_error()
+    out_sum = 0.0_c_double
+    if (n < 0_c_int64_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Negative array length")
+      rc = fail_rc(err); return
+    end if
+    if (n > 0_c_int64_t) out_sum = real(compensated_sum_dp(values(1:n)), c_double)
+    rc = LIBRSBINT_OK
+  end function librsbint_compensated_sum
+
+  ! ---------------- System, basis & electronic state ----------------
+
   integer(c_int32_t) function librsbint_create_system(natom, atomic_numbers, &
       nuclear_charges, coords_bohr, net_charge, spin_mult, out_handle) &
       bind(C, name="librsbint_create_system") result(rc)
     integer(c_int32_t), value, intent(in) :: natom, spin_mult
     integer(c_int32_t), intent(in) :: atomic_numbers(*)
-    real(c_double),     intent(in) :: nuclear_charges(*)
-    real(c_double),     intent(in) :: coords_bohr(*)
+    real(c_double),     intent(in) :: nuclear_charges(*), coords_bohr(*)
     real(c_double),     value, intent(in) :: net_charge
     integer(c_int64_t), intent(out) :: out_handle
 
@@ -278,23 +427,18 @@ contains
 
     call clear_last_error()
     out_handle = 0_c_int64_t
-
     if (natom <= 0_c_int32_t .or. spin_mult <= 0_c_int32_t) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "natom and spin_mult must be positive")
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
+      rc = fail_rc(err); return
     end if
 
     allocate(sys, stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate system_t")
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
+      rc = fail_rc(err); return
     end if
 
-    sys%natom = int(natom, i32)
+    sys%natom      = int(natom, i32)
     sys%net_charge = real(net_charge, dp)
     sys%spin_mult  = int(spin_mult, i32)
     allocate(sys%atomic_numbers(sys%natom), sys%nuclear_charges(sys%natom), &
@@ -302,9 +446,7 @@ contains
     if (istat /= 0) then
       deallocate(sys)
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate system arrays")
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
+      rc = fail_rc(err); return
     end if
 
     do i = 1_i32, sys%natom
@@ -316,25 +458,20 @@ contains
       if (sys%nuclear_charges(i) < 0.0_dp) then
         deallocate(sys)
         call err%set(LIBRSBINT_ERR_INVALID_ARG, "Negative nuclear charge")
-        call record_error(err)
-        rc = int(err%code, c_int32_t)
-        return
+        rc = fail_rc(err); return
       end if
     end do
 
-    ! Validate distinct nuclear positions
     do i = 1_i32, sys%natom - 1_i32
       do j = i + 1_i32, sys%natom
         dx = sys%coords(1, i) - sys%coords(1, j)
         dy = sys%coords(2, i) - sys%coords(2, j)
         dz = sys%coords(3, i) - sys%coords(3, j)
         r2 = dx*dx + dy*dy + dz*dz
-        if (r2 < 1.0e-12_dp) then
+        if (r2 < COINCIDENT_NUC_R2_TOL) then
           deallocate(sys)
           call err%set(LIBRSBINT_ERR_INVALID_ARG, "Coincident nuclear coordinates detected")
-          call record_error(err)
-          rc = int(err%code, c_int32_t)
-          return
+          rc = fail_rc(err); return
         end if
       end do
     end do
@@ -342,12 +479,8 @@ contains
     sys%v_nn = system_compute_vnn(sys%natom, sys%nuclear_charges, sys%coords)
     call handle_register(c_loc(sys), HANDLE_KIND_SYSTEM, system_dtor, out_handle, err)
     if (.not. err%is_ok()) then
-      deallocate(sys)
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
+      deallocate(sys); rc = fail_rc(err); return
     end if
-
     rc = LIBRSBINT_OK
   end function librsbint_create_system
 
@@ -362,11 +495,7 @@ contains
     call clear_last_error()
     v_nn = 0.0_c_double
     call handle_lookup(int(sys_handle, i64), HANDLE_KIND_SYSTEM, ptr, err)
-    if (.not. err%is_ok()) then
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
-    end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call c_f_pointer(ptr, sys)
     v_nn = real(sys%v_nn, c_double)
     rc = LIBRSBINT_OK
@@ -383,58 +512,11 @@ contains
     call clear_last_error()
     natom = 0_c_int32_t
     call handle_lookup(int(sys_handle, i64), HANDLE_KIND_SYSTEM, ptr, err)
-    if (.not. err%is_ok()) then
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
-    end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call c_f_pointer(ptr, sys)
     natom = int(sys%natom, c_int32_t)
     rc = LIBRSBINT_OK
   end function librsbint_system_natom
-
-  integer(c_int32_t) function librsbint_compensated_sum(n, values, out_sum) &
-      bind(C, name="librsbint_compensated_sum") result(rc)
-    integer(c_int64_t), value, intent(in) :: n
-    real(c_double), intent(in) :: values(*)
-    real(c_double), intent(out) :: out_sum
-    type(error_t) :: err
-
-    call clear_last_error()
-    out_sum = 0.0_c_double
-    if (n < 0_c_int64_t) then
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Negative array length")
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
-    end if
-    if (n == 0_c_int64_t) then
-      rc = LIBRSBINT_OK
-      return
-    end if
-    out_sum = real(compensated_sum_dp(values(1:n)), c_double)
-    rc = LIBRSBINT_OK
-  end function librsbint_compensated_sum
-
-  subroutine basis_dtor(ptr)
-    type(c_ptr), intent(inout) :: ptr
-    type(gaussian_basis_t), pointer :: bas
-    if (c_associated(ptr)) then
-      call c_f_pointer(ptr, bas)
-      deallocate(bas)
-      ptr = c_null_ptr
-    end if
-  end subroutine basis_dtor
-
-  subroutine state_dtor(ptr)
-    type(c_ptr), intent(inout) :: ptr
-    type(electronic_state_t), pointer :: st
-    if (c_associated(ptr)) then
-      call c_f_pointer(ptr, st)
-      deallocate(st)
-      ptr = c_null_ptr
-    end if
-  end subroutine state_dtor
 
   integer(c_int32_t) function librsbint_create_basis(natom, coords_bohr, nshell, &
       shell_centers, shell_ang_mom, shell_is_spherical, shell_prim_offsets, &
@@ -456,17 +538,13 @@ contains
     out_handle = 0_c_int64_t
     if (natom <= 0_c_int32_t .or. nshell <= 0_c_int32_t .or. nprim <= 0_c_int32_t) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "natom, nshell, and nprim must be positive")
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
+      rc = fail_rc(err); return
     end if
 
     allocate(bas, coords(3, natom), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate gaussian_basis_t")
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
+      rc = fail_rc(err); return
     end if
 
     do i = 1_i32, natom
@@ -482,18 +560,12 @@ contains
                      int(norm_mode, i32), bas, err)
     deallocate(coords)
     if (.not. err%is_ok()) then
-      deallocate(bas)
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
+      deallocate(bas); rc = fail_rc(err); return
     end if
 
     call handle_register(c_loc(bas), HANDLE_KIND_BASIS, basis_dtor, out_handle, err)
     if (.not. err%is_ok()) then
-      deallocate(bas)
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
+      deallocate(bas); rc = fail_rc(err); return
     end if
     rc = LIBRSBINT_OK
   end function librsbint_create_basis
@@ -509,9 +581,7 @@ contains
     call clear_last_error()
     nao = 0_c_int32_t
     call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, ptr, err)
-    if (.not. err%is_ok()) then
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call c_f_pointer(ptr, bas)
     nao = int(bas%nao, c_int32_t)
     rc = LIBRSBINT_OK
@@ -534,13 +604,13 @@ contains
     out_handle = 0_c_int64_t
     if (nao <= 0_c_int32_t) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "nao must be positive")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
     allocate(st, s_mat(nao, nao), da(nao, nao), db(nao, nao), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate electronic_state_t")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
     do j = 1_i32, nao
@@ -556,15 +626,107 @@ contains
                      st, err, tol_norm=real(tol_norm, dp))
     deallocate(s_mat, da, db)
     if (.not. err%is_ok()) then
-      deallocate(st); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(st); rc = fail_rc(err); return
     end if
 
     call handle_register(c_loc(st), HANDLE_KIND_STATE, state_dtor, out_handle, err)
     if (.not. err%is_ok()) then
-      deallocate(st); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(st); rc = fail_rc(err); return
     end if
     rc = LIBRSBINT_OK
   end function librsbint_create_state
+
+  integer(c_int32_t) function c_state_set_mos(state_handle, nmo, mo_ca_ptr, mo_oa_ptr, &
+      mo_cb_ptr, mo_ob_ptr, tol_ortho) bind(C, name="librsbint_state_set_mos") result(rc)
+    integer(c_int64_t), value, intent(in) :: state_handle
+    integer(c_int32_t), value, intent(in) :: nmo
+    type(c_ptr), value, intent(in) :: mo_ca_ptr, mo_oa_ptr, mo_cb_ptr, mo_ob_ptr
+    real(c_double), value, intent(in) :: tol_ortho
+
+    type(c_ptr) :: stp
+    type(electronic_state_t), pointer :: st
+    real(c_double), pointer :: ca_raw(:), oa_raw(:), cb_raw(:), ob_raw(:)
+    real(dp), allocatable :: ca(:,:), cb(:,:), ob(:)
+    real(dp) :: tol
+    integer(i32) :: nao, i, j, istat
+    logical :: has_cb, has_ob
+    type(error_t) :: err
+
+    call clear_last_error()
+    has_cb = c_associated(mo_cb_ptr)
+    has_ob = c_associated(mo_ob_ptr)
+    if (nmo <= 0_c_int32_t .or. .not. c_associated(mo_ca_ptr) .or. .not. c_associated(mo_oa_ptr)) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid arguments to librsbint_state_set_mos")
+      rc = fail_rc(err); return
+    end if
+    if (has_cb .neqv. has_ob) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Both mo_coeff_beta and mo_occ_beta must be provided or NULL")
+      rc = fail_rc(err); return
+    end if
+    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE, stp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(stp, st)
+
+    nao = st%nao
+    call c_f_pointer(mo_ca_ptr, ca_raw, [int(nao) * int(nmo)])
+    call c_f_pointer(mo_oa_ptr, oa_raw, [int(nmo)])
+
+    allocate(ca(nao, nmo), cb(nao, nmo), ob(nmo), stat=istat)
+    if (istat /= 0) then
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate MO workspace")
+      rc = fail_rc(err); return
+    end if
+
+    do i = 1_i32, nao
+      do j = 1_i32, nmo
+        ca(i, j) = real(ca_raw((i - 1_i32) * int(nmo, i32) + j), dp)
+      end do
+    end do
+
+    tol = max(1.0e-12_dp, real(tol_ortho, dp))
+    call check_mo_orthonormality(st%overlap, ca, tol, "alpha", err)
+    if (.not. err%is_ok()) then
+      deallocate(ca, cb, ob); rc = fail_rc(err); return
+    end if
+
+    if (has_cb) then
+      call c_f_pointer(mo_cb_ptr, cb_raw, [int(nao) * int(nmo)])
+      call c_f_pointer(mo_ob_ptr, ob_raw, [int(nmo)])
+      do i = 1_i32, nao
+        do j = 1_i32, nmo
+          cb(i, j) = real(cb_raw((i - 1_i32) * int(nmo, i32) + j), dp)
+        end do
+      end do
+      ob = real(ob_raw(1:nmo), dp)
+      call check_mo_orthonormality(st%overlap, cb, tol, "beta", err)
+      if (.not. err%is_ok()) then
+        deallocate(ca, cb, ob); rc = fail_rc(err); return
+      end if
+    else
+      cb = ca
+      ob = real(oa_raw(1:nmo), dp)
+    end if
+
+    if (allocated(st%mo_coeff_alpha)) deallocate(st%mo_coeff_alpha)
+    if (allocated(st%mo_occ_alpha))   deallocate(st%mo_occ_alpha)
+    if (allocated(st%mo_coeff_beta))  deallocate(st%mo_coeff_beta)
+    if (allocated(st%mo_occ_beta))    deallocate(st%mo_occ_beta)
+
+    st%nmo    = int(nmo, i32)
+    st%has_mo = .true.
+    allocate(st%mo_coeff_alpha(nao, nmo), st%mo_occ_alpha(nmo), &
+             st%mo_coeff_beta(nao, nmo),  st%mo_occ_beta(nmo))
+    st%mo_coeff_alpha = ca
+    st%mo_occ_alpha   = real(oa_raw(1:nmo), dp)
+    st%mo_coeff_beta  = cb
+    st%mo_occ_beta    = ob
+
+    call state_cache_occ_mos(st)
+    deallocate(ca, cb, ob)
+    rc = LIBRSBINT_OK
+  end function c_state_set_mos
+
+  ! ---------------- Field evaluation ----------------
 
   integer(c_int32_t) function librsbint_eval_ao(basis_handle, npts, pts_bohr, &
       ao_val_ptr, ao_grad_ptr, ao_lap_ptr) bind(C, name="librsbint_eval_ao") result(rc)
@@ -581,12 +743,10 @@ contains
     call clear_last_error()
     if (npts <= 0_c_int32_t .or. .not. c_associated(pts_bohr) .or. .not. c_associated(ao_val_ptr)) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid arguments to librsbint_eval_ao")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
     call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, ptr, err)
-    if (.not. err%is_ok()) then
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call c_f_pointer(ptr, bas)
     call c_f_pointer(pts_bohr, pts, [3, int(npts)])
     call c_f_pointer(ao_val_ptr, val, [int(bas%nao), int(npts)])
@@ -623,31 +783,41 @@ contains
     real(c_double), pointer :: pts(:,:), ra(:), rb(:), gtot(:,:), ttot(:), ltot(:), elfv(:)
     real(dp), allocatable :: ga(:,:), gb(:,:), ta(:), tb(:), la(:), lb(:)
     type(error_t) :: err
+    logical :: need_grad, need_tau, need_lap, need_elf, masked
+    integer(i32) :: q
 
     call clear_last_error()
     if (npts <= 0_c_int32_t .or. .not. c_associated(pts_bohr) .or. &
         .not. c_associated(rho_a_ptr) .or. .not. c_associated(rho_b_ptr)) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid arguments to librsbint_eval_density_fields")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
     call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, bptr, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE, sptr, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     call c_f_pointer(bptr, bas)
     call c_f_pointer(sptr, st)
     if (bas%nao /= st%nao) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Basis and state nao mismatch")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
     call c_f_pointer(pts_bohr,  pts, [3, int(npts)])
     call c_f_pointer(rho_a_ptr, ra,  [int(npts)])
     call c_f_pointer(rho_b_ptr, rb,  [int(npts)])
 
-    allocate(ga(3, npts), gb(3, npts), ta(npts), tb(npts), la(npts), lb(npts))
+    need_elf  = c_associated(elf_ptr)
+    need_grad = c_associated(grad_tot_ptr) .or. need_elf
+    need_tau  = c_associated(tau_tot_ptr)  .or. need_elf
+    need_lap  = c_associated(lap_tot_ptr)
+
+    if (need_grad) allocate(ga(3, npts), gb(3, npts))
+    if (need_tau)  allocate(ta(npts), tb(npts))
+    if (need_lap)  allocate(la(npts), lb(npts))
+
     call eval_density_batch(bas, st, pts, ra, rb, grad_a=ga, grad_b=gb, &
                             tau_a=ta, tau_b=tb, lap_a=la, lap_b=lb)
 
@@ -663,29 +833,17 @@ contains
       call c_f_pointer(lap_tot_ptr, ltot, [int(npts)])
       ltot = la + lb
     end if
-    if (c_associated(elf_ptr)) then
+    if (need_elf) then
       call c_f_pointer(elf_ptr, elfv, [int(npts)])
-      call eval_elf_batch(bas, st, pts, elfv)
+      do q = 1_i32, int(npts, i32)
+        call elf_from_spin_ingredients(ra(q), rb(q), ga(:, q), gb(:, q), ta(q), tb(q), &
+                                       ELF_DEFAULT_RHO_MIN, ELF_DEFAULT_REG_EPS, elfv(q), masked)
+      end do
     end if
-
-    deallocate(ga, gb, ta, tb, la, lb)
     rc = LIBRSBINT_OK
   end function librsbint_eval_density_fields
 
-  ! Wrapper owning an optional field_t alongside partition_t so C ABI lifetime is clean
-  subroutine partition_dtor(ptr)
-    type(c_ptr), intent(inout) :: ptr
-    type(partition_t), pointer :: part
-    if (c_associated(ptr)) then
-      call c_f_pointer(ptr, part)
-      if (associated(part%field)) then
-        deallocate(part%field)
-        nullify(part%field)
-      end if
-      deallocate(part)
-      ptr = c_null_ptr
-    end if
-  end subroutine partition_dtor
+  ! ---------------- Partitions ----------------
 
   integer(c_int32_t) function create_electronic_partition(part_kind, field_kind, &
       sys_handle, basis_handle, state_handle, bbox_min, bbox_max, ngrid_axis, out_handle) result(rc)
@@ -708,11 +866,11 @@ contains
     out_handle = 0_c_int64_t
 
     call handle_lookup(int(sys_handle, i64), HANDLE_KIND_SYSTEM, sys_p, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, bas_p, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE, st_p, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     call c_f_pointer(sys_p, sys)
     call c_f_pointer(bas_p, bas)
@@ -721,23 +879,23 @@ contains
     allocate(fld, part, stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate field/partition")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
     call field_make_electronic(field_kind, bas, st, fld, err)
     if (.not. err%is_ok()) then
-      deallocate(fld, part); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(fld, part); rc = fail_rc(err); return
     end if
 
     call partition_from_field(part_kind, fld, real(bbox_min, dp), real(bbox_max, dp), &
                               part, err, nuc_coords=sys%coords, ngrid_axis=int(ngrid_axis, i32))
     if (.not. err%is_ok()) then
-      deallocate(fld, part); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(fld, part); rc = fail_rc(err); return
     end if
 
     call handle_register(c_loc(part), HANDLE_KIND_PARTITION, partition_dtor, out_handle, err)
     if (.not. err%is_ok()) then
-      deallocate(fld, part); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(fld, part); rc = fail_rc(err); return
     end if
     rc = LIBRSBINT_OK
   end function create_electronic_partition
@@ -786,9 +944,7 @@ contains
     case default
       out_handle = 0_c_int64_t
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unsupported scalar field kind for partition")
-      call record_error(err)
-      rc = int(err%code, c_int32_t)
-      return
+      rc = fail_rc(err); return
     end select
     rc = create_electronic_partition(pk, fk, sys_handle, basis_handle, &
                                      state_handle, bbox_min, bbox_max, ngrid_axis, out_handle)
@@ -816,7 +972,7 @@ contains
     allocate(part, stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate implicit partition")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
     c2_val  = 0.0_dp
@@ -837,12 +993,12 @@ contains
                                  neck_radius=real(neck_radius, dp), &
                                  basin_id=int(basin_id, i64))
     if (.not. err%is_ok()) then
-      deallocate(part); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(part); rc = fail_rc(err); return
     end if
 
     call handle_register(c_loc(part), HANDLE_KIND_PARTITION, partition_dtor, out_handle, err)
     if (.not. err%is_ok()) then
-      deallocate(part); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(part); rc = fail_rc(err); return
     end if
     rc = LIBRSBINT_OK
   end function librsbint_create_partition_implicit
@@ -862,9 +1018,9 @@ contains
     call clear_last_error()
     out_handle = 0_c_int64_t
     call handle_lookup(int(part1_handle, i64), HANDLE_KIND_PARTITION, p1, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call handle_lookup(int(part2_handle, i64), HANDLE_KIND_PARTITION, p2, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     call c_f_pointer(p1, part1)
     call c_f_pointer(p2, part2)
@@ -872,17 +1028,17 @@ contains
     allocate(part, stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate boolean partition")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
     call partition_make_boolean(int(bool_op, i32), part1, part2, part, err)
     if (.not. err%is_ok()) then
-      deallocate(part); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(part); rc = fail_rc(err); return
     end if
 
     call handle_register(c_loc(part), HANDLE_KIND_PARTITION, partition_dtor, out_handle, err)
     if (.not. err%is_ok()) then
-      deallocate(part); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(part); rc = fail_rc(err); return
     end if
     rc = LIBRSBINT_OK
   end function librsbint_create_partition_boolean
@@ -898,7 +1054,7 @@ contains
     call clear_last_error()
     nbasins = 0_c_int32_t
     call handle_lookup(int(part_handle, i64), HANDLE_KIND_PARTITION, ptr, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call c_f_pointer(ptr, part)
     nbasins = int(part%nbasins, c_int32_t)
     rc = LIBRSBINT_OK
@@ -917,8 +1073,12 @@ contains
     integer(i32) :: k, ncopy
 
     call clear_last_error()
+    if (max_basins < 0_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "max_basins must be non-negative")
+      rc = fail_rc(err); return
+    end if
     call handle_lookup(int(part_handle, i64), HANDLE_KIND_PARTITION, ptr, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call c_f_pointer(ptr, part)
     ncopy = min(part%nbasins, int(max_basins, i32))
     do k = 1_i32, ncopy
@@ -945,28 +1105,25 @@ contains
 
     call clear_last_error()
     if (npts <= 0_c_int32_t) then; rc = LIBRSBINT_OK; return; end if
+    if (.not. c_associated(pts_bohr) .or. .not. c_associated(basin_ids) .or. &
+        .not. c_associated(confidences) .or. .not. c_associated(statuses)) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "NULL buffer passed to librsbint_classify_points")
+      rc = fail_rc(err); return
+    end if
     call handle_lookup(int(part_handle, i64), HANDLE_KIND_PARTITION, ptr, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call c_f_pointer(ptr, part)
-    call c_f_pointer(pts_bohr, pts, [3, int(npts)])
-    call c_f_pointer(basin_ids, bids, [int(npts)])
+    call c_f_pointer(pts_bohr,    pts,  [3, int(npts)])
+    call c_f_pointer(basin_ids,   bids, [int(npts)])
     call c_f_pointer(confidences, conf, [int(npts)])
-    call c_f_pointer(statuses, sts, [int(npts)])
+    call c_f_pointer(statuses,    sts,  [int(npts)])
 
     call classify_points_batch(part, pts, bids, conf, sts, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     rc = LIBRSBINT_OK
   end function librsbint_classify_points
 
-  subroutine quadrature_dtor(ptr)
-    type(c_ptr), intent(inout) :: ptr
-    type(quadrature_t), pointer :: q
-    if (c_associated(ptr)) then
-      call c_f_pointer(ptr, q)
-      deallocate(q)
-      ptr = c_null_ptr
-    end if
-  end subroutine quadrature_dtor
+  ! ---------------- Quadrature & 1e / 2e standalone ----------------
 
   integer(c_int32_t) function librsbint_build_quadrature_electronic(sys_handle, basis_handle, &
       state_handle, part_handle, atol, rtol, init_level, max_depth, max_points, rule_order, &
@@ -992,14 +1149,14 @@ contains
     call clear_last_error()
     out_quad_handle = 0_c_int64_t
 
-    call handle_lookup(int(sys_handle, i64), HANDLE_KIND_SYSTEM, sys_p, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, bas_p, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE, st_p, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(part_handle, i64), HANDLE_KIND_PARTITION, pt_p, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    call handle_lookup(int(sys_handle,   i64), HANDLE_KIND_SYSTEM,    sys_p, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,     bas_p, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,     st_p,  err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call handle_lookup(int(part_handle,  i64), HANDLE_KIND_PARTITION, pt_p,  err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     call c_f_pointer(sys_p, sys)
     call c_f_pointer(bas_p, bas)
@@ -1007,21 +1164,16 @@ contains
     call c_f_pointer(pt_p,  part)
 
     call field_make_electronic(FIELD_RHO, bas, st, rho_fld, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
-    call select_molecular_domain(sys%coords, bas%alpha_min, max(1.0e-8_dp, real(atol, dp) * 0.1_dp), bmin, bmax)
+    call select_molecular_domain(sys%coords, bas%alpha_min, &
+                                 max(1.0e-8_dp, real(atol, dp) * 0.1_dp), bmin, bmax)
 
-    allocate(quad, stat=istat)
+    allocate(quad, nuc_h(max(1_i32, bas%natom)), stat=istat)
     if (istat /= 0) then
+      if (associated(quad)) deallocate(quad)
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate quadrature_t")
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    allocate(nuc_h(max(1_i32, bas%natom)), stat=istat)
-    if (istat /= 0) then
-      deallocate(quad)
-      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate nuclear target spacing array")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
     if (bas%natom > 0_i32) call basis_atom_nuclear_h_targets(bas, nuc_h(1:bas%natom))
 
@@ -1033,12 +1185,12 @@ contains
                                    max_points=int(max_points, i64), rule_order=int(rule_order, i32))
     deallocate(nuc_h)
     if (.not. err%is_ok()) then
-      deallocate(quad); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(quad); rc = fail_rc(err); return
     end if
 
     call handle_register(c_loc(quad), HANDLE_KIND_QUADRATURE, quadrature_dtor, out_quad_handle, err)
     if (.not. err%is_ok()) then
-      deallocate(quad); call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(quad); rc = fail_rc(err); return
     end if
     rc = LIBRSBINT_OK
   end function librsbint_build_quadrature_electronic
@@ -1056,7 +1208,7 @@ contains
 
     call clear_last_error()
     call handle_lookup(int(quad_handle, i64), HANDLE_KIND_QUADRATURE, ptr, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call c_f_pointer(ptr, q)
     nq               = int(q%nq, c_int64_t)
     ncells           = int(q%ncells, c_int32_t)
@@ -1079,7 +1231,6 @@ contains
     real(c_double),     intent(out) :: v_en(*), dipoles(*)
     real(c_double),     intent(out) :: unassigned_electrons, tail_electrons
 
-    type(c_ptr) :: qp, pp, sp, bp, stp
     type(quadrature_t),       pointer :: q
     type(partition_t),        pointer :: part
     type(system_t),           pointer :: sys
@@ -1090,44 +1241,34 @@ contains
     integer(i32) :: nb, b, k
 
     call clear_last_error()
-    out_nbasins = 0_c_int32_t
+    out_nbasins          = 0_c_int32_t
     unassigned_electrons = 0.0_c_double
     tail_electrons       = 0.0_c_double
+    if (max_basins <= 0_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "max_basins must be positive")
+      rc = fail_rc(err); return
+    end if
 
-    call handle_lookup(int(quad_handle,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(part_handle,  i64), HANDLE_KIND_PARTITION,  pp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(sys_handle,   i64), HANDLE_KIND_SYSTEM,     sp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,      bp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,      stp, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-
-    call c_f_pointer(qp,  q)
-    call c_f_pointer(pp,  part)
-    call c_f_pointer(sp,  sys)
-    call c_f_pointer(bp,  bas)
-    call c_f_pointer(stp, st)
+    call lookup_iqa_handles(quad_handle, part_handle, sys_handle, basis_handle, state_handle, &
+                            q, part, sys, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     call integrate_one_electron(q, part, bas, st, sys%natom, sys%nuclear_charges, sys%coords, &
-                                res, err, duffy_order=int(duffy_order, i32))
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+                                res, err, duffy_order=int(duffy_order, i32), mpi_ctx=global_mpi_ctx)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     out_nbasins = int(res%nbasins, c_int32_t)
     nb = min(res%nbasins, int(max_basins, i32))
     do b = 1_i32, nb
-      basin_ids(b)   = int(res%basin_ids(b), c_int64_t)
-      pop_alpha(b)   = real(res%pop_alpha(b), c_double)
-      pop_beta(b)    = real(res%pop_beta(b), c_double)
-      kinetic_tau(b) = real(res%kinetic_tau(b), c_double)
-      kinetic_lap(b) = real(res%kinetic_lap(b), c_double)
+      basin_ids(b)         = int(res%basin_ids(b), c_int64_t)
+      pop_alpha(b)         = real(res%pop_alpha(b), c_double)
+      pop_beta(b)          = real(res%pop_beta(b), c_double)
+      kinetic_tau(b)       = real(res%kinetic_tau(b), c_double)
+      kinetic_lap(b)       = real(res%kinetic_lap(b), c_double)
       dipoles(3*(b-1) + 1) = real(res%dipoles(1, b), c_double)
       dipoles(3*(b-1) + 2) = real(res%dipoles(2, b), c_double)
       dipoles(3*(b-1) + 3) = real(res%dipoles(3, b), c_double)
       do k = 1_i32, sys%natom
-        ! C-contiguous (nb, natom) layout: row b-1, col k-1
         v_en((b - 1_i32) * sys%natom + k) = real(res%v_en(b, k), c_double)
       end do
     end do
@@ -1146,92 +1287,8 @@ contains
     integer(c_int64_t), intent(out) :: basin_ids(*)
     real(c_double),     intent(out) :: j_matrix(*), out_e_hartree
 
-    type(c_ptr) :: qp, bp, stp
-    type(quadrature_t),       pointer :: q
-    type(gaussian_basis_t),   pointer :: bas
-    type(electronic_state_t), pointer :: st
-    type(error_t) :: err
-    real(dp), allocatable :: rho_a(:), rho_b(:), rho_tot(:), j_loc(:,:)
-    integer(i64), allocatable :: uniq_ids(:)
-    integer(i32) :: nb, a, b, k, cap, i, j
-    integer(i64) :: iq, q0, q1, bid, tmp
-    integer(i64), parameter :: CHUNK = 2048_i64
-    logical :: found
-
-    call clear_last_error()
-    out_nbasins   = 0_c_int32_t
-    out_e_hartree = 0.0_c_double
-
-    call handle_lookup(int(quad_handle,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,      bp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,      stp, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-
-    call c_f_pointer(qp,  q)
-    call c_f_pointer(bp,  bas)
-    call c_f_pointer(stp, st)
-
-    ! Collect unique sorted positive basin IDs
-    cap = max(16_i32, int(max_basins, i32))
-    allocate(uniq_ids(cap))
-    nb = 0_i32
-    do iq = 1_i64, q%nq
-      bid = q%basin_id(iq)
-      if (q%status(iq) /= CLASS_OK .or. bid <= 0_i64) cycle
-      found = .false.
-      do k = 1_i32, nb
-        if (uniq_ids(k) == bid) then; found = .true.; exit; end if
-      end do
-      if (.not. found) then
-        if (nb < cap) then
-          nb = nb + 1_i32
-          uniq_ids(nb) = bid
-        end if
-      end if
-    end do
-    do i = 1_i32, nb - 1_i32
-      do j = i + 1_i32, nb
-        if (uniq_ids(j) < uniq_ids(i)) then
-          tmp = uniq_ids(i); uniq_ids(i) = uniq_ids(j); uniq_ids(j) = tmp
-        end if
-      end do
-    end do
-
-    out_nbasins = int(nb, c_int32_t)
-    if (nb == 0_i32 .or. q%nq == 0_i64) then
-      deallocate(uniq_ids)
-      rc = LIBRSBINT_OK
-      return
-    end if
-
-    allocate(rho_tot(q%nq), rho_a(min(CHUNK, q%nq)), rho_b(min(CHUNK, q%nq)), j_loc(nb, nb))
-    q0 = 1_i64
-    do while (q0 <= q%nq)
-      q1 = min(q%nq, q0 + CHUNK - 1_i64)
-      call eval_density_batch(bas, st, q%x(:, q0:q1), rho_a(1:q1-q0+1), rho_b(1:q1-q0+1))
-      rho_tot(q0:q1) = rho_a(1:q1-q0+1) + rho_b(1:q1-q0+1)
-      q0 = q1 + 1_i64
-    end do
-
-    call compute_direct_coulomb_matrix(q, rho_tot, rho_tot, uniq_ids(1:nb), nb, j_loc, err)
-    deallocate(rho_tot, rho_a, rho_b)
-    if (.not. err%is_ok()) then
-      deallocate(uniq_ids, j_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    do a = 1_i32, min(nb, int(max_basins, i32))
-      basin_ids(a) = int(uniq_ids(a), c_int64_t)
-      do b = 1_i32, min(nb, int(max_basins, i32))
-        j_matrix((a - 1_i32) * int(max_basins, i32) + b) = real(j_loc(a, b), c_double)
-      end do
-    end do
-    out_e_hartree = real(0.5_dp * sum(j_loc), c_double)
-
-    deallocate(uniq_ids, j_loc)
-    rc = LIBRSBINT_OK
+    rc = c_coulomb_matrix(quad_handle, basis_handle, state_handle, 0_c_int32_t, 0.0_c_double, &
+                          max_basins, out_nbasins, basin_ids, j_matrix, out_e_hartree)
   end function c_direct_coulomb
 
   integer(c_int32_t) function c_coulomb_matrix(quad_handle, basis_handle, state_handle, &
@@ -1244,55 +1301,26 @@ contains
     integer(c_int64_t), intent(out) :: basin_ids(*)
     real(c_double),     intent(out) :: j_matrix(*), out_e_hartree
 
-    type(c_ptr) :: qp, bp, stp
     type(quadrature_t),       pointer :: q
     type(gaussian_basis_t),   pointer :: bas
     type(electronic_state_t), pointer :: st
     type(error_t) :: err
     real(dp), allocatable :: rho_tot(:), j_loc(:,:)
     integer(i64), allocatable :: uniq_ids(:)
-    integer(i32) :: nb, a, b, k, cap, i, j
-    integer(i64) :: iq, bid, tmp
-    logical :: found
+    integer(i32) :: nb, ncopy, a, b
 
     call clear_last_error()
     out_nbasins   = 0_c_int32_t
     out_e_hartree = 0.0_c_double
+    if (max_basins <= 0_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "max_basins must be positive")
+      rc = fail_rc(err); return
+    end if
 
-    call handle_lookup(int(quad_handle,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,      bp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,      stp, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    call lookup_qbs_handles(quad_handle, basis_handle, state_handle, q, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
-    call c_f_pointer(qp,  q)
-    call c_f_pointer(bp,  bas)
-    call c_f_pointer(stp, st)
-
-    cap = max(16_i32, int(max_basins, i32))
-    allocate(uniq_ids(cap))
-    nb = 0_i32
-    do iq = 1_i64, q%nq
-      bid = q%basin_id(iq)
-      if (q%status(iq) /= CLASS_OK .or. bid <= 0_i64) cycle
-      found = .false.
-      do k = 1_i32, nb
-        if (uniq_ids(k) == bid) then; found = .true.; exit; end if
-      end do
-      if (.not. found .and. nb < cap) then
-        nb = nb + 1_i32
-        uniq_ids(nb) = bid
-      end if
-    end do
-    do i = 1_i32, nb - 1_i32
-      do j = i + 1_i32, nb
-        if (uniq_ids(j) < uniq_ids(i)) then
-          tmp = uniq_ids(i); uniq_ids(i) = uniq_ids(j); uniq_ids(j) = tmp
-        end if
-      end do
-    end do
-
+    call collect_unique_basins(q, uniq_ids, nb)
     out_nbasins = int(nb, c_int32_t)
     if (nb == 0_i32 .or. q%nq == 0_i64) then
       deallocate(uniq_ids); rc = LIBRSBINT_OK; return
@@ -1314,13 +1342,13 @@ contains
     end if
     deallocate(rho_tot)
     if (.not. err%is_ok()) then
-      deallocate(uniq_ids, j_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(uniq_ids, j_loc); rc = fail_rc(err); return
     end if
 
-    do a = 1_i32, min(nb, int(max_basins, i32))
+    ncopy = min(nb, int(max_basins, i32))
+    do a = 1_i32, ncopy
       basin_ids(a) = int(uniq_ids(a), c_int64_t)
-      do b = 1_i32, min(nb, int(max_basins, i32))
+      do b = 1_i32, ncopy
         j_matrix((a - 1_i32) * int(max_basins, i32) + b) = real(j_loc(a, b), c_double)
       end do
     end do
@@ -1329,99 +1357,6 @@ contains
     deallocate(uniq_ids, j_loc)
     rc = LIBRSBINT_OK
   end function c_coulomb_matrix
-
-  integer(c_int32_t) function c_state_set_mos(state_handle, nmo, mo_ca_ptr, mo_oa_ptr, &
-      mo_cb_ptr, mo_ob_ptr, tol_ortho) bind(C, name="librsbint_state_set_mos") result(rc)
-    integer(c_int64_t), value, intent(in) :: state_handle
-    integer(c_int32_t), value, intent(in) :: nmo
-    type(c_ptr), value, intent(in) :: mo_ca_ptr, mo_oa_ptr, mo_cb_ptr, mo_ob_ptr
-    real(c_double), value, intent(in) :: tol_ortho
-
-    type(c_ptr) :: stp
-    type(electronic_state_t), pointer :: st
-    real(c_double), pointer :: ca_raw(:), oa_raw(:), cb_raw(:), ob_raw(:)
-    real(dp), allocatable :: ca(:,:), cb(:,:), sc(:,:), ctsc(:,:)
-    real(dp) :: err_o, tol
-    integer(i32) :: nao, i, j, istat
-    type(error_t) :: err
-
-    call clear_last_error()
-    if (nmo <= 0_c_int32_t .or. .not. c_associated(mo_ca_ptr) .or. .not. c_associated(mo_oa_ptr)) then
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid arguments to librsbint_state_set_mos")
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE, stp, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call c_f_pointer(stp, st)
-
-    nao = st%nao
-    call c_f_pointer(mo_ca_ptr, ca_raw, [int(nao) * int(nmo)])
-    call c_f_pointer(mo_oa_ptr, oa_raw, [int(nmo)])
-
-    allocate(ca(nao, nmo), cb(nao, nmo), sc(nao, nmo), ctsc(nmo, nmo), stat=istat)
-    if (istat /= 0) then
-      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate MO workspace")
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    ! C-order (nao, nmo): element (i, j) is at (i - 1) * nmo + j
-    do i = 1_i32, nao
-      do j = 1_i32, nmo
-        ca(i, j) = real(ca_raw((i - 1_i32) * int(nmo, i32) + j), dp)
-      end do
-    end do
-
-    tol = max(1.0e-12_dp, real(tol_ortho, dp))
-    sc   = matmul(st%overlap, ca)
-    ctsc = matmul(transpose(ca), sc)
-    err_o = 0.0_dp
-    do j = 1_i32, nmo
-      do i = 1_i32, nmo
-        if (i == j) then
-          err_o = max(err_o, abs(ctsc(i, j) - 1.0_dp))
-        else
-          err_o = max(err_o, abs(ctsc(i, j)))
-        end if
-      end do
-    end do
-    if (err_o > tol) then
-      deallocate(ca, cb, sc, ctsc)
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "MO alpha orthonormality C^T S C = I check failed")
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    if (allocated(st%mo_coeff_alpha)) deallocate(st%mo_coeff_alpha)
-    if (allocated(st%mo_occ_alpha))   deallocate(st%mo_occ_alpha)
-    if (allocated(st%mo_coeff_beta))  deallocate(st%mo_coeff_beta)
-    if (allocated(st%mo_occ_beta))    deallocate(st%mo_occ_beta)
-
-    st%nmo    = int(nmo, i32)
-    st%has_mo = .true.
-    allocate(st%mo_coeff_alpha(nao, nmo), st%mo_occ_alpha(nmo), &
-             st%mo_coeff_beta(nao, nmo),  st%mo_occ_beta(nmo))
-    st%mo_coeff_alpha = ca
-    st%mo_occ_alpha   = real(oa_raw(1:nmo), dp)
-
-    if (c_associated(mo_cb_ptr) .and. c_associated(mo_ob_ptr)) then
-      call c_f_pointer(mo_cb_ptr, cb_raw, [int(nao) * int(nmo)])
-      call c_f_pointer(mo_ob_ptr, ob_raw, [int(nmo)])
-      do i = 1_i32, nao
-        do j = 1_i32, nmo
-          cb(i, j) = real(cb_raw((i - 1_i32) * int(nmo, i32) + j), dp)
-        end do
-      end do
-      st%mo_coeff_beta = cb
-      st%mo_occ_beta   = real(ob_raw(1:nmo), dp)
-    else
-      st%mo_coeff_beta = ca
-      st%mo_occ_beta   = st%mo_occ_alpha
-    end if
-
-    call state_cache_occ_mos(st)
-
-    deallocate(ca, cb, sc, ctsc)
-    rc = LIBRSBINT_OK
-  end function c_state_set_mos
 
   integer(c_int32_t) function c_hf_exchange(quad_handle, basis_handle, state_handle, &
       backend, eps_fmm, max_basins, out_nbasins, basin_ids, x_matrix, loc_idx, &
@@ -1433,54 +1368,26 @@ contains
     integer(c_int64_t), intent(out) :: basin_ids(*)
     real(c_double),     intent(out) :: x_matrix(*), loc_idx(*), deloc_matrix(*), out_e_exchange
 
-    type(c_ptr) :: qp, bp, stp
     type(quadrature_t),       pointer :: q
     type(gaussian_basis_t),   pointer :: bas
     type(electronic_state_t), pointer :: st
     type(error_t) :: err
     real(dp), allocatable :: x_loc(:,:), loc_loc(:), deloc_loc(:,:)
     integer(i64), allocatable :: uniq_ids(:)
-    integer(i32) :: nb, a, b, k, cap, i, j
-    integer(i64) :: iq, bid, tmp
-    logical :: found
+    integer(i32) :: nb, ncopy, a, b
 
     call clear_last_error()
     out_nbasins    = 0_c_int32_t
     out_e_exchange = 0.0_c_double
+    if (max_basins <= 0_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "max_basins must be positive")
+      rc = fail_rc(err); return
+    end if
 
-    call handle_lookup(int(quad_handle,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,      bp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,      stp, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    call lookup_qbs_handles(quad_handle, basis_handle, state_handle, q, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
-    call c_f_pointer(qp,  q)
-    call c_f_pointer(bp,  bas)
-    call c_f_pointer(stp, st)
-
-    cap = max(16_i32, int(max_basins, i32))
-    allocate(uniq_ids(cap))
-    nb = 0_i32
-    do iq = 1_i64, q%nq
-      bid = q%basin_id(iq)
-      if (q%status(iq) /= CLASS_OK .or. bid <= 0_i64) cycle
-      found = .false.
-      do k = 1_i32, nb
-        if (uniq_ids(k) == bid) then; found = .true.; exit; end if
-      end do
-      if (.not. found .and. nb < cap) then
-        nb = nb + 1_i32; uniq_ids(nb) = bid
-      end if
-    end do
-    do i = 1_i32, nb - 1_i32
-      do j = i + 1_i32, nb
-        if (uniq_ids(j) < uniq_ids(i)) then
-          tmp = uniq_ids(i); uniq_ids(i) = uniq_ids(j); uniq_ids(j) = tmp
-        end if
-      end do
-    end do
-
+    call collect_unique_basins(q, uniq_ids, nb)
     out_nbasins = int(nb, c_int32_t)
     if (nb == 0_i32 .or. q%nq == 0_i64) then
       deallocate(uniq_ids); rc = LIBRSBINT_OK; return
@@ -1496,14 +1403,14 @@ contains
                                     mpi_ctx=global_mpi_ctx, &
                                     loc_idx_out=loc_loc, deloc_mat_out=deloc_loc)
     if (.not. err%is_ok()) then
-      deallocate(uniq_ids, x_loc, loc_loc, deloc_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(uniq_ids, x_loc, loc_loc, deloc_loc); rc = fail_rc(err); return
     end if
 
-    do a = 1_i32, min(nb, int(max_basins, i32))
+    ncopy = min(nb, int(max_basins, i32))
+    do a = 1_i32, ncopy
       basin_ids(a) = int(uniq_ids(a), c_int64_t)
       loc_idx(a)   = real(loc_loc(a), c_double)
-      do b = 1_i32, min(nb, int(max_basins, i32))
+      do b = 1_i32, ncopy
         x_matrix((a - 1_i32) * int(max_basins, i32) + b)     = real(x_loc(a, b), c_double)
         deloc_matrix((a - 1_i32) * int(max_basins, i32) + b) = real(deloc_loc(a, b), c_double)
       end do
@@ -1513,6 +1420,144 @@ contains
     deallocate(uniq_ids, x_loc, loc_loc, deloc_loc)
     rc = LIBRSBINT_OK
   end function c_hf_exchange
+
+  integer(c_int32_t) function c_basin_overlaps(quad_handle, basis_handle, state_handle, &
+      rho_vol_cut, max_basins, out_nbasins, basin_ids, loc_idx, deloc_matrix, volumes) &
+      bind(C, name="librsbint_basin_overlaps") result(rc)
+    integer(c_int64_t), value, intent(in) :: quad_handle, basis_handle, state_handle
+    real(c_double),     value, intent(in) :: rho_vol_cut
+    integer(c_int32_t), value, intent(in) :: max_basins
+    integer(c_int32_t), intent(out) :: out_nbasins
+    integer(c_int64_t), intent(out) :: basin_ids(*)
+    real(c_double),     intent(out) :: loc_idx(*), deloc_matrix(*), volumes(*)
+
+    type(quadrature_t),       pointer :: q
+    type(gaussian_basis_t),   pointer :: bas
+    type(electronic_state_t), pointer :: st
+    type(error_t) :: err
+    integer(i64), allocatable :: uniq_ids(:)
+    real(dp),     allocatable :: loc_loc(:), deloc_loc(:,:), vol_loc(:), rho_tot(:)
+    integer(i32) :: nb, ncopy, a, b, slot
+    integer(i64) :: iq
+    real(dp) :: rcut
+
+    call clear_last_error()
+    out_nbasins = 0_c_int32_t
+    rcut = real(rho_vol_cut, dp)
+    if (max_basins <= 0_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "max_basins must be positive")
+      rc = fail_rc(err); return
+    end if
+
+    call lookup_qbs_handles(quad_handle, basis_handle, state_handle, q, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+
+    call collect_unique_basins(q, uniq_ids, nb)
+    out_nbasins = int(nb, c_int32_t)
+    if (nb == 0_i32 .or. q%nq == 0_i64) then
+      deallocate(uniq_ids); rc = LIBRSBINT_OK; return
+    end if
+
+    allocate(loc_loc(nb), deloc_loc(nb, nb), vol_loc(nb))
+    loc_loc = 0.0_dp; deloc_loc = 0.0_dp; vol_loc = 0.0_dp
+
+    if (st%has_mo) then
+      call compute_basin_overlaps_and_deloc(q, bas, st, uniq_ids(1:nb), nb, loc_loc, deloc_loc, err)
+      if (.not. err%is_ok()) then
+        deallocate(uniq_ids, loc_loc, deloc_loc, vol_loc); rc = fail_rc(err); return
+      end if
+    end if
+
+    if (rcut > 0.0_dp) then
+      allocate(rho_tot(q%nq))
+      call eval_rho_tot_omp(q, bas, st, rho_tot)
+      do iq = 1_i64, q%nq
+        if (q%status(iq) == CLASS_OK .and. q%basin_id(iq) > 0_i64 .and. rho_tot(iq) >= rcut) then
+          slot = find_basin_slot(nb, uniq_ids, q%basin_id(iq))
+          if (slot > 0_i32) vol_loc(slot) = vol_loc(slot) + q%w(iq)
+        end if
+      end do
+      deallocate(rho_tot)
+    else
+      do iq = 1_i64, q%nq
+        if (q%status(iq) == CLASS_OK .and. q%basin_id(iq) > 0_i64) then
+          slot = find_basin_slot(nb, uniq_ids, q%basin_id(iq))
+          if (slot > 0_i32) vol_loc(slot) = vol_loc(slot) + q%w(iq)
+        end if
+      end do
+    end if
+
+    ncopy = min(nb, int(max_basins, i32))
+    do a = 1_i32, ncopy
+      basin_ids(a) = int(uniq_ids(a), c_int64_t)
+      loc_idx(a)   = real(loc_loc(a), c_double)
+      volumes(a)   = real(vol_loc(a), c_double)
+      do b = 1_i32, ncopy
+        deloc_matrix((a - 1_i32) * int(max_basins, i32) + b) = real(deloc_loc(a, b), c_double)
+      end do
+    end do
+
+    deallocate(uniq_ids, loc_loc, deloc_loc, vol_loc)
+    rc = LIBRSBINT_OK
+  end function c_basin_overlaps
+
+  ! ---------------- IQA drivers (HF, DFT, RDM2/CAS) ----------------
+
+  subroutine copy_common_iqa_outputs(sys, iqa, nb, max_basins, elapsed_s, rss_mb, &
+      out_all_nuclei_assigned, basin_ids, nucleus_to_basin, pop_alpha, pop_beta, &
+      kinetic_tau, kinetic_lap, v_en, v_nn, j_matrix, e_self, v_cl, v_xc, e_inter, scalars_out)
+    type(system_t),      intent(in)  :: sys
+    type(iqa_results_t), intent(in)  :: iqa
+    integer(i32),        intent(in)  :: nb, max_basins
+    real(dp),            intent(in)  :: elapsed_s, rss_mb
+    integer(c_int32_t),  intent(out) :: out_all_nuclei_assigned
+    integer(c_int64_t),  intent(out) :: basin_ids(*)
+    integer(c_int32_t),  intent(out) :: nucleus_to_basin(*)
+    real(c_double),      intent(out) :: pop_alpha(*), pop_beta(*), kinetic_tau(*), kinetic_lap(*)
+    real(c_double),      intent(out) :: v_en(*), v_nn(*), j_matrix(*)
+    real(c_double),      intent(out) :: e_self(*), v_cl(*), v_xc(*), e_inter(*), scalars_out(*)
+    integer(i32) :: ncopy, a, b, k, l
+
+    out_all_nuclei_assigned = merge(1_c_int32_t, 0_c_int32_t, iqa%all_nuclei_assigned)
+    do k = 1_i32, sys%natom
+      nucleus_to_basin(k) = int(iqa%nucleus_to_basin(k), c_int32_t)
+      do l = 1_i32, sys%natom
+        v_nn((k - 1_i32) * sys%natom + l) = real(iqa%v_nn(k, l), c_double)
+      end do
+    end do
+
+    ncopy = min(nb, max_basins)
+    do a = 1_i32, ncopy
+      basin_ids(a)   = int(iqa%basin_ids(a), c_int64_t)
+      pop_alpha(a)   = real(iqa%pop_alpha(a), c_double)
+      pop_beta(a)    = real(iqa%pop_beta(a), c_double)
+      kinetic_tau(a) = real(iqa%kinetic_tau(a), c_double)
+      kinetic_lap(a) = real(iqa%kinetic_lap(a), c_double)
+      e_self(a)      = real(iqa%e_self(a), c_double)
+      do k = 1_i32, sys%natom
+        v_en((a - 1_i32) * sys%natom + k) = real(iqa%v_en(a, k), c_double)
+      end do
+      do b = 1_i32, ncopy
+        j_matrix((a - 1_i32) * max_basins + b) = real(iqa%j_matrix(a, b), c_double)
+        v_cl((a - 1_i32) * max_basins + b)     = real(iqa%v_cl(a, b), c_double)
+        v_xc((a - 1_i32) * max_basins + b)     = real(iqa%v_xc(a, b), c_double)
+        e_inter((a - 1_i32) * max_basins + b)  = real(iqa%e_inter(a, b), c_double)
+      end do
+    end do
+
+    scalars_out(1)  = real(iqa%total_kinetic_tau,    c_double)
+    scalars_out(2)  = real(iqa%total_v_en,           c_double)
+    scalars_out(3)  = real(iqa%total_e_hartree,      c_double)
+    scalars_out(4)  = real(iqa%total_e_exchange,     c_double)
+    scalars_out(5)  = real(iqa%total_v_nn,           c_double)
+    scalars_out(6)  = real(iqa%total_e_components,   c_double)
+    scalars_out(7)  = real(iqa%total_e_assembled,    c_double)
+    scalars_out(8)  = real(iqa%assembly_residual,    c_double)
+    scalars_out(9)  = real(iqa%unassigned_electrons, c_double)
+    scalars_out(10) = real(iqa%tail_electrons,       c_double)
+    scalars_out(11) = real(elapsed_s,                c_double)
+    scalars_out(12) = real(rss_mb,                   c_double)
+  end subroutine copy_common_iqa_outputs
 
   integer(c_int32_t) function c_run_hf_iqa(quad_handle, part_handle, sys_handle, &
       basis_handle, state_handle, backend, eps_fmm, duffy_order, nuclear_policy, &
@@ -1531,7 +1576,6 @@ contains
     real(c_double),     intent(out) :: loc_idx(*), deloc_matrix(*), e_self(*)
     real(c_double),     intent(out) :: v_cl(*), v_xc(*), e_inter(*), scalars_out(12)
 
-    type(c_ptr) :: qp, pp, sp, bp, stp
     type(quadrature_t),       pointer :: q
     type(partition_t),        pointer :: part
     type(system_t),           pointer :: sys
@@ -1543,45 +1587,34 @@ contains
     type(error_t) :: err
     real(dp), allocatable :: j_loc(:,:), x_loc(:,:), loc_loc(:), deloc_loc(:,:)
     integer(i32), allocatable :: slot_map(:)
-    real(dp) :: t0, t1, t1e0
-    integer(i32) :: nb, ncopy, a, b, k, l
+    real(dp) :: t0, t1, t1e0, rss
+    integer(i32) :: nb, ncopy, a, b
 
     call clear_last_error()
     out_nbasins = 0_c_int32_t
     out_all_nuclei_assigned = 0_c_int32_t
     scalars_out = 0.0_c_double
     t0 = wall_time_sec()
+    if (max_basins <= 0_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "max_basins must be positive")
+      rc = fail_rc(err); return
+    end if
 
-    call handle_lookup(int(quad_handle,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(part_handle,  i64), HANDLE_KIND_PARTITION,  pp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(sys_handle,   i64), HANDLE_KIND_SYSTEM,     sp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,      bp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,      stp, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    call lookup_iqa_handles(quad_handle, part_handle, sys_handle, basis_handle, state_handle, &
+                            q, part, sys, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
-    call c_f_pointer(qp,  q)
-    call c_f_pointer(pp,  part)
-    call c_f_pointer(sp,  sys)
-    call c_f_pointer(bp,  bas)
-    call c_f_pointer(stp, st)
-
-    ! 1. One-electron observables + nuclear Duffy + tail audit
     t1e0 = wall_time_sec()
     call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err)
     perf%t_1e = wall_time_sec() - t1e0
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     nb = res1e%nbasins
     out_nbasins = int(nb, c_int32_t)
     if (nb == 0_i32) then; rc = LIBRSBINT_OK; return; end if
 
-    call build_point_slot_map(q, res1e%basin_ids(1:nb), nb, slot_map)
+    call build_point_slot_map_grouped(q, res1e%basin_ids(1:nb), nb, slot_map)
 
-    ! 2. Two-electron classical Coulomb + exact HF exchange + delocalization
     allocate(j_loc(nb, nb), x_loc(nb, nb), loc_loc(nb), deloc_loc(nb, nb))
     call compute_hf_two_electron(q, bas, st, res1e%basin_ids(1:nb), nb, &
                                  j_loc, x_loc, loc_loc, deloc_loc, err, &
@@ -1593,11 +1626,9 @@ contains
                                  slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx)
     deallocate(slot_map)
     if (.not. err%is_ok()) then
-      deallocate(j_loc, x_loc, loc_loc, deloc_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      deallocate(j_loc, x_loc, loc_loc, deloc_loc); rc = fail_rc(err); return
     end if
 
-    ! 3. Full IQA assembly
     if (has_basin_groups) then
       call assemble_hf_iqa(res1e, part, sys%natom, sys%nuclear_charges, sys%coords, &
                            j_loc, x_loc, loc_loc, deloc_loc, int(nuclear_policy, i32), iqa, err, &
@@ -1608,55 +1639,27 @@ contains
                            j_loc, x_loc, loc_loc, deloc_loc, int(nuclear_policy, i32), iqa, err)
     end if
     deallocate(j_loc, x_loc, loc_loc, deloc_loc)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
-    t1 = wall_time_sec()
+    t1  = wall_time_sec()
+    rss = peak_rss_mb()
     perf%t_total     = t1 - t0
-    perf%peak_rss_mb = peak_rss_mb()
+    perf%peak_rss_mb = rss
     last_perf        = perf
-    out_all_nuclei_assigned = merge(1_c_int32_t, 0_c_int32_t, iqa%all_nuclei_assigned)
 
-    do k = 1_i32, sys%natom
-      nucleus_to_basin(k) = int(iqa%nucleus_to_basin(k), c_int32_t)
-      do l = 1_i32, sys%natom
-        v_nn((k - 1_i32) * sys%natom + l) = real(iqa%v_nn(k, l), c_double)
-      end do
-    end do
+    call copy_common_iqa_outputs(sys, iqa, nb, int(max_basins, i32), t1 - t0, rss, &
+                                 out_all_nuclei_assigned, basin_ids, nucleus_to_basin, &
+                                 pop_alpha, pop_beta, kinetic_tau, kinetic_lap, v_en, v_nn, &
+                                 j_matrix, e_self, v_cl, v_xc, e_inter, scalars_out)
 
     ncopy = min(nb, int(max_basins, i32))
     do a = 1_i32, ncopy
-      basin_ids(a)   = int(iqa%basin_ids(a), c_int64_t)
-      pop_alpha(a)   = real(iqa%pop_alpha(a), c_double)
-      pop_beta(a)    = real(iqa%pop_beta(a), c_double)
-      kinetic_tau(a) = real(iqa%kinetic_tau(a), c_double)
-      kinetic_lap(a) = real(iqa%kinetic_lap(a), c_double)
-      loc_idx(a)     = real(iqa%loc_idx(a), c_double)
-      e_self(a)      = real(iqa%e_self(a), c_double)
-      do k = 1_i32, sys%natom
-        v_en((a - 1_i32) * sys%natom + k) = real(iqa%v_en(a, k), c_double)
-      end do
+      loc_idx(a) = real(iqa%loc_idx(a), c_double)
       do b = 1_i32, ncopy
-        j_matrix((a - 1_i32) * int(max_basins, i32) + b)     = real(iqa%j_matrix(a, b), c_double)
         x_matrix((a - 1_i32) * int(max_basins, i32) + b)     = real(iqa%x_matrix(a, b), c_double)
         deloc_matrix((a - 1_i32) * int(max_basins, i32) + b) = real(iqa%deloc_matrix(a, b), c_double)
-        v_cl((a - 1_i32) * int(max_basins, i32) + b)         = real(iqa%v_cl(a, b), c_double)
-        v_xc((a - 1_i32) * int(max_basins, i32) + b)         = real(iqa%v_xc(a, b), c_double)
-        e_inter((a - 1_i32) * int(max_basins, i32) + b)      = real(iqa%e_inter(a, b), c_double)
       end do
     end do
-
-    scalars_out(1)  = real(iqa%total_kinetic_tau,    c_double)
-    scalars_out(2)  = real(iqa%total_v_en,           c_double)
-    scalars_out(3)  = real(iqa%total_e_hartree,      c_double)
-    scalars_out(4)  = real(iqa%total_e_exchange,     c_double)
-    scalars_out(5)  = real(iqa%total_v_nn,           c_double)
-    scalars_out(6)  = real(iqa%total_e_components,   c_double)
-    scalars_out(7)  = real(iqa%total_e_assembled,    c_double)
-    scalars_out(8)  = real(iqa%assembly_residual,    c_double)
-    scalars_out(9)  = real(iqa%unassigned_electrons, c_double)
-    scalars_out(10) = real(iqa%tail_electrons,       c_double)
-    scalars_out(11) = real(t1 - t0,                  c_double)
-    scalars_out(12) = real(peak_rss_mb(),            c_double)
     rc = LIBRSBINT_OK
   end function c_run_hf_iqa
 
@@ -1669,9 +1672,7 @@ contains
     call clear_last_error()
     call libxc_get_version(mj, mn, mc, err)
     major = int(mj, c_int32_t); minor = int(mn, c_int32_t); micro = int(mc, c_int32_t)
-    if (.not. err%is_ok()) then
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     rc = LIBRSBINT_OK
   end function c_libxc_version
 
@@ -1698,7 +1699,6 @@ contains
     real(c_double),     intent(out) :: exc_semi_basin(*), lambda_scale(*), vxc_intra(*)
     real(c_double),     intent(out) :: e_self(*), v_cl(*), v_xc(*), e_inter(*), scalars_out(16)
 
-    type(c_ptr) :: qp, pp, sp, bp, stp
     type(quadrature_t),       pointer :: q
     type(partition_t),        pointer :: part
     type(system_t),           pointer :: sys
@@ -1712,8 +1712,8 @@ contains
     type(error_t) :: err
     integer(i32), allocatable :: fids(:), slot_map(:)
     real(dp),     allocatable :: fwts(:), j_loc(:,:), x_loc(:,:), loc_loc(:), deloc_loc(:,:), exc_loc(:)
-    real(dp) :: exc_tot, t0, t1, t1e0, txc0
-    integer(i32) :: nb, ncopy, a, b, k, l
+    real(dp) :: exc_tot, t0, t1, t1e0, txc0, rss
+    integer(i32) :: nb, ncopy, a, b, k
     logical :: is_pol, allow_exp
 
     call clear_last_error()
@@ -1723,37 +1723,22 @@ contains
     scalars_out = 0.0_c_double
     t0 = wall_time_sec()
 
-    if (n_comp <= 0_c_int32_t) then
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "n_comp must be positive in librsbint_run_dft_iqa")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+    if (n_comp <= 0_c_int32_t .or. max_basins <= 0_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "n_comp and max_basins must be positive in librsbint_run_dft_iqa")
+      rc = fail_rc(err); return
     end if
 
-    call handle_lookup(int(quad_handle,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(part_handle,  i64), HANDLE_KIND_PARTITION,  pp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(sys_handle,   i64), HANDLE_KIND_SYSTEM,     sp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,      bp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,      stp, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    call lookup_iqa_handles(quad_handle, part_handle, sys_handle, basis_handle, state_handle, &
+                            q, part, sys, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
-    call c_f_pointer(qp,  q)
-    call c_f_pointer(pp,  part)
-    call c_f_pointer(sp,  sys)
-    call c_f_pointer(bp,  bas)
-    call c_f_pointer(stp, st)
-
-    ! 0. Fail fast on experimental non-QTAIM DFT-IQA before 1e/2e integration
     allow_exp = (allow_experimental_non_atomic /= 0_c_int32_t)
     if (part%kind /= PART_KIND_QTAIM .and. .not. allow_exp) then
       call err%set(LIBRSBINT_ERR_UNSUPPORTED, &
         "Francisco2016 DFT-IQA on non-QTAIM/ELF basins is experimental; pass allow_experimental_non_atomic=1")
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
-    ! 1. Initialize & validate Libxc composite functional (rejects CAM/VV10 early!)
     allocate(fids(n_comp), fwts(n_comp))
     do k = 1_i32, int(n_comp, i32)
       fids(k) = int(func_ids(k), i32)
@@ -1767,21 +1752,23 @@ contains
       call xc_functional_init(int(n_comp, i32), fids, fwts, is_pol, xc, err)
     end if
     deallocate(fids, fwts)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
-    ! 2. One-electron observables
     t1e0 = wall_time_sec()
     call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err)
     perf%t_1e = wall_time_sec() - t1e0
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then
+      call xc_functional_destroy(xc); rc = fail_rc(err); return
+    end if
 
     nb = res1e%nbasins
     out_nbasins = int(nb, c_int32_t)
-    if (nb == 0_i32) then; rc = LIBRSBINT_OK; return; end if
+    if (nb == 0_i32) then
+      call xc_functional_destroy(xc); rc = LIBRSBINT_OK; return
+    end if
 
-    call build_point_slot_map(q, res1e%basin_ids(1:nb), nb, slot_map)
+    call build_point_slot_map_grouped(q, res1e%basin_ids(1:nb), nb, slot_map)
 
-    ! 3. Classical Coulomb + KS determinant exchange + delocalization
     allocate(j_loc(nb, nb), x_loc(nb, nb), loc_loc(nb), deloc_loc(nb, nb), exc_loc(nb))
     call compute_hf_two_electron(q, bas, st, res1e%basin_ids(1:nb), nb, &
                                  j_loc, x_loc, loc_loc, deloc_loc, err, &
@@ -1792,31 +1779,30 @@ contains
                                  fmm_batch_cap=global_cfg%fmm_batch_cap, &
                                  slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx)
     if (.not. err%is_ok()) then
+      call xc_functional_destroy(xc)
       deallocate(slot_map, j_loc, x_loc, loc_loc, deloc_loc, exc_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
-    ! 4. Semilocal Libxc integration per basin
     txc0 = wall_time_sec()
     call integrate_semilocal_xc(q, bas, st, xc, res1e%basin_ids(1:nb), nb, exc_loc, exc_tot, err, &
                                 slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx)
     perf%t_xc = wall_time_sec() - txc0
     deallocate(slot_map)
     if (.not. err%is_ok()) then
+      call xc_functional_destroy(xc)
       deallocate(j_loc, x_loc, loc_loc, deloc_loc, exc_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
-    ! 5. Francisco et al. (2016) atomic scaling partition
-    allow_exp = (allow_experimental_non_atomic /= 0_c_int32_t)
     call compute_pendas_2016_partition(nb, part%kind, x_loc, exc_loc, xc%hyb_exx_frac, &
                                        dft_xc, err, allow_experimental_non_atomic=allow_exp)
+    call xc_functional_destroy(xc)
     if (.not. err%is_ok()) then
       deallocate(j_loc, x_loc, loc_loc, deloc_loc, exc_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
+      rc = fail_rc(err); return
     end if
 
-    ! 6. Assemble full DFT-IQA
     if (has_basin_groups) then
       call assemble_dft_iqa(res1e, part, sys%natom, sys%nuclear_charges, sys%coords, &
                             j_loc, x_loc, dft_xc, loc_loc, deloc_loc, int(nuclear_policy, i32), iqa, err, &
@@ -1827,65 +1813,252 @@ contains
                             j_loc, x_loc, dft_xc, loc_loc, deloc_loc, int(nuclear_policy, i32), iqa, err)
     end if
     deallocate(j_loc, x_loc, loc_loc, deloc_loc, exc_loc)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
-    t1 = wall_time_sec()
+    t1  = wall_time_sec()
+    rss = peak_rss_mb()
     perf%t_total     = t1 - t0
-    perf%peak_rss_mb = peak_rss_mb()
+    perf%peak_rss_mb = rss
     last_perf        = perf
-    out_all_nuclei_assigned = merge(1_c_int32_t, 0_c_int32_t, iqa%all_nuclei_assigned)
-    out_n_guarded           = int(iqa%n_guarded_basins, c_int32_t)
+    out_n_guarded    = int(iqa%n_guarded_basins, c_int32_t)
 
-    do k = 1_i32, sys%natom
-      nucleus_to_basin(k) = int(iqa%nucleus_to_basin(k), c_int32_t)
-      do l = 1_i32, sys%natom
-        v_nn((k - 1_i32) * sys%natom + l) = real(iqa%v_nn(k, l), c_double)
-      end do
-    end do
+    call copy_common_iqa_outputs(sys, iqa, nb, int(max_basins, i32), t1 - t0, rss, &
+                                 out_all_nuclei_assigned, basin_ids, nucleus_to_basin, &
+                                 pop_alpha, pop_beta, kinetic_tau, kinetic_lap, v_en, v_nn, &
+                                 j_matrix, e_self, v_cl, v_xc, e_inter, scalars_out)
 
     ncopy = min(nb, int(max_basins, i32))
     do a = 1_i32, ncopy
-      basin_ids(a)      = int(iqa%basin_ids(a), c_int64_t)
-      pop_alpha(a)      = real(iqa%pop_alpha(a), c_double)
-      pop_beta(a)       = real(iqa%pop_beta(a), c_double)
-      kinetic_tau(a)    = real(iqa%kinetic_tau(a), c_double)
-      kinetic_lap(a)    = real(iqa%kinetic_lap(a), c_double)
       loc_idx(a)        = real(iqa%loc_idx(a), c_double)
       exc_semi_basin(a) = real(iqa%exc_semi_basin(a), c_double)
       lambda_scale(a)   = real(iqa%lambda_scale(a), c_double)
       vxc_intra(a)      = real(iqa%vxc_intra(a), c_double)
-      e_self(a)         = real(iqa%e_self(a), c_double)
-      do k = 1_i32, sys%natom
-        v_en((a - 1_i32) * sys%natom + k) = real(iqa%v_en(a, k), c_double)
-      end do
       do b = 1_i32, ncopy
-        j_matrix((a - 1_i32) * int(max_basins, i32) + b)     = real(iqa%j_matrix(a, b), c_double)
         x_matrix((a - 1_i32) * int(max_basins, i32) + b)     = real(iqa%x_matrix(a, b), c_double)
         deloc_matrix((a - 1_i32) * int(max_basins, i32) + b) = real(iqa%deloc_matrix(a, b), c_double)
-        v_cl((a - 1_i32) * int(max_basins, i32) + b)         = real(iqa%v_cl(a, b), c_double)
-        v_xc((a - 1_i32) * int(max_basins, i32) + b)         = real(iqa%v_xc(a, b), c_double)
-        e_inter((a - 1_i32) * int(max_basins, i32) + b)      = real(iqa%e_inter(a, b), c_double)
       end do
     end do
 
-    scalars_out(1)  = real(iqa%total_kinetic_tau,    c_double)
-    scalars_out(2)  = real(iqa%total_v_en,           c_double)
-    scalars_out(3)  = real(iqa%total_e_hartree,      c_double)
-    scalars_out(4)  = real(iqa%total_e_exchange,     c_double)
-    scalars_out(5)  = real(iqa%total_v_nn,           c_double)
-    scalars_out(6)  = real(iqa%total_e_components,   c_double)
-    scalars_out(7)  = real(iqa%total_e_assembled,    c_double)
-    scalars_out(8)  = real(iqa%assembly_residual,    c_double)
-    scalars_out(9)  = real(iqa%unassigned_electrons, c_double)
-    scalars_out(10) = real(iqa%tail_electrons,       c_double)
-    scalars_out(11) = real(t1 - t0,                  c_double)
-    scalars_out(12) = real(peak_rss_mb(),            c_double)
-    scalars_out(13) = real(iqa%total_exc_semi,       c_double)
-    scalars_out(14) = real(iqa%total_exc_dft,        c_double)
-    scalars_out(15) = real(iqa%hyb_exx_frac,         c_double)
-    scalars_out(16) = real(iqa%dft_additivity_res,   c_double)
+    scalars_out(13) = real(iqa%total_exc_semi,     c_double)
+    scalars_out(14) = real(iqa%total_exc_dft,      c_double)
+    scalars_out(15) = real(iqa%hyb_exx_frac,       c_double)
+    scalars_out(16) = real(iqa%dft_additivity_res, c_double)
     rc = LIBRSBINT_OK
   end function c_run_dft_iqa
+
+  integer(c_int32_t) function run_rdm2_iqa_impl(is_cas, quad_handle, part_handle, sys_handle, &
+      basis_handle, state_handle, n_core, n_act, dm1_ptr, dm2_ptr, ordering, eig_tol, &
+      tol_invariant, backend, eps_fmm, duffy_order, nuclear_policy, max_basins, out_nbasins, &
+      out_all_nuclei_assigned, out_factor_rank, basin_ids, nucleus_to_basin, &
+      pop_alpha, pop_beta, kinetic_tau, kinetic_lap, v_en, v_nn, j_matrix, w_xc_matrix, &
+      w_full_matrix, e_self, v_cl, v_xc, e_inter, scalars_out) result(rc)
+    logical,            intent(in) :: is_cas
+    integer(c_int64_t), intent(in) :: quad_handle, part_handle, sys_handle, basis_handle, state_handle
+    integer(c_int32_t), intent(in) :: n_core, n_act, ordering, backend, duffy_order, nuclear_policy, max_basins
+    type(c_ptr),        intent(in) :: dm1_ptr, dm2_ptr
+    real(c_double),     intent(in) :: eig_tol, tol_invariant, eps_fmm
+    integer(c_int32_t), intent(out) :: out_nbasins, out_all_nuclei_assigned, out_factor_rank
+    integer(c_int64_t), intent(out) :: basin_ids(*)
+    integer(c_int32_t), intent(out) :: nucleus_to_basin(*)
+    real(c_double),     intent(out) :: pop_alpha(*), pop_beta(*), kinetic_tau(*), kinetic_lap(*)
+    real(c_double),     intent(out) :: v_en(*), v_nn(*), j_matrix(*), w_xc_matrix(*), w_full_matrix(*)
+    real(c_double),     intent(out) :: e_self(*), v_cl(*), v_xc(*), e_inter(*), scalars_out(18)
+
+    type(quadrature_t),       pointer :: q
+    type(partition_t),        pointer :: part
+    type(system_t),           pointer :: sys
+    type(gaussian_basis_t),   pointer :: bas
+    type(electronic_state_t), pointer :: st
+    type(one_electron_results_t) :: res1e
+    type(nearfield_kernel_t), target :: kern
+    type(nearfield_graph_t),  target :: graph
+    type(rdm2_factors_t)         :: factors
+    type(rdm2_diagnostics_t)     :: diag
+    type(iqa_results_t)          :: iqa
+    type(perf_counters_t)        :: perf
+    type(error_t) :: err
+    real(dp), allocatable :: dm1_f(:,:), dm2_f(:,:,:,:), rho_tot(:)
+    real(dp), allocatable :: j_loc(:,:), wxc_loc(:,:), wfull_loc(:,:)
+    integer(i32), allocatable :: slot_map(:)
+    integer(i32) :: n, nb, ncopy, a, b, rank_out
+    real(dp) :: t0, t1, t1e0, tc0, n_elec, rss
+
+    call clear_last_error()
+    out_nbasins = 0_c_int32_t
+    out_all_nuclei_assigned = 0_c_int32_t
+    out_factor_rank = 0_c_int32_t
+    scalars_out = 0.0_c_double
+    t0 = wall_time_sec()
+
+    n = int(n_act, i32)
+    if (n <= 0_i32 .or. (is_cas .and. n_core < 0_c_int32_t) .or. max_basins <= 0_c_int32_t .or. &
+        .not. c_associated(dm1_ptr) .or. .not. c_associated(dm2_ptr)) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid dimensions or NULL RDM pointer")
+      rc = fail_rc(err); return
+    end if
+    if (backend /= 0_c_int32_t .and. backend /= 1_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown Coulomb backend (expected 0=direct or 1=fmm)")
+      rc = fail_rc(err); return
+    end if
+
+    call lookup_iqa_handles(quad_handle, part_handle, sys_handle, basis_handle, state_handle, &
+                            q, part, sys, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+
+    call unpack_rdm12_c(n, dm1_ptr, dm2_ptr, dm1_f, dm2_f, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+
+    if (.not. is_cas) then
+      n_elec = st%n_alpha + st%n_beta
+      call rdm2_validate_and_factorize(n, n_elec, dm1_f, dm2_f, int(ordering, i32), .true., &
+                                       real(eig_tol, dp), real(tol_invariant, dp), factors, err)
+      deallocate(dm1_f, dm2_f)
+      if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+      rank_out = factors%rank
+      diag     = factors%diag
+      out_factor_rank = int(rank_out, c_int32_t)
+    end if
+
+    t1e0 = wall_time_sec()
+    call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err)
+    perf%t_1e = wall_time_sec() - t1e0
+    if (.not. err%is_ok()) then
+      if (allocated(dm1_f)) deallocate(dm1_f, dm2_f)
+      rc = fail_rc(err); return
+    end if
+
+    nb = res1e%nbasins
+    out_nbasins = int(nb, c_int32_t)
+    if (nb == 0_i32) then
+      if (allocated(dm1_f)) deallocate(dm1_f, dm2_f)
+      rc = LIBRSBINT_OK; return
+    end if
+
+    call build_point_slot_map_grouped(q, res1e%basin_ids(1:nb), nb, slot_map)
+
+    ! Build shared nearfield kernel + graph once for both J_AB and W_xc
+    call nearfield_kernel_init(q%rule_order, kern, err)
+    if (.not. err%is_ok()) then
+      if (allocated(dm1_f)) deallocate(dm1_f, dm2_f)
+      deallocate(slot_map); rc = fail_rc(err); return
+    end if
+    if (backend == 1_c_int32_t) then
+      call nearfield_graph_build(q, graph, err)
+      if (.not. err%is_ok()) then
+        if (allocated(dm1_f)) deallocate(dm1_f, dm2_f)
+        deallocate(slot_map); rc = fail_rc(err); return
+      end if
+    end if
+
+    allocate(rho_tot(q%nq), j_loc(nb, nb), wxc_loc(nb, nb), wfull_loc(nb, nb))
+    call eval_rho_tot_omp(q, bas, st, rho_tot)
+
+    tc0 = wall_time_sec()
+    if (backend == 0_c_int32_t) then
+      call compute_direct_coulomb_matrix(q, rho_tot, rho_tot, res1e%basin_ids(1:nb), nb, j_loc, err, &
+                                         kern_in=kern, slot_of_pt_in=slot_map)
+    else
+      call compute_fmm_coulomb_matrix(q, rho_tot, rho_tot, res1e%basin_ids(1:nb), nb, j_loc, err, &
+                                      eps_fmm=real(eps_fmm, dp), kern_in=kern, graph_in=graph, &
+                                      max_batch_nd=global_cfg%fmm_batch_cap, &
+                                      max_mem_mb=global_cfg%max_memory_mb, perf=perf, &
+                                      slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx)
+    end if
+    perf%t_coulomb = wall_time_sec() - tc0
+    deallocate(rho_tot)
+    if (.not. err%is_ok()) then
+      if (allocated(dm1_f)) deallocate(dm1_f, dm2_f)
+      deallocate(slot_map, j_loc, wxc_loc, wfull_loc); rc = fail_rc(err); return
+    end if
+
+    if (is_cas) then
+      if (backend == 1_c_int32_t) then
+        call compute_cas_rdm2_xc_matrix(q, bas, st, int(n_core, i32), n, dm1_f, dm2_f, &
+                                        int(ordering, i32), real(eig_tol, dp), real(tol_invariant, dp), &
+                                        res1e%basin_ids(1:nb), nb, wxc_loc, rank_out, diag, err, &
+                                        backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
+                                        kern_in=kern, graph_in=graph, eps_screen=global_cfg%eps_screen, &
+                                        localize_core=global_cfg%localize_mos, &
+                                        max_mem_mb=global_cfg%max_memory_mb, &
+                                        fmm_batch_cap=global_cfg%fmm_batch_cap, &
+                                        slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf)
+      else
+        call compute_cas_rdm2_xc_matrix(q, bas, st, int(n_core, i32), n, dm1_f, dm2_f, &
+                                        int(ordering, i32), real(eig_tol, dp), real(tol_invariant, dp), &
+                                        res1e%basin_ids(1:nb), nb, wxc_loc, rank_out, diag, err, &
+                                        backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
+                                        kern_in=kern, eps_screen=global_cfg%eps_screen, &
+                                        localize_core=global_cfg%localize_mos, &
+                                        max_mem_mb=global_cfg%max_memory_mb, &
+                                        fmm_batch_cap=global_cfg%fmm_batch_cap, &
+                                        slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf)
+      end if
+      deallocate(dm1_f, dm2_f)
+      out_factor_rank = int(rank_out, c_int32_t)
+    else
+      if (backend == 1_c_int32_t) then
+        call compute_rdm2_basin_matrix(q, bas, st, factors, res1e%basin_ids(1:nb), nb, wxc_loc, err, &
+                                       backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
+                                       kern_in=kern, graph_in=graph, &
+                                       max_batch_factors=global_cfg%fmm_batch_cap, &
+                                       max_mem_mb=global_cfg%max_memory_mb, &
+                                       slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf)
+      else
+        call compute_rdm2_basin_matrix(q, bas, st, factors, res1e%basin_ids(1:nb), nb, wxc_loc, err, &
+                                       backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
+                                       kern_in=kern, max_batch_factors=global_cfg%fmm_batch_cap, &
+                                       max_mem_mb=global_cfg%max_memory_mb, &
+                                       slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf)
+      end if
+    end if
+    deallocate(slot_map)
+    if (.not. err%is_ok()) then
+      deallocate(j_loc, wxc_loc, wfull_loc); rc = fail_rc(err); return
+    end if
+    wfull_loc = j_loc + wxc_loc
+
+    if (has_basin_groups) then
+      call assemble_rdm2_iqa(res1e, part, sys%natom, sys%nuclear_charges, sys%coords, &
+                             j_loc, wxc_loc, int(nuclear_policy, i32), iqa, err, &
+                             raw_basin_ids_in=grp_raw_ids(1:grp_n_raw), &
+                             raw_to_group_in=grp_raw_to_group(1:grp_n_raw))
+    else
+      call assemble_rdm2_iqa(res1e, part, sys%natom, sys%nuclear_charges, sys%coords, &
+                             j_loc, wxc_loc, int(nuclear_policy, i32), iqa, err)
+    end if
+    if (.not. err%is_ok()) then
+      deallocate(j_loc, wxc_loc, wfull_loc); rc = fail_rc(err); return
+    end if
+
+    t1  = wall_time_sec()
+    rss = peak_rss_mb()
+    perf%t_total     = t1 - t0
+    perf%peak_rss_mb = rss
+    last_perf        = perf
+
+    call copy_common_iqa_outputs(sys, iqa, nb, int(max_basins, i32), t1 - t0, rss, &
+                                 out_all_nuclei_assigned, basin_ids, nucleus_to_basin, &
+                                 pop_alpha, pop_beta, kinetic_tau, kinetic_lap, v_en, v_nn, &
+                                 j_matrix, e_self, v_cl, v_xc, e_inter, scalars_out)
+
+    ncopy = min(nb, int(max_basins, i32))
+    do a = 1_i32, ncopy
+      do b = 1_i32, ncopy
+        w_xc_matrix((a - 1_i32) * int(max_basins, i32) + b)   = real(wxc_loc(a, b), c_double)
+        w_full_matrix((a - 1_i32) * int(max_basins, i32) + b) = real(wfull_loc(a, b), c_double)
+      end do
+    end do
+
+    scalars_out(13) = real(diag%trace_val,           c_double)
+    scalars_out(14) = real(diag%trace_err,           c_double)
+    scalars_out(15) = real(diag%contraction_err,     c_double)
+    scalars_out(16) = real(diag%discarded_frob_norm, c_double)
+    scalars_out(17) = real(diag%recon_err_max,       c_double)
+    scalars_out(18) = real(0.5_dp * sum(wfull_loc),  c_double)
+
+    deallocate(j_loc, wxc_loc, wfull_loc)
+    rc = LIBRSBINT_OK
+  end function run_rdm2_iqa_impl
 
   integer(c_int32_t) function c_run_rdm2_iqa(quad_handle, part_handle, sys_handle, &
       basis_handle, state_handle, nmo, dm1_ptr, dm2_ptr, ordering, eig_tol, tol_invariant, &
@@ -1905,254 +2078,43 @@ contains
     real(c_double),     intent(out) :: v_en(*), v_nn(*), j_matrix(*), w_xc_matrix(*), w_full_matrix(*)
     real(c_double),     intent(out) :: e_self(*), v_cl(*), v_xc(*), e_inter(*), scalars_out(18)
 
-    type(c_ptr) :: qp, pp, sp, bp, stp
-    type(quadrature_t),       pointer :: q
-    type(partition_t),        pointer :: part
-    type(system_t),           pointer :: sys
-    type(gaussian_basis_t),   pointer :: bas
-    type(electronic_state_t), pointer :: st
-    type(one_electron_results_t) :: res1e
-    type(rdm2_factors_t)         :: factors
-    type(iqa_results_t)          :: iqa
-    type(perf_counters_t)        :: perf
-    type(error_t) :: err
-    real(dp), allocatable :: dm1_f(:,:), dm2_f(:,:,:,:)
-    real(dp), allocatable :: rho_tot(:), j_loc(:,:), wxc_loc(:,:), wfull_loc(:,:)
-    integer(i32), allocatable :: slot_map(:)
-    integer(i32) :: n, nb
-    real(dp) :: t0, t1, t1e0, tc0, n_elec
-
-    call clear_last_error()
-    out_nbasins = 0_c_int32_t
-    out_all_nuclei_assigned = 0_c_int32_t
-    out_factor_rank = 0_c_int32_t
-    scalars_out = 0.0_c_double
-    t0 = wall_time_sec()
-
-    n = int(nmo, i32)
-    if (n <= 0_i32 .or. .not. c_associated(dm1_ptr) .or. .not. c_associated(dm2_ptr)) then
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid nmo or NULL 1-RDM/2-RDM pointer")
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    call handle_lookup(int(quad_handle,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(part_handle,  i64), HANDLE_KIND_PARTITION,  pp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(sys_handle,   i64), HANDLE_KIND_SYSTEM,     sp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,      bp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,      stp, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-
-    call c_f_pointer(qp,  q)
-    call c_f_pointer(pp,  part)
-    call c_f_pointer(sp,  sys)
-    call c_f_pointer(bp,  bas)
-    call c_f_pointer(stp, st)
-
-    call unpack_rdm12_c(n, dm1_ptr, dm2_ptr, dm1_f, dm2_f, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-
-    n_elec = st%n_alpha + st%n_beta
-
-    ! 1. Validate 2-RDM invariants and factorize XC part (D2 - D1 x D1)
-    call rdm2_validate_and_factorize(n, n_elec, dm1_f, dm2_f, int(ordering, i32), .true., &
-                                     real(eig_tol, dp), real(tol_invariant, dp), factors, err)
-    deallocate(dm1_f, dm2_f)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    out_factor_rank = int(factors%rank, c_int32_t)
-
-    ! 2. One-electron observables (uses correlated AO 1-RDM stored in state!)
-    t1e0 = wall_time_sec()
-    call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err)
-    perf%t_1e = wall_time_sec() - t1e0
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-
-    nb = res1e%nbasins
-    out_nbasins = int(nb, c_int32_t)
-    if (nb == 0_i32) then; rc = LIBRSBINT_OK; return; end if
-
-    call build_point_slot_map(q, res1e%basin_ids(1:nb), nb, slot_map)
-
-    ! 3. Classical Coulomb J_AB from correlated density rho(r)
-    allocate(rho_tot(q%nq), j_loc(nb, nb), wxc_loc(nb, nb), wfull_loc(nb, nb))
-    call eval_rho_tot_omp(q, bas, st, rho_tot)
-
-    tc0 = wall_time_sec()
-    if (backend == 0_c_int32_t) then
-      call compute_direct_coulomb_matrix(q, rho_tot, rho_tot, res1e%basin_ids(1:nb), nb, j_loc, err, &
-                                         slot_of_pt_in=slot_map)
-    else
-      call compute_fmm_coulomb_matrix(q, rho_tot, rho_tot, res1e%basin_ids(1:nb), nb, j_loc, err, &
-                                      eps_fmm=real(eps_fmm, dp), max_batch_nd=global_cfg%fmm_batch_cap, &
-                                      max_mem_mb=global_cfg%max_memory_mb, perf=perf, &
-                                      slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx)
-    end if
-    perf%t_coulomb = wall_time_sec() - tc0
-    deallocate(rho_tot)
-    if (.not. err%is_ok()) then
-      deallocate(slot_map, j_loc, wxc_loc, wfull_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    ! 4. Correlated XC pair matrix W_xc(A,B) from indefinite factorized 2-RDM
-    call compute_rdm2_basin_matrix(q, bas, st, factors, res1e%basin_ids(1:nb), nb, wxc_loc, err, &
-                                   backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
-                                   max_batch_factors=global_cfg%fmm_batch_cap, &
-                                   max_mem_mb=global_cfg%max_memory_mb, &
-                                   slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf)
-    deallocate(slot_map)
-    if (.not. err%is_ok()) then
-      deallocate(j_loc, wxc_loc, wfull_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-    wfull_loc = j_loc + wxc_loc
-
-    ! 5. Assemble correlated IQA
-    if (has_basin_groups) then
-      call assemble_rdm2_iqa(res1e, part, sys%natom, sys%nuclear_charges, sys%coords, &
-                             j_loc, wxc_loc, int(nuclear_policy, i32), iqa, err, &
-                             raw_basin_ids_in=grp_raw_ids(1:grp_n_raw), &
-                             raw_to_group_in=grp_raw_to_group(1:grp_n_raw))
-    else
-      call assemble_rdm2_iqa(res1e, part, sys%natom, sys%nuclear_charges, sys%coords, &
-                             j_loc, wxc_loc, int(nuclear_policy, i32), iqa, err)
-    end if
-    if (.not. err%is_ok()) then
-      deallocate(j_loc, wxc_loc, wfull_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    t1 = wall_time_sec()
-    perf%t_total     = t1 - t0
-    perf%peak_rss_mb = peak_rss_mb()
-    last_perf        = perf
-    call copy_rdm2_iqa_outputs(sys, iqa, nb, int(max_basins, i32), j_loc, wxc_loc, wfull_loc, &
-                               factors%diag, t1 - t0, out_all_nuclei_assigned, basin_ids, &
-                               nucleus_to_basin, pop_alpha, pop_beta, kinetic_tau, kinetic_lap, &
-                               v_en, v_nn, j_matrix, w_xc_matrix, w_full_matrix, e_self, v_cl, &
-                               v_xc, e_inter, scalars_out)
-
-    deallocate(j_loc, wxc_loc, wfull_loc)
-    rc = LIBRSBINT_OK
+    rc = run_rdm2_iqa_impl(.false., quad_handle, part_handle, sys_handle, basis_handle, &
+                           state_handle, 0_c_int32_t, nmo, dm1_ptr, dm2_ptr, ordering, eig_tol, &
+                           tol_invariant, backend, eps_fmm, duffy_order, nuclear_policy, &
+                           max_basins, out_nbasins, out_all_nuclei_assigned, out_factor_rank, &
+                           basin_ids, nucleus_to_basin, pop_alpha, pop_beta, kinetic_tau, &
+                           kinetic_lap, v_en, v_nn, j_matrix, w_xc_matrix, w_full_matrix, &
+                           e_self, v_cl, v_xc, e_inter, scalars_out)
   end function c_run_rdm2_iqa
 
-  integer(c_int32_t) function c_basin_overlaps(quad_handle, basis_handle, state_handle, &
-      rho_vol_cut, max_basins, out_nbasins, basin_ids, loc_idx, deloc_matrix, volumes) &
-      bind(C, name="librsbint_basin_overlaps") result(rc)
-    integer(c_int64_t), value, intent(in) :: quad_handle, basis_handle, state_handle
-    real(c_double),     value, intent(in) :: rho_vol_cut
-    integer(c_int32_t), value, intent(in) :: max_basins
-    integer(c_int32_t), intent(out) :: out_nbasins
+  integer(c_int32_t) function c_run_cas_rdm2_iqa(quad_handle, part_handle, sys_handle, &
+      basis_handle, state_handle, n_core, n_act, dm1_ptr, dm2_ptr, ordering, eig_tol, tol_invariant, &
+      backend, eps_fmm, duffy_order, nuclear_policy, max_basins, out_nbasins, &
+      out_all_nuclei_assigned, out_factor_rank, basin_ids, nucleus_to_basin, &
+      pop_alpha, pop_beta, kinetic_tau, kinetic_lap, v_en, v_nn, j_matrix, w_xc_matrix, &
+      w_full_matrix, e_self, v_cl, v_xc, e_inter, scalars_out) &
+      bind(C, name="librsbint_run_cas_rdm2_iqa") result(rc)
+    integer(c_int64_t), value, intent(in) :: quad_handle, part_handle, sys_handle, basis_handle, state_handle
+    integer(c_int32_t), value, intent(in) :: n_core, n_act, ordering, backend, duffy_order, nuclear_policy, max_basins
+    type(c_ptr),        value, intent(in) :: dm1_ptr, dm2_ptr
+    real(c_double),     value, intent(in) :: eig_tol, tol_invariant, eps_fmm
+    integer(c_int32_t), intent(out) :: out_nbasins, out_all_nuclei_assigned, out_factor_rank
     integer(c_int64_t), intent(out) :: basin_ids(*)
-    real(c_double),     intent(out) :: loc_idx(*), deloc_matrix(*), volumes(*)
+    integer(c_int32_t), intent(out) :: nucleus_to_basin(*)
+    real(c_double),     intent(out) :: pop_alpha(*), pop_beta(*), kinetic_tau(*), kinetic_lap(*)
+    real(c_double),     intent(out) :: v_en(*), v_nn(*), j_matrix(*), w_xc_matrix(*), w_full_matrix(*)
+    real(c_double),     intent(out) :: e_self(*), v_cl(*), v_xc(*), e_inter(*), scalars_out(18)
 
-    type(c_ptr) :: qp, bp, stp
-    type(quadrature_t),       pointer :: q
-    type(gaussian_basis_t),   pointer :: bas
-    type(electronic_state_t), pointer :: st
-    type(error_t) :: err
-    integer(i64), allocatable :: uniq_ids(:)
-    real(dp),     allocatable :: loc_loc(:), deloc_loc(:,:), vol_loc(:), ra(:), rb(:)
-    integer(i32) :: nb, ncopy, cap, a, b, k, i, j, slot, nchunk
-    integer(i64) :: iq, q0, q1, bid, tmp
-    integer(i64), parameter :: CHUNK = 2048_i64
-    real(dp) :: rcut
-    logical :: found
+    rc = run_rdm2_iqa_impl(.true., quad_handle, part_handle, sys_handle, basis_handle, &
+                           state_handle, n_core, n_act, dm1_ptr, dm2_ptr, ordering, eig_tol, &
+                           tol_invariant, backend, eps_fmm, duffy_order, nuclear_policy, &
+                           max_basins, out_nbasins, out_all_nuclei_assigned, out_factor_rank, &
+                           basin_ids, nucleus_to_basin, pop_alpha, pop_beta, kinetic_tau, &
+                           kinetic_lap, v_en, v_nn, j_matrix, w_xc_matrix, w_full_matrix, &
+                           e_self, v_cl, v_xc, e_inter, scalars_out)
+  end function c_run_cas_rdm2_iqa
 
-    call clear_last_error()
-    out_nbasins = 0_c_int32_t
-    rcut = real(rho_vol_cut, dp)
-
-    call handle_lookup(int(quad_handle,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,      bp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,      stp, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-
-    call c_f_pointer(qp,  q)
-    call c_f_pointer(bp,  bas)
-    call c_f_pointer(stp, st)
-
-    cap = max(16_i32, int(max_basins, i32))
-    allocate(uniq_ids(cap))
-    nb = 0_i32
-    do iq = 1_i64, q%nq
-      bid = q%basin_id(iq)
-      if (q%status(iq) /= CLASS_OK .or. bid <= 0_i64) cycle
-      found = .false.
-      do k = 1_i32, nb
-        if (uniq_ids(k) == bid) then; found = .true.; exit; end if
-      end do
-      if (.not. found .and. nb < cap) then
-        nb = nb + 1_i32; uniq_ids(nb) = bid
-      end if
-    end do
-    do i = 1_i32, nb - 1_i32
-      do j = i + 1_i32, nb
-        if (uniq_ids(j) < uniq_ids(i)) then
-          tmp = uniq_ids(i); uniq_ids(i) = uniq_ids(j); uniq_ids(j) = tmp
-        end if
-      end do
-    end do
-
-    out_nbasins = int(nb, c_int32_t)
-    if (nb == 0_i32 .or. q%nq == 0_i64) then
-      deallocate(uniq_ids); rc = LIBRSBINT_OK; return
-    end if
-
-    allocate(loc_loc(nb), deloc_loc(nb, nb), vol_loc(nb))
-    loc_loc = 0.0_dp; deloc_loc = 0.0_dp; vol_loc = 0.0_dp
-
-    if (st%has_mo) then
-      call compute_basin_overlaps_and_deloc(q, bas, st, uniq_ids(1:nb), nb, loc_loc, deloc_loc, err)
-      if (.not. err%is_ok()) then
-        deallocate(uniq_ids, loc_loc, deloc_loc, vol_loc)
-        call record_error(err); rc = int(err%code, c_int32_t); return
-      end if
-    end if
-
-    ! Compute basin volume (within rho >= rcut if rcut > 0, else full box)
-    allocate(ra(min(CHUNK, q%nq)), rb(min(CHUNK, q%nq)))
-    q0 = 1_i64
-    do while (q0 <= q%nq)
-      q1 = min(q%nq, q0 + CHUNK - 1_i64)
-      nchunk = int(q1 - q0 + 1_i64, i32)
-      if (rcut > 0.0_dp) then
-        call eval_density_batch(bas, st, q%x(:, q0:q1), ra(1:nchunk), rb(1:nchunk))
-      end if
-      do i = 1_i32, nchunk
-        iq = q0 + int(i - 1_i32, i64)
-        if (q%status(iq) == CLASS_OK .and. q%basin_id(iq) > 0_i64) then
-          if (rcut <= 0.0_dp .or. (ra(i) + rb(i) >= rcut)) then
-            slot = 0_i32
-            do k = 1_i32, nb
-              if (uniq_ids(k) == q%basin_id(iq)) then; slot = k; exit; end if
-            end do
-            if (slot > 0_i32) vol_loc(slot) = vol_loc(slot) + q%w(iq)
-          end if
-        end if
-      end do
-      q0 = q1 + 1_i64
-    end do
-    deallocate(ra, rb)
-
-    ncopy = min(nb, int(max_basins, i32))
-    do a = 1_i32, ncopy
-      basin_ids(a) = int(uniq_ids(a), c_int64_t)
-      loc_idx(a)   = real(loc_loc(a), c_double)
-      volumes(a)   = real(vol_loc(a), c_double)
-      do b = 1_i32, ncopy
-        deloc_matrix((a - 1_i32) * int(max_basins, i32) + b) = real(deloc_loc(a, b), c_double)
-      end do
-    end do
-
-    deallocate(uniq_ids, loc_loc, deloc_loc, vol_loc)
-    rc = LIBRSBINT_OK
-  end function c_basin_overlaps
+  ! ---------------- Internal helpers & options ----------------
 
   subroutine eval_rho_tot_omp(q, bas, st, rho_tot)
     type(quadrature_t),       intent(in)  :: q
@@ -2194,14 +2156,14 @@ contains
   end subroutine eval_rho_tot_omp
 
   subroutine run_one_electron_with_groups(q, part, bas, st, sys, duffy_order, res1e, err)
-    type(quadrature_t),          intent(in)  :: q
-    type(partition_t),           intent(in)  :: part
-    type(gaussian_basis_t),      intent(in)  :: bas
-    type(electronic_state_t),    intent(in)  :: st
-    type(system_t),              intent(in)  :: sys
-    integer(i32),                intent(in)  :: duffy_order
-    type(one_electron_results_t),intent(out) :: res1e
-    type(error_t),               intent(out) :: err
+    type(quadrature_t),           intent(in)  :: q
+    type(partition_t),            intent(in)  :: part
+    type(gaussian_basis_t),       intent(in)  :: bas
+    type(electronic_state_t),     intent(in)  :: st
+    type(system_t),               intent(in)  :: sys
+    integer(i32),                 intent(in)  :: duffy_order
+    type(one_electron_results_t), intent(out) :: res1e
+    type(error_t),                intent(out) :: err
 
     if (has_basin_groups) then
       call integrate_one_electron(q, part, bas, st, sys%natom, sys%nuclear_charges, sys%coords, &
@@ -2251,80 +2213,13 @@ contains
     end do
   end subroutine unpack_rdm12_c
 
-  subroutine copy_rdm2_iqa_outputs(sys, iqa, nb, max_basins, j_loc, wxc_loc, wfull_loc, diag, &
-      elapsed_s, out_all_nuclei_assigned, basin_ids, nucleus_to_basin, pop_alpha, pop_beta, &
-      kinetic_tau, kinetic_lap, v_en, v_nn, j_matrix, w_xc_matrix, w_full_matrix, e_self, &
-      v_cl, v_xc, e_inter, scalars_out)
-    type(system_t),           intent(in)  :: sys
-    type(iqa_results_t),      intent(in)  :: iqa
-    integer(i32),             intent(in)  :: nb, max_basins
-    real(dp),                 intent(in)  :: j_loc(nb, nb), wxc_loc(nb, nb), wfull_loc(nb, nb)
-    type(rdm2_diagnostics_t), intent(in)  :: diag
-    real(dp),                 intent(in)  :: elapsed_s
-    integer(c_int32_t),       intent(out) :: out_all_nuclei_assigned
-    integer(c_int64_t),       intent(out) :: basin_ids(*)
-    integer(c_int32_t),       intent(out) :: nucleus_to_basin(*)
-    real(c_double),           intent(out) :: pop_alpha(*), pop_beta(*), kinetic_tau(*), kinetic_lap(*)
-    real(c_double),           intent(out) :: v_en(*), v_nn(*), j_matrix(*), w_xc_matrix(*), w_full_matrix(*)
-    real(c_double),           intent(out) :: e_self(*), v_cl(*), v_xc(*), e_inter(*), scalars_out(18)
-    integer(i32) :: ncopy, a, b, k, l
-
-    out_all_nuclei_assigned = merge(1_c_int32_t, 0_c_int32_t, iqa%all_nuclei_assigned)
-    do k = 1_i32, sys%natom
-      nucleus_to_basin(k) = int(iqa%nucleus_to_basin(k), c_int32_t)
-      do l = 1_i32, sys%natom
-        v_nn((k - 1_i32) * sys%natom + l) = real(iqa%v_nn(k, l), c_double)
-      end do
-    end do
-
-    ncopy = min(nb, max_basins)
-    do a = 1_i32, ncopy
-      basin_ids(a)   = int(iqa%basin_ids(a), c_int64_t)
-      pop_alpha(a)   = real(iqa%pop_alpha(a), c_double)
-      pop_beta(a)    = real(iqa%pop_beta(a), c_double)
-      kinetic_tau(a) = real(iqa%kinetic_tau(a), c_double)
-      kinetic_lap(a) = real(iqa%kinetic_lap(a), c_double)
-      e_self(a)      = real(iqa%e_self(a), c_double)
-      do k = 1_i32, sys%natom
-        v_en((a - 1_i32) * sys%natom + k) = real(iqa%v_en(a, k), c_double)
-      end do
-      do b = 1_i32, ncopy
-        j_matrix((a - 1_i32) * max_basins + b)      = real(j_loc(a, b), c_double)
-        w_xc_matrix((a - 1_i32) * max_basins + b)   = real(wxc_loc(a, b), c_double)
-        w_full_matrix((a - 1_i32) * max_basins + b) = real(wfull_loc(a, b), c_double)
-        v_cl((a - 1_i32) * max_basins + b)          = real(iqa%v_cl(a, b), c_double)
-        v_xc((a - 1_i32) * max_basins + b)          = real(iqa%v_xc(a, b), c_double)
-        e_inter((a - 1_i32) * max_basins + b)       = real(iqa%e_inter(a, b), c_double)
-      end do
-    end do
-
-    scalars_out(1)  = real(iqa%total_kinetic_tau,    c_double)
-    scalars_out(2)  = real(iqa%total_v_en,           c_double)
-    scalars_out(3)  = real(iqa%total_e_hartree,      c_double)
-    scalars_out(4)  = real(iqa%total_e_exchange,     c_double)
-    scalars_out(5)  = real(iqa%total_v_nn,           c_double)
-    scalars_out(6)  = real(iqa%total_e_components,   c_double)
-    scalars_out(7)  = real(iqa%total_e_assembled,    c_double)
-    scalars_out(8)  = real(iqa%assembly_residual,    c_double)
-    scalars_out(9)  = real(iqa%unassigned_electrons, c_double)
-    scalars_out(10) = real(iqa%tail_electrons,       c_double)
-    scalars_out(11) = real(elapsed_s,                c_double)
-    scalars_out(12) = real(peak_rss_mb(),            c_double)
-    scalars_out(13) = real(diag%trace_val,           c_double)
-    scalars_out(14) = real(diag%trace_err,           c_double)
-    scalars_out(15) = real(diag%contraction_err,     c_double)
-    scalars_out(16) = real(diag%discarded_frob_norm, c_double)
-    scalars_out(17) = real(diag%recon_err_max,       c_double)
-    scalars_out(18) = real(0.5_dp * sum(wfull_loc),  c_double)
-  end subroutine copy_rdm2_iqa_outputs
-
-  subroutine build_point_slot_map(q, basin_ids, nb, slot_map)
+  subroutine build_point_slot_map_grouped(q, basin_ids, nb, slot_map)
     type(quadrature_t), intent(in)  :: q
     integer(i32),       intent(in)  :: nb
     integer(i64),       intent(in)  :: basin_ids(nb)
     integer(i32), allocatable, intent(out) :: slot_map(:)
-    integer(i64) :: iq, bid
-    integer(i32) :: lo, hi, mid, s
+    integer(i64) :: iq
+    integer(i32) :: raw_s
 
     allocate(slot_map(max(1_i64, q%nq)))
     slot_map = 0_i32
@@ -2333,49 +2228,18 @@ contains
     if (has_basin_groups) then
       !$omp parallel do default(none) &
       !$omp shared(q, grp_raw_ids, grp_raw_to_group, grp_n_raw, slot_map) &
-      !$omp private(iq, bid, lo, hi, mid, s) schedule(static)
+      !$omp private(iq, raw_s) schedule(static)
       do iq = 1_i64, q%nq
         if (q%status(iq) == CLASS_OK .and. q%basin_id(iq) > 0_i64) then
-          bid = q%basin_id(iq)
-          s = 0_i32; lo = 1_i32; hi = grp_n_raw
-          do while (lo <= hi)
-            mid = (lo + hi) / 2_i32
-            if (grp_raw_ids(mid) == bid) then
-              s = grp_raw_to_group(mid); exit
-            else if (grp_raw_ids(mid) < bid) then
-              lo = mid + 1_i32
-            else
-              hi = mid - 1_i32
-            end if
-          end do
-          slot_map(iq) = s
+          raw_s = find_basin_slot(grp_n_raw, grp_raw_ids, q%basin_id(iq))
+          if (raw_s > 0_i32) slot_map(iq) = grp_raw_to_group(raw_s)
         end if
       end do
       !$omp end parallel do
     else
-      !$omp parallel do default(none) &
-      !$omp shared(q, basin_ids, nb, slot_map) &
-      !$omp private(iq, bid, lo, hi, mid, s) schedule(static)
-      do iq = 1_i64, q%nq
-        if (q%status(iq) == CLASS_OK .and. q%basin_id(iq) > 0_i64) then
-          bid = q%basin_id(iq)
-          s = 0_i32; lo = 1_i32; hi = nb
-          do while (lo <= hi)
-            mid = (lo + hi) / 2_i32
-            if (basin_ids(mid) == bid) then
-              s = mid; exit
-            else if (basin_ids(mid) < bid) then
-              lo = mid + 1_i32
-            else
-              hi = mid - 1_i32
-            end if
-          end do
-          slot_map(iq) = s
-        end if
-      end do
-      !$omp end parallel do
+      call build_point_slot_map_raw(q%nq, q%basin_id, q%status, nb, basin_ids, slot_map)
     end if
-  end subroutine build_point_slot_map
+  end subroutine build_point_slot_map_grouped
 
   integer(c_int32_t) function c_set_iqa_options(localize_mos, eps_screen, max_memory_mb, fmm_batch_cap) &
       bind(C, name="librsbint_set_iqa_options") result(rc)
@@ -2444,11 +2308,11 @@ contains
     do i = 1_i32, grp_n_raw
       grp_raw_ids(i)      = int(rids(i), i64)
       grp_raw_to_group(i) = int(rmap(i), i32)
-      if (grp_raw_to_group(i) < 0_i32 .or. grp_raw_to_group(i) > grp_n_groups) then
+      if (grp_raw_to_group(i) < 1_i32 .or. grp_raw_to_group(i) > grp_n_groups) then
         deallocate(grp_raw_ids, grp_raw_to_group)
         grp_n_raw = 0_i32; grp_n_groups = 0_i32
-        call err%set(LIBRSBINT_ERR_INVALID_ARG, "Group slot out of range in librsbint_set_basin_groups")
-        call record_error(err); rc = int(err%code, c_int32_t); return
+        call err%set(LIBRSBINT_ERR_INVALID_ARG, "Group slot out of range [1, n_groups] in librsbint_set_basin_groups")
+        rc = fail_rc(err); return
       end if
     end do
 
@@ -2464,154 +2328,5 @@ contains
     has_basin_groups = .true.
     rc = LIBRSBINT_OK
   end function c_set_basin_groups
-
-  integer(c_int32_t) function c_run_cas_rdm2_iqa(quad_handle, part_handle, sys_handle, &
-      basis_handle, state_handle, n_core, n_act, dm1_ptr, dm2_ptr, ordering, eig_tol, tol_invariant, &
-      backend, eps_fmm, duffy_order, nuclear_policy, max_basins, out_nbasins, &
-      out_all_nuclei_assigned, out_factor_rank, basin_ids, nucleus_to_basin, &
-      pop_alpha, pop_beta, kinetic_tau, kinetic_lap, v_en, v_nn, j_matrix, w_xc_matrix, &
-      w_full_matrix, e_self, v_cl, v_xc, e_inter, scalars_out) &
-      bind(C, name="librsbint_run_cas_rdm2_iqa") result(rc)
-    integer(c_int64_t), value, intent(in) :: quad_handle, part_handle, sys_handle, basis_handle, state_handle
-    integer(c_int32_t), value, intent(in) :: n_core, n_act, ordering, backend, duffy_order, nuclear_policy, max_basins
-    type(c_ptr),        value, intent(in) :: dm1_ptr, dm2_ptr
-    real(c_double),     value, intent(in) :: eig_tol, tol_invariant, eps_fmm
-    integer(c_int32_t), intent(out) :: out_nbasins, out_all_nuclei_assigned, out_factor_rank
-    integer(c_int64_t), intent(out) :: basin_ids(*)
-    integer(c_int32_t), intent(out) :: nucleus_to_basin(*)
-    real(c_double),     intent(out) :: pop_alpha(*), pop_beta(*), kinetic_tau(*), kinetic_lap(*)
-    real(c_double),     intent(out) :: v_en(*), v_nn(*), j_matrix(*), w_xc_matrix(*), w_full_matrix(*)
-    real(c_double),     intent(out) :: e_self(*), v_cl(*), v_xc(*), e_inter(*), scalars_out(18)
-
-    type(c_ptr) :: qp, pp, sp, bp, stp
-    type(quadrature_t),       pointer :: q
-    type(partition_t),        pointer :: part
-    type(system_t),           pointer :: sys
-    type(gaussian_basis_t),   pointer :: bas
-    type(electronic_state_t), pointer :: st
-    type(one_electron_results_t) :: res1e
-    type(rdm2_diagnostics_t)     :: cas_diag
-    type(iqa_results_t)          :: iqa
-    type(perf_counters_t)        :: perf
-    type(error_t) :: err
-    real(dp), allocatable :: dm1_f(:,:), dm2_f(:,:,:,:), rho_tot(:)
-    real(dp), allocatable :: j_loc(:,:), wxc_loc(:,:), wfull_loc(:,:)
-    integer(i32), allocatable :: slot_map(:)
-    integer(i32) :: na, nb, rank_act
-    real(dp) :: t0, t1, t1e0, tc0
-
-    call clear_last_error()
-    out_nbasins = 0_c_int32_t
-    out_all_nuclei_assigned = 0_c_int32_t
-    out_factor_rank = 0_c_int32_t
-    scalars_out = 0.0_c_double
-    t0 = wall_time_sec()
-
-    na = int(n_act, i32)
-    if (na <= 0_i32 .or. n_core < 0_c_int32_t .or. .not. c_associated(dm1_ptr) .or. .not. c_associated(dm2_ptr)) then
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid n_core/n_act or NULL active RDM pointer")
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    call handle_lookup(int(quad_handle,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(part_handle,  i64), HANDLE_KIND_PARTITION,  pp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(sys_handle,   i64), HANDLE_KIND_SYSTEM,     sp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,      bp,  err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-    call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,      stp, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-
-    call c_f_pointer(qp,  q)
-    call c_f_pointer(pp,  part)
-    call c_f_pointer(sp,  sys)
-    call c_f_pointer(bp,  bas)
-    call c_f_pointer(stp, st)
-
-    call unpack_rdm12_c(na, dm1_ptr, dm2_ptr, dm1_f, dm2_f, err)
-    if (.not. err%is_ok()) then; call record_error(err); rc = int(err%code, c_int32_t); return; end if
-
-    t1e0 = wall_time_sec()
-    call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err)
-    perf%t_1e = wall_time_sec() - t1e0
-    if (.not. err%is_ok()) then
-      deallocate(dm1_f, dm2_f); call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    nb = res1e%nbasins
-    out_nbasins = int(nb, c_int32_t)
-    if (nb == 0_i32) then
-      deallocate(dm1_f, dm2_f); rc = LIBRSBINT_OK; return
-    end if
-
-    call build_point_slot_map(q, res1e%basin_ids(1:nb), nb, slot_map)
-
-    allocate(rho_tot(q%nq), j_loc(nb, nb), wxc_loc(nb, nb), wfull_loc(nb, nb))
-    call eval_rho_tot_omp(q, bas, st, rho_tot)
-
-    tc0 = wall_time_sec()
-    if (backend == 0_c_int32_t) then
-      call compute_direct_coulomb_matrix(q, rho_tot, rho_tot, res1e%basin_ids(1:nb), nb, j_loc, err, &
-                                         slot_of_pt_in=slot_map)
-    else
-      call compute_fmm_coulomb_matrix(q, rho_tot, rho_tot, res1e%basin_ids(1:nb), nb, j_loc, err, &
-                                      eps_fmm=real(eps_fmm, dp), max_batch_nd=global_cfg%fmm_batch_cap, &
-                                      max_mem_mb=global_cfg%max_memory_mb, perf=perf, &
-                                      slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx)
-    end if
-    perf%t_coulomb = wall_time_sec() - tc0
-    deallocate(rho_tot)
-    if (.not. err%is_ok()) then
-      deallocate(dm1_f, dm2_f, slot_map, j_loc, wxc_loc, wfull_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    call compute_cas_rdm2_xc_matrix(q, bas, st, int(n_core, i32), na, dm1_f, dm2_f, &
-                                    int(ordering, i32), real(eig_tol, dp), real(tol_invariant, dp), &
-                                    res1e%basin_ids(1:nb), nb, wxc_loc, rank_act, cas_diag, err, &
-                                    backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
-                                    eps_screen=global_cfg%eps_screen, &
-                                    localize_core=global_cfg%localize_mos, &
-                                    max_mem_mb=global_cfg%max_memory_mb, &
-                                    fmm_batch_cap=global_cfg%fmm_batch_cap, &
-                                    slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf)
-    deallocate(dm1_f, dm2_f, slot_map)
-    if (.not. err%is_ok()) then
-      deallocate(j_loc, wxc_loc, wfull_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    out_factor_rank = int(rank_act, c_int32_t)
-    wfull_loc = j_loc + wxc_loc
-
-    if (has_basin_groups) then
-      call assemble_rdm2_iqa(res1e, part, sys%natom, sys%nuclear_charges, sys%coords, &
-                             j_loc, wxc_loc, int(nuclear_policy, i32), iqa, err, &
-                             raw_basin_ids_in=grp_raw_ids(1:grp_n_raw), &
-                             raw_to_group_in=grp_raw_to_group(1:grp_n_raw))
-    else
-      call assemble_rdm2_iqa(res1e, part, sys%natom, sys%nuclear_charges, sys%coords, &
-                             j_loc, wxc_loc, int(nuclear_policy, i32), iqa, err)
-    end if
-    if (.not. err%is_ok()) then
-      deallocate(j_loc, wxc_loc, wfull_loc)
-      call record_error(err); rc = int(err%code, c_int32_t); return
-    end if
-
-    t1 = wall_time_sec()
-    perf%t_total     = t1 - t0
-    perf%peak_rss_mb = peak_rss_mb()
-    last_perf        = perf
-    call copy_rdm2_iqa_outputs(sys, iqa, nb, int(max_basins, i32), j_loc, wxc_loc, wfull_loc, &
-                               cas_diag, t1 - t0, out_all_nuclei_assigned, basin_ids, &
-                               nucleus_to_basin, pop_alpha, pop_beta, kinetic_tau, kinetic_lap, &
-                               v_en, v_nn, j_matrix, w_xc_matrix, w_full_matrix, e_self, v_cl, &
-                               v_xc, e_inter, scalars_out)
-
-    deallocate(j_loc, wxc_loc, wfull_loc)
-    rc = LIBRSBINT_OK
-  end function c_run_cas_rdm2_iqa
 
 end module librsbint_c_api

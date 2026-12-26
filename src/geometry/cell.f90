@@ -25,13 +25,16 @@ module librsbint_cell
     integer(i32) :: state        = CELL_STATE_UNKNOWN
     integer(i64) :: basin_id     = BASIN_NONE
     integer(i64) :: component_id = 0_i64
+    real(dp)     :: int_est      = 0.0_dp
+    real(dp)     :: err_smooth   = 0.0_dp
+    real(dp)     :: err_geom     = 0.0_dp
     real(dp)     :: err_est      = 0.0_dp
+    logical      :: err_valid    = .false.
     logical      :: has_nucleus  = .false.
     real(dp)     :: nuc_h_target = 0.0_dp
-    logical      :: certified    = .false.
   end type octree_cell_t
 
-  public :: morton_encode_level, cell_make, cell_center
+  public :: cell_make, cell_center
 
 contains
 
@@ -65,24 +68,27 @@ contains
     real(dp) :: h
 
     h = root_side / real(ishft(1_i64, level), dp)
-    c%level     = level
-    c%ix        = ix
-    c%iy        = iy
-    c%iz        = iz
-    c%morton_id = morton_encode_level(ix, iy, iz, level)
-    c%xmin(1)   = root_min(1) + real(ix, dp) * h
-    c%xmin(2)   = root_min(2) + real(iy, dp) * h
-    c%xmin(3)   = root_min(3) + real(iz, dp) * h
-    c%xmax      = c%xmin + h
-    c%side      = h
-    c%volume    = h * h * h
-    c%state     = CELL_STATE_UNKNOWN
-    c%basin_id  = BASIN_NONE
+    c%level        = level
+    c%ix           = ix
+    c%iy           = iy
+    c%iz           = iz
+    c%morton_id    = morton_encode_level(ix, iy, iz, level)
+    c%xmin(1)      = root_min(1) + real(ix, dp) * h
+    c%xmin(2)      = root_min(2) + real(iy, dp) * h
+    c%xmin(3)      = root_min(3) + real(iz, dp) * h
+    c%xmax         = c%xmin + h
+    c%side         = h
+    c%volume       = h * h * h
+    c%state        = CELL_STATE_UNKNOWN
+    c%basin_id     = BASIN_NONE
     c%component_id = 0_i64
+    c%int_est      = 0.0_dp
+    c%err_smooth   = 0.0_dp
+    c%err_geom     = 0.0_dp
     c%err_est      = 0.0_dp
+    c%err_valid    = .false.
     c%has_nucleus  = .false.
     c%nuc_h_target = 0.0_dp
-    c%certified    = .false.
   end function cell_make
 
   pure function cell_center(c) result(ctr)

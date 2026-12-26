@@ -4,12 +4,12 @@ program test_coulomb_analytic
   use librsbint_errors,         only: error_t
   use librsbint_field_api,      only: field_t, field_make_analytic_gauss, field_eval_batch
   use librsbint_partition,      only: partition_t, IMPLICIT_SPHERE, IMPLICIT_CUBE, &
-                                      PART_KIND_GRADIENT_FIELD, partition_make_implicit
-  use librsbint_attractors,     only: partition_from_field
+                                      partition_make_implicit
   use librsbint_adaptive,       only: quadrature_t, build_adaptive_quadrature
   use librsbint_nearfield,      only: nearfield_kernel_t, nearfield_kernel_init, &
                                       eval_canonical_cube_pair, UNIT_CUBE_COULOMB_CONST
   use librsbint_coulomb_direct, only: compute_direct_coulomb_matrix
+  use librsbint_test_utils,     only: assert_ok, make_double_gauss_quad
   implicit none
 
   type(error_t) :: err
@@ -19,7 +19,7 @@ program test_coulomb_analytic
   type(quadrature_t) :: quad
   real(dp) :: ones(64), c_self, f_p, f_m, e_p, e_m, v_p, v_m
   real(dp) :: bmin(3), bmax(3), alpha, exact_eh, eh_coarse, eh_fine, exact_jab, sep, q_dens
-  real(dp) :: j1(1, 1), j2(2, 2), centers(3, 2), alphas(2), amps(2)
+  real(dp) :: j1(1, 1), j2(2, 2)
   real(dp), allocatable :: rho(:)
   integer(i64) :: bid1(1), bid2(2)
 
@@ -110,21 +110,15 @@ program test_coulomb_analytic
   !    Exact J_AB = erf(sqrt(alpha/2) * R) / R, J_AA = J_BB = 2 * sqrt(alpha / (2*pi))
   alpha = 2.0_dp
   sep   = 3.0_dp
-  centers(:, 1) = [0.0_dp, 0.0_dp, -0.5_dp * sep]
-  centers(:, 2) = [0.0_dp, 0.0_dp,  0.5_dp * sep]
-  alphas = [alpha, alpha]
-  amps   = [(alpha / PI)**1.5_dp, (alpha / PI)**1.5_dp]
-  bmin   = [-4.0_dp, -4.0_dp, -5.0_dp]
-  bmax   = [ 4.0_dp,  4.0_dp,  5.0_dp]
-  bid2   = [1_i64, 2_i64]
+  bid2  = [1_i64, 2_i64]
 
-  call field_make_analytic_gauss(centers, alphas, amps, f_g2, err)
-  call partition_from_field(PART_KIND_GRADIENT_FIELD, f_g2, bmin, bmax, p_g2, err, ngrid_axis=9_i32)
-  call build_adaptive_quadrature(p_g2, bmin, bmax, quad, err, fld=f_g2, atol=2.0e-4_dp, &
-                                 init_level=2_i32, max_depth=3_i32, max_points=60000_i64, rule_order=4_i32)
+  call make_double_gauss_quad(alpha, sep, 2.0e-4_dp, 3_i32, 60000_i64, f_g2, p_g2, quad, err)
+  call assert_ok(err, "two-Gaussian quad")
   allocate(rho(quad%nq))
   call field_eval_batch(f_g2, quad%x, rho, err=err)
+  call assert_ok(err, "two-Gaussian field eval")
   call compute_direct_coulomb_matrix(quad, rho, rho, bid2, 2_i32, j2, err, kern_in=kern)
+  call assert_ok(err, "two-Gaussian direct coulomb")
   deallocate(rho)
 
   exact_eh  = sqrt(alpha / (2.0_dp * PI))

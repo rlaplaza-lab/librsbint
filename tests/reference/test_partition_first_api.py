@@ -3,19 +3,14 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
+from pyscf import mcscf
 
 import librsbint as lr
 
-pyscf = pytest.importorskip("pyscf")
-from pyscf import gto, mcscf, scf  # noqa: E402
 
-
-def test_uniform_iqa_workflow_across_aim_elf_and_aim_plus_elf():
+def test_uniform_iqa_workflow_across_aim_elf_and_aim_plus_elf(lih_sto3g_rhf):
     """The exact same wf.partition(kind) -> wf.run_iqa(part) loop works for AIM, ELF, & AIM+ELF."""
-    mol = gto.M(atom="Li 0 0 0; H 0 0 3.0", basis="sto-3g", unit="Bohr", verbose=0)
-    mf = scf.RHF(mol).run()
-    backend = "fmm" if lr.features()["fmm3d"] else "direct"
+    mol, mf = lih_sto3g_rhf
 
     with lr.from_pyscf(mol, mf) as wf:
         totals: dict[str, float] = {}
@@ -25,7 +20,6 @@ def test_uniform_iqa_workflow_across_aim_elf_and_aim_plus_elf():
                 res = wf.run_iqa(
                     part,
                     method="hf",
-                    backend=backend,
                     eps_fmm=1e-7,
                     atol=3e-4,
                     max_depth=7,
@@ -41,9 +35,7 @@ def test_uniform_iqa_workflow_across_aim_elf_and_aim_plus_elf():
                 assert abs(res.totals["e_total_assembled"] - float(mf.e_tot)) < 6e-3
                 totals[field] = res.totals["e_total_assembled"]
 
-                # Human-readable summary table works identically for every partition
-                table = res.summary_table()
-                assert f"Partition: {field}" in table
+                assert f"Partition: {field}" in res.summary_table()
 
                 if field == "aim":
                     assert set(res.basin_labels) == {"Li1", "H2"}
@@ -53,7 +45,6 @@ def test_uniform_iqa_workflow_across_aim_elf_and_aim_plus_elf():
                 elif field == "aim+elf":
                     assert res.basin_ids.size >= 3
                     assert all("∩" in lbl for lbl in res.basin_labels)
-                    # Built-in exact coarsening onto AIM and ELF parent partitions
                     for axis in ("aim", "elf"):
                         c = res.coarsen(axis)
                         assert c["basin_ids"].size == 2
@@ -70,19 +61,15 @@ def test_uniform_iqa_workflow_across_aim_elf_and_aim_plus_elf():
                             < 1e-12
                         )
 
-        # Exact partition invariance of total energy across AIM, ELF, and AIM+ELF
         assert abs(totals["aim"] - totals["elf"]) < 5e-3
         assert abs(totals["aim"] - totals["aim+elf"]) < 5e-3
 
 
-def test_boolean_operator_partition_and_generic_scalar_fields():
+def test_boolean_operator_partition_and_generic_scalar_fields(h2_sto3g_rhf, lih_sto3g_rhf):
     """Verify `aim & elf` operator and generic scalar-field partitions (rho_a, tau, -lap_rho)."""
-    mol = gto.M(atom="H 0 0 -0.7; H 0 0 0.7", basis="sto-3g", unit="Bohr", verbose=0)
-    mf = scf.RHF(mol).run()
-    backend = "fmm" if lr.features()["fmm3d"] else "direct"
+    mol, mf = h2_sto3g_rhf
 
     with lr.from_pyscf(mol, mf) as wf:
-        # Space-filling positive scalar fields: rho_alpha, rho_beta, tau -> full 2e & E_tot recovery
         for field_name, mp in (("rho_alpha", 10000), ("rho_beta", 10000), ("tau", 7000)):
             with wf.partition(field_name, ngrid_axis=7) as part:
                 assert part.kind == field_name
@@ -90,7 +77,6 @@ def test_boolean_operator_partition_and_generic_scalar_fields():
                 res = wf.run_iqa(
                     part,
                     method="hf",
-                    backend=backend,
                     nuclear_policy="auto",
                     atol=5e-4,
                     max_depth=4,
@@ -103,14 +89,12 @@ def test_boolean_operator_partition_and_generic_scalar_fields():
                 assert abs(float(np.sum(res.populations)) - 2.0) < 5e-3
                 assert abs(res.totals["e_total_components"] - float(mf.e_tot)) < 8e-3
 
-        # Signed Bader VSCC field (-lap(rho)): captures symmetric inner charge-concentration basins
         with wf.partition("neg_lap_rho", ngrid_axis=7) as vscc_part:
             assert vscc_part.kind == "neg_lap_rho"
             assert vscc_part.nbasins == 2
             res_vscc = wf.run_iqa(
                 vscc_part,
                 method="hf",
-                backend=backend,
                 nuclear_policy="auto",
                 atol=1e-3,
                 max_depth=4,
@@ -123,13 +107,11 @@ def test_boolean_operator_partition_and_generic_scalar_fields():
             assert abs(res_vscc.populations[0] - res_vscc.populations[1]) < 5e-3
             assert 0.5 < float(np.sum(res_vscc.populations)) < 1.5
 
-        # Correlated 2-RDM auto-forwarding through wf.run_iqa(part, method="rdm")
         mc = mcscf.CASCI(mf, 2, 2).run()
         with lr.from_pyscf(mol, mc) as wf_cas, wf_cas.partition("aim", ngrid_axis=7) as part:
             res_cas = wf_cas.run_iqa(
                 part,
                 method="rdm",
-                backend=backend,
                 atol=5e-4,
                 max_depth=4,
                 max_points=10000,
@@ -139,9 +121,7 @@ def test_boolean_operator_partition_and_generic_scalar_fields():
             assert res_cas.diagnostics["assembly_residual"] < 1e-12
             assert abs(res_cas.totals["e_total_assembled"] - float(mc.e_tot)) < 4e-3
 
-    # Verify boolean operator `aim & elf` on LiH matches `wf.partition("aim+elf")`
-    mol_lih = gto.M(atom="Li 0 0 0; H 0 0 3.0", basis="sto-3g", unit="Bohr", verbose=0)
-    mf_lih = scf.RHF(mol_lih).run()
+    mol_lih, mf_lih = lih_sto3g_rhf
     with (
         lr.from_pyscf(mol_lih, mf_lih) as wf_lih,
         wf_lih.partition("aim", ngrid_axis=7) as p_aim,

@@ -12,10 +12,16 @@ from typing import Any
 
 import numpy as np
 
-from ._ffi import check_status, get_ffi_and_lib
+from ._common import (
+    BOHR_TO_ANGSTROM,
+    NUCLEUS_MATCH_TOL_BOHR,
+    REFINEMENT_SHIFT,
+    decode_refinement_ids,
+    element_symbol,
+)
+from ._ffi import _OwnedHandle, check_status, get_ffi_and_lib
 from .model import ElectronicState, GaussianBasis, System
 
-BOHR_TO_ANGSTROM = 0.529177210903
 CLASS_OK = 0
 
 IMPLICIT_SPHERE = 1
@@ -59,53 +65,16 @@ _SCALAR_FIELD_ALIASES: dict[str, tuple[int, str]] = {
 
 _AIM_ELF_ALIASES: set[str] = {"aim+elf", "qtaim+elf", "aim_elf", "qtaim_elf", "raub_jansen"}
 
-_ATOM_SYMBOLS = [
-    "X",
-    "H",
-    "He",
-    "Li",
-    "Be",
-    "B",
-    "C",
-    "N",
-    "O",
-    "F",
-    "Ne",
-    "Na",
-    "Mg",
-    "Al",
-    "Si",
-    "P",
-    "S",
-    "Cl",
-    "Ar",
-    "K",
-    "Ca",
-    "Sc",
-    "Ti",
-    "V",
-    "Cr",
-    "Mn",
-    "Fe",
-    "Co",
-    "Ni",
-    "Cu",
-    "Zn",
-    "Ga",
-    "Ge",
-    "As",
-    "Se",
-    "Br",
-    "Kr",
-]
-
-
-def _atom_sym(z: int) -> str:
-    return _ATOM_SYMBOLS[z] if 0 < z < len(_ATOM_SYMBOLS) else f"Z{z}"
-
 
 def _atom_label(system: System, atom_idx: int) -> str:
-    return f"{_atom_sym(int(system.atomic_numbers[atom_idx]))}{atom_idx + 1}"
+    return f"{element_symbol(int(system.atomic_numbers[atom_idx]))}{atom_idx + 1}"
+
+
+def _as_vec3(arr: np.ndarray, name: str) -> np.ndarray:
+    v = np.ascontiguousarray(arr, dtype=np.float64)
+    if v.shape != (3,):
+        raise ValueError(f"{name} must have shape (3,), got {v.shape}")
+    return v
 
 
 @dataclass(frozen=True)
@@ -127,9 +96,7 @@ class BasinInfo:
 
     @property
     def coords_angstrom(self) -> np.ndarray | None:
-        if self.coords_bohr is None:
-            return None
-        return self.coords_bohr * BOHR_TO_ANGSTROM
+        return None if self.coords_bohr is None else self.coords_bohr * BOHR_TO_ANGSTROM
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -222,8 +189,7 @@ class BasinGroups:
 
     @classmethod
     def from_json(cls, path: str | Path) -> BasinGroups:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls.from_dict(data)
+        return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
 @dataclass
@@ -236,6 +202,14 @@ class PartitionReport:
     unmatched_atoms: list[int] = field(default_factory=list)
     non_nuclear_basins: list[int] = field(default_factory=list)
     diagnostics: dict[str, float] = field(default_factory=dict)
+    _by_id: dict[int, BasinInfo] = field(init=False, repr=False, compare=False)
+    _by_label: dict[str, BasinInfo] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self._by_id = {b.basin_id: b for b in self.basins}
+        self._by_label = {}
+        for b in self.basins:
+            self._by_label.setdefault(b.label, b)
 
     @property
     def basin_ids(self) -> np.ndarray:
@@ -248,15 +222,15 @@ class PartitionReport:
     def basin(self, key: int | str) -> BasinInfo:
         """Look up a single basin by exact label or integer ``basin_id``."""
         if isinstance(key, str):
-            for b in self.basins:
-                if b.label == key:
-                    return b
-            raise KeyError(f"Unknown basin label {key!r}; available: {self.labels}")
+            found = self._by_label.get(key)
+            if found is None:
+                raise KeyError(f"Unknown basin label {key!r}; available: {self.labels}")
+            return found
         ib = int(key)
-        for b in self.basins:
-            if b.basin_id == ib:
-                return b
-        raise KeyError(f"Unknown basin_id {ib}; available: {[b.basin_id for b in self.basins]}")
+        found = self._by_id.get(ib)
+        if found is None:
+            raise KeyError(f"Unknown basin_id {ib}; available: {[b.basin_id for b in self.basins]}")
+        return found
 
     def select(
         self,
@@ -284,18 +258,14 @@ class PartitionReport:
             candidates = [b for b in candidates if b.category in cats]
         if atoms is not None:
             atom_bids: set[int] = set()
-            missing_atoms: list[int] = []
-            for a in atoms:
-                ia = int(a)
-                if ia not in self.atom_to_basin:
-                    missing_atoms.append(ia)
-                else:
-                    atom_bids.add(self.atom_to_basin[ia])
+            missing_atoms = [int(a) for a in atoms if int(a) not in self.atom_to_basin]
             if missing_atoms:
                 raise ValueError(
                     f"Atoms {missing_atoms} have no assigned basin in this {self.partition_kind!r} "
                     "partition"
                 )
+            for a in atoms:
+                atom_bids.add(self.atom_to_basin[int(a)])
             candidates = [b for b in candidates if b.basin_id in atom_bids]
         if near_atoms is not None:
             na_set = {int(a) for a in near_atoms}
@@ -335,18 +305,7 @@ class PartitionReport:
         unmapped: str = "error",
         rest_label: str = "rest",
     ) -> BasinGroups:
-        """Build a validated :class:`BasinGroups` mapping from named basin targets.
-
-        Parameters
-        ----------
-        spec
-            Mapping ``{group_name: [basin_id | exact_label | glob_pattern | BasinInfo, ...]}``.
-        unmapped
-            Policy for discovered basins not listed in ``spec``:
-            ``"error"`` (default, prevents silent electron loss),
-            ``"rest"`` (merges remaining basins into ``rest_label``), or
-            ``"individual"`` (keeps each remaining basin as its own standalone group).
-        """
+        """Build a validated :class:`BasinGroups` mapping from named basin targets."""
         if unmapped not in ("error", "rest", "individual"):
             raise ValueError(
                 f"Unknown unmapped policy {unmapped!r}; expected 'error', 'rest', or 'individual'"
@@ -390,9 +349,7 @@ class PartitionReport:
                 resolved[rest_label] = [b.basin_id for b in remaining]
             else:
                 for b in remaining:
-                    lbl = b.label
-                    if lbl in resolved:
-                        lbl = f"{lbl}({b.basin_id})"
+                    lbl = b.label if b.label not in resolved else f"{b.label}({b.basin_id})"
                     resolved[lbl] = [b.basin_id]
 
         return BasinGroups.from_groups(resolved)
@@ -404,38 +361,25 @@ class PartitionReport:
         unmapped: str = "error",
         rest_label: str = "rest",
     ) -> BasinGroups:
-        """Build :class:`BasinGroups` from 0-based atom indices (e.g. ``{"Fe": [0], "L": [1, 2]}``).
-
-        Uses ``atom_to_basin`` nuclear ownership; any non-nuclear basins (AIM NNAs or ELF valence
-        basins) are handled explicitly according to ``unmapped``.
-        """
+        """Build :class:`BasinGroups` from 0-based atom indices."""
         spec: dict[str, list[int]] = {}
         for name, atom_idxs in atom_groups.items():
-            bids: list[int] = []
-            missing: list[int] = []
-            for a in atom_idxs:
-                ia = int(a)
-                if ia not in self.atom_to_basin:
-                    missing.append(ia)
-                else:
-                    bids.append(self.atom_to_basin[ia])
+            missing = [int(a) for a in atom_idxs if int(a) not in self.atom_to_basin]
             if missing:
                 raise ValueError(
                     f"Group {name!r} references atoms {missing} with no assigned basin in this "
                     f"{self.partition_kind!r} partition"
                 )
-            spec[str(name)] = bids
+            spec[str(name)] = [self.atom_to_basin[int(a)] for a in atom_idxs]
         return self.make_groups(spec, unmapped=unmapped, rest_label=rest_label)
 
     def summary_table(self, *, units: str = "bohr") -> str:
         """Format a readable table of all discovered basins for inspection before IQA."""
         ukey = units.strip().lower()
         if ukey in ("bohr", "a0", "au"):
-            scale = 1.0
-            u_lbl = "bohr"
+            scale, u_lbl = 1.0, "bohr"
         elif ukey in ("angstrom", "ang", "a"):
-            scale = BOHR_TO_ANGSTROM
-            u_lbl = "A"
+            scale, u_lbl = BOHR_TO_ANGSTROM, "A"
         else:
             raise ValueError(f"Unknown units {units!r}; expected 'bohr' or 'angstrom'")
 
@@ -462,7 +406,10 @@ class PartitionReport:
                 c_str = f"{'--':>8s} {'--':>8s} {'--':>8s}"
             f_str = f"{b.field_value:8.3f}" if b.field_value is not None else f"{'--':>8s}"
             if b.nearest_atoms:
-                near_str = ",".join(f"{lbl}({d * scale:.2f})" for _, lbl, d in b.nearest_atoms[:2])
+                near_str = ",".join(
+                    lbl if np.isnan(d) else f"{lbl}({d * scale:.2f})"
+                    for _, lbl, d in b.nearest_atoms[:2]
+                )
             else:
                 near_str = "--"
             row = (
@@ -564,10 +511,39 @@ def _unpack_wf_or_sbs(
 ) -> tuple[System, GaussianBasis, ElectronicState]:
     """Accept either a Wavefunction bundle or explicit (system, basis, state) handles."""
     if hasattr(first, "system") and hasattr(first, "basis") and hasattr(first, "state"):
+        if basis is not None or state is not None:
+            raise TypeError("Pass either Wavefunction alone or (system, basis, state), not both")
         return first.system, first.basis, first.state
     if isinstance(first, System) and basis is not None and state is not None:
         return first, basis, state
     raise TypeError("Expected either a Wavefunction object or (system, basis, state) handles")
+
+
+def _unpack_wf_and_partition(
+    wf_or_system: Any,
+    basis_or_partition: Any,
+    state: ElectronicState | None = None,
+    partition: Partition | None = None,
+    *,
+    caller: str,
+) -> tuple[Any | None, System, GaussianBasis, ElectronicState, Partition]:
+    """Unpack ``(wf, partition)`` or ``(system, basis, state, partition)`` with strict checking."""
+    if hasattr(wf_or_system, "system") and hasattr(wf_or_system, "basis"):
+        if state is not None:
+            raise TypeError(f"{caller}: unexpected state argument when passing Wavefunction")
+        if isinstance(basis_or_partition, Partition):
+            if partition is not None:
+                raise TypeError(f"{caller}: duplicate Partition argument")
+            part = basis_or_partition
+        elif basis_or_partition is None and partition is not None:
+            part = partition
+        else:
+            raise TypeError(f"{caller}: expected Partition as second argument with Wavefunction")
+        return wf_or_system, wf_or_system.system, wf_or_system.basis, wf_or_system.state, part
+    system, basis, st = _unpack_wf_or_sbs(wf_or_system, basis_or_partition, state)
+    if partition is None:
+        raise TypeError(f"Missing Partition argument in {caller}")
+    return None, system, basis, st, partition
 
 
 def _default_bbox(
@@ -576,23 +552,21 @@ def _default_bbox(
     bbox_max: np.ndarray | None,
     pad: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    if bbox_min is None or bbox_max is None:
-        bmin = np.ascontiguousarray(system.coords_bohr.min(axis=0) - pad, dtype=np.float64)
-        bmax = np.ascontiguousarray(system.coords_bohr.max(axis=0) + pad, dtype=np.float64)
-    else:
-        bmin = np.ascontiguousarray(bbox_min, dtype=np.float64)
-        bmax = np.ascontiguousarray(bbox_max, dtype=np.float64)
+    bmin = (
+        np.ascontiguousarray(system.coords_bohr.min(axis=0) - pad, dtype=np.float64)
+        if bbox_min is None
+        else _as_vec3(bbox_min, "bbox_min")
+    )
+    bmax = (
+        np.ascontiguousarray(system.coords_bohr.max(axis=0) + pad, dtype=np.float64)
+        if bbox_max is None
+        else _as_vec3(bbox_max, "bbox_max")
+    )
     return bmin, bmax
 
 
-class Partition:
-    """3D real-space domain partition backed by a Fortran ``partition_t`` handle.
-
-    Supports AIM/QTAIM (``"aim"``), ELF (``"elf"``), common refinement ``"aim+elf"``,
-    spin-resolved densities (``"rho_alpha"``, ``"rho_beta"``), positive kinetic-energy
-    density (``"tau"``), negative Laplacian / VSCC (``"neg_lap_rho"``), implicit
-    geometric domains, and boolean combinations (``p1 & p2``, ``p1 | p2``, ``p1 - p2``).
-    """
+class Partition(_OwnedHandle):
+    """3D real-space domain partition backed by a Fortran ``partition_t`` handle."""
 
     def __init__(
         self,
@@ -604,8 +578,8 @@ class Partition:
         owned_parents: tuple[Partition, ...] = (),
     ) -> None:
         self._handle = int(handle)
-        self._parents = parents  # keep Python references alive while boolean partition lives
-        self._owned_parents = owned_parents  # closed automatically when this partition closes
+        self._parents = parents
+        self._owned_parents = owned_parents
         self.kind = str(kind)
         self.field_name = str(field_name or kind)
 
@@ -623,16 +597,7 @@ class Partition:
         qtaim_ngrid_axis: int = 11,
         elf_ngrid_axis: int = 13,
     ) -> Partition:
-        """Create a real-space partition from any built-in scalar field or ``"aim+elf"``.
-
-        Call forms::
-
-            Partition.from_field(wf, "aim")          # or "qtaim", "rho"
-            Partition.from_field(wf, "elf")
-            Partition.from_field(wf, "aim+elf")      # QTAIM ∩ ELF common refinement
-            Partition.from_field(wf, "rho_alpha")    # or "rho_beta", "tau", "neg_lap_rho"
-            Partition.from_field(sys, bas, st, field="elf")
-        """
+        """Create a real-space partition from any built-in scalar field or ``"aim+elf"``."""
         if hasattr(wf_or_system, "system") and hasattr(wf_or_system, "basis"):
             system, basis, st = wf_or_system.system, wf_or_system.basis, wf_or_system.state
             resolved_field = field if field is not None else str(field_or_basis)
@@ -698,21 +663,15 @@ class Partition:
     ) -> Partition:
         """Create a QTAIM / AIM partition of the electron density rho(r)."""
         system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
-        ffi, lib = get_ffi_and_lib()
-        bmin, bmax = _default_bbox(system, bbox_min, bbox_max, pad=4.0)
-        h_out = ffi.new("librsbint_handle_t *")
-        check_status(
-            lib.librsbint_create_partition_qtaim(
-                system.handle,
-                bas.handle,
-                st.handle,
-                ffi.from_buffer("const double *", bmin),
-                ffi.from_buffer("const double *", bmax),
-                int(ngrid_axis),
-                h_out,
-            )
+        return cls.from_field(
+            system,
+            bas,
+            st,
+            field="aim",
+            bbox_min=bbox_min,
+            bbox_max=bbox_max,
+            ngrid_axis=ngrid_axis,
         )
-        return cls(int(h_out[0]), kind="aim", field_name="rho")
 
     aim = qtaim
 
@@ -728,21 +687,15 @@ class Partition:
     ) -> Partition:
         """Create an Electron Localization Function (ELF) basin partition."""
         system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
-        ffi, lib = get_ffi_and_lib()
-        bmin, bmax = _default_bbox(system, bbox_min, bbox_max, pad=3.5)
-        h_out = ffi.new("librsbint_handle_t *")
-        check_status(
-            lib.librsbint_create_partition_elf(
-                system.handle,
-                bas.handle,
-                st.handle,
-                ffi.from_buffer("const double *", bmin),
-                ffi.from_buffer("const double *", bmax),
-                int(ngrid_axis),
-                h_out,
-            )
+        return cls.from_field(
+            system,
+            bas,
+            st,
+            field="elf",
+            bbox_min=bbox_min,
+            bbox_max=bbox_max,
+            ngrid_axis=ngrid_axis,
         )
-        return cls(int(h_out[0]), kind="elf", field_name="elf")
 
     @classmethod
     def aim_elf(
@@ -761,14 +714,11 @@ class Partition:
         p_aim = cls.qtaim(
             system, bas, st, bbox_min=bbox_min, bbox_max=bbox_max, ngrid_axis=qtaim_ngrid_axis
         )
+        p_elf: Partition | None = None
         try:
             p_elf = cls.elf(
                 system, bas, st, bbox_min=bbox_min, bbox_max=bbox_max, ngrid_axis=elf_ngrid_axis
             )
-        except Exception:
-            p_aim.close()
-            raise
-        try:
             ffi, lib = get_ffi_and_lib()
             h_out = ffi.new("librsbint_handle_t *")
             check_status(
@@ -777,7 +727,8 @@ class Partition:
                 )
             )
         except Exception:
-            p_elf.close()
+            if p_elf is not None:
+                p_elf.close()
             p_aim.close()
             raise
         return cls(
@@ -804,12 +755,12 @@ class Partition:
         basin_id: int = 1,
     ) -> Partition:
         ffi, lib = get_ffi_and_lib()
-        bmin = np.ascontiguousarray(bbox_min, dtype=np.float64)
-        bmax = np.ascontiguousarray(bbox_max, dtype=np.float64)
-        c1 = np.ascontiguousarray(center1, dtype=np.float64)
-        rad = np.ascontiguousarray(radii, dtype=np.float64)
-        c2 = np.ascontiguousarray(center2, dtype=np.float64) if center2 is not None else None
-        nrm = np.ascontiguousarray(normal, dtype=np.float64) if normal is not None else None
+        bmin = _as_vec3(bbox_min, "bbox_min")
+        bmax = _as_vec3(bbox_max, "bbox_max")
+        c1 = _as_vec3(center1, "center1")
+        rad = _as_vec3(radii, "radii")
+        c2 = _as_vec3(center2, "center2") if center2 is not None else None
+        nrm = _as_vec3(normal, "normal") if normal is not None else None
 
         h_out = ffi.new("librsbint_handle_t *")
         check_status(
@@ -830,40 +781,29 @@ class Partition:
         return cls(int(h_out[0]), kind="implicit", field_name="implicit")
 
     @classmethod
+    def _boolean(
+        cls, op: int, p1: Partition, p2: Partition, kind: str, field_name: str
+    ) -> Partition:
+        ffi, lib = get_ffi_and_lib()
+        h_out = ffi.new("librsbint_handle_t *")
+        check_status(lib.librsbint_create_partition_boolean(op, p1.handle, p2.handle, h_out))
+        return cls(int(h_out[0]), parents=(p1, p2), kind=kind, field_name=field_name)
+
+    @classmethod
     def intersection(
         cls, p1: Partition, p2: Partition, *, common_refinement: bool = True
     ) -> Partition:
-        ffi, lib = get_ffi_and_lib()
         op = BOOL_COMMON_REFINEMENT if common_refinement else BOOL_INTERSECTION
-        h_out = ffi.new("librsbint_handle_t *")
-        check_status(lib.librsbint_create_partition_boolean(op, p1.handle, p2.handle, h_out))
-        if common_refinement and p1.kind == "aim" and p2.kind == "elf":
-            comb_kind = "aim+elf"
-        else:
-            comb_kind = f"{p1.kind}+{p2.kind}" if common_refinement else "boolean"
-        return cls(int(h_out[0]), parents=(p1, p2), kind=comb_kind, field_name=comb_kind)
+        comb_kind = f"{p1.kind}+{p2.kind}" if common_refinement else "boolean"
+        return cls._boolean(op, p1, p2, comb_kind, comb_kind)
 
     @classmethod
     def union(cls, p1: Partition, p2: Partition) -> Partition:
-        ffi, lib = get_ffi_and_lib()
-        h_out = ffi.new("librsbint_handle_t *")
-        check_status(
-            lib.librsbint_create_partition_boolean(BOOL_UNION, p1.handle, p2.handle, h_out)
-        )
-        return cls(
-            int(h_out[0]), parents=(p1, p2), kind="boolean", field_name=f"{p1.kind}|{p2.kind}"
-        )
+        return cls._boolean(BOOL_UNION, p1, p2, "boolean", f"{p1.kind}|{p2.kind}")
 
     @classmethod
     def difference(cls, p1: Partition, p2: Partition) -> Partition:
-        ffi, lib = get_ffi_and_lib()
-        h_out = ffi.new("librsbint_handle_t *")
-        check_status(
-            lib.librsbint_create_partition_boolean(BOOL_DIFFERENCE, p1.handle, p2.handle, h_out)
-        )
-        return cls(
-            int(h_out[0]), parents=(p1, p2), kind="boolean", field_name=f"{p1.kind}-{p2.kind}"
-        )
+        return cls._boolean(BOOL_DIFFERENCE, p1, p2, "boolean", f"{p1.kind}-{p2.kind}")
 
     def __and__(self, other: Partition) -> Partition:
         return Partition.intersection(self, other, common_refinement=True)
@@ -873,12 +813,6 @@ class Partition:
 
     def __sub__(self, other: Partition) -> Partition:
         return Partition.difference(self, other)
-
-    @property
-    def handle(self) -> int:
-        if self._handle == 0:
-            raise RuntimeError("Partition handle has been closed")
-        return self._handle
 
     @property
     def nbasins(self) -> int:
@@ -910,42 +844,63 @@ class Partition:
         )
         return {"basin_ids": bids, "coords": coords, "values": vals}
 
-    def basin_labels(self, system: System, basin_ids: np.ndarray | None = None) -> list[str]:
+    def basin_labels(
+        self,
+        system: System,
+        basin_ids: np.ndarray | None = None,
+        *,
+        _attr: dict[str, np.ndarray] | None = None,
+        _elf_labels: list[str] | None = None,
+    ) -> list[str]:
         """Return chemical basin labels aligned with ``basin_ids`` (or all discovered basins)."""
         if self.kind == "aim":
-            attr = self.attractors()
+            attr = self.attractors() if _attr is None else _attr
             ids_all = attr["basin_ids"]
             coords_all = attr["coords"]
-            id_to_lbl: dict[int, str] = {}
+            # Assign each nucleus exclusively to its single closest attractor within tolerance
+            best_for_atom: dict[int, tuple[float, int]] = {}
             for bid, pos in zip(ids_all, coords_all, strict=True):
                 dists = np.linalg.norm(system.coords_bohr - pos[None, :], axis=1)
                 k = int(np.argmin(dists))
-                if float(dists[k]) < 0.45:
-                    id_to_lbl[int(bid)] = f"{_atom_sym(int(system.atomic_numbers[k]))}{k + 1}"
-                else:
-                    id_to_lbl[int(bid)] = f"NNA({int(bid)})"
+                dk = float(dists[k])
+                if dk < NUCLEUS_MATCH_TOL_BOHR and (
+                    k not in best_for_atom or dk < best_for_atom[k][0]
+                ):
+                    best_for_atom[k] = (dk, int(bid))
+            bid_to_atom = {bid: k for k, (_, bid) in best_for_atom.items()}
+            id_to_lbl = {
+                int(bid): (
+                    _atom_label(system, bid_to_atom[int(bid)])
+                    if int(bid) in bid_to_atom
+                    else f"NNA({int(bid)})"
+                )
+                for bid in ids_all
+            }
             target_ids = ids_all if basin_ids is None else basin_ids
             return [id_to_lbl.get(int(b), f"B{int(b)}") for b in target_ids]
 
         if self.kind == "elf":
             from .elf import classify_elf_basins
 
-            attr = self.attractors()
-            lbls_all, _ = classify_elf_basins(system, attr)
+            attr = self.attractors() if _attr is None else _attr
+            lbls_all = classify_elf_basins(system, attr)[0] if _elf_labels is None else _elf_labels
             id_to_lbl = {int(b): lbl for b, lbl in zip(attr["basin_ids"], lbls_all, strict=True)}
             target_ids = attr["basin_ids"] if basin_ids is None else basin_ids
             return [id_to_lbl.get(int(b), f"ELF({int(b)})") for b in target_ids]
 
         if len(self._parents) == 2 and basin_ids is not None:
             p1, p2 = self._parents
-            b1_arr = np.array([int(c) >> 31 for c in basin_ids], dtype=np.int64)
-            b2_arr = np.array([int(c) & 0x7FFFFFFF for c in basin_ids], dtype=np.int64)
+            b1_arr, b2_arr = decode_refinement_ids(basin_ids)
             if np.all(b1_arr > 0) and np.all(b2_arr > 0):
                 l1 = p1.basin_labels(system, b1_arr)
                 l2 = p2.basin_labels(system, b2_arr)
                 return [f"{a} ∩ {b}" for a, b in zip(l1, l2, strict=True)]
 
-        target_ids = self.attractors()["basin_ids"] if basin_ids is None else basin_ids
+        target_ids = (
+            (self.attractors() if _attr is None else _attr)["basin_ids"]
+            if basin_ids is None
+            else basin_ids
+        )
         prefix = self.kind.upper() if self.kind else "B"
         return [f"{prefix}({int(b)})" for b in target_ids]
 
@@ -964,13 +919,7 @@ class Partition:
         duffy_order: int = 6,
         max_basins: int = 512,
     ) -> PartitionReport:
-        """Inspect discovered basins (IDs, labels, coords, nuclear mapping, optional 1e stats).
-
-        For scalar-field partitions (``aim``, ``elf``, ``tau``, ``neg_lap_rho``, etc.), calling
-        ``part.describe(wf)`` returns immediately from attractor analysis. Pass ``grid=...`` (or
-        ``include_1e=True``) to include integrated electron populations/kinetic energies and to
-        enumerate composite basins for ``aim+elf`` / boolean partitions.
-        """
+        """Inspect discovered basins (IDs, labels, coords, nuclear mapping, optional 1e stats)."""
         system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
         attr = self.attractors()
         attr_ids = attr["basin_ids"]
@@ -983,15 +932,14 @@ class Partition:
                 "common refinement); pass grid=... or include_1e=True to enumerate basins."
             )
 
-        # Optional 1e integration (reuses supplied grid or builds a lightweight inspection grid)
         res1e: dict[str, Any] | None = None
         diag: dict[str, float] = {}
         if grid is not None or include_1e:
             from .integrate import Grid, integrate_1e
 
             owns_grid = grid is None
-            if grid is None:
-                active_grid = Grid.build(
+            active_grid = (
+                Grid.build(
                     system,
                     bas,
                     st,
@@ -1001,8 +949,10 @@ class Partition:
                     max_points=max_points,
                     rule_order=rule_order,
                 )
-            else:
-                active_grid = grid
+                if owns_grid
+                else grid
+            )
+            assert active_grid is not None
             try:
                 res1e = integrate_1e(
                     active_grid,
@@ -1024,7 +974,6 @@ class Partition:
                 if owns_grid:
                     active_grid.close()
 
-        # Union of attractor IDs and 1e-populated basin IDs (sorted ascending)
         all_id_set: set[int] = {int(b) for b in attr_ids}
         res1e_idx: dict[int, int] = {}
         if res1e is not None:
@@ -1035,22 +984,21 @@ class Partition:
                 res1e_idx[ib] = idx
         sorted_ids = np.array(sorted(all_id_set), dtype=np.int64)
 
-        # Attractor metadata lookup
         attr_map: dict[int, tuple[np.ndarray, float]] = {
             int(attr_ids[i]): (attr_coords[i].copy(), float(attr_vals[i]))
             for i in range(attr_ids.size)
         }
-        labels = self.basin_labels(system, sorted_ids)
 
-        # Category per basin
+        elf_labels_all: list[str] | None = None
         elf_cat_map: dict[int, str] = {}
         if self.kind == "elf" and attr_ids.size > 0:
             from .elf import classify_elf_basins
 
-            _, syn_types = classify_elf_basins(system, attr)
+            elf_labels_all, syn_types = classify_elf_basins(system, attr)
             elf_cat_map = {int(attr_ids[i]): syn_types[i] for i in range(attr_ids.size)}
 
-        # Nuclear ownership mapping via classify() + AIM nearest-attractor fallback
+        labels = self.basin_labels(system, sorted_ids, _attr=attr, _elf_labels=elf_labels_all)
+
         natom = system.natom
         atom_to_basin: dict[int, int] = {}
         unmatched_atoms: list[int] = []
@@ -1065,7 +1013,7 @@ class Partition:
                 elif self.kind == "aim" and attr_ids.size > 0:
                     dists = np.linalg.norm(attr_coords - system.coords_bohr[k][None, :], axis=1)
                     j_min = int(np.argmin(dists))
-                    if float(dists[j_min]) < 0.45:
+                    if float(dists[j_min]) < NUCLEUS_MATCH_TOL_BOHR:
                         atom_to_basin[k] = int(attr_ids[j_min])
                     else:
                         unmatched_atoms.append(k)
@@ -1076,37 +1024,30 @@ class Partition:
         for k, bid_k in atom_to_basin.items():
             basin_to_nuc.setdefault(bid_k, k)
 
-        # Parent AIM attractor lookup for aim+elf nearest-atom hints
         aim_parent_atom: dict[int, int] = {}
-        if len(self._parents) == 2 and self._parents[0].kind == "aim":
-            p_aim = self._parents[0]
-            p_attr = p_aim.attractors()
+        if len(self._parents) == 2 and self._parents[0].kind == "aim" and natom > 0:
+            p_attr = self._parents[0].attractors()
             for bid_p, pos_p in zip(p_attr["basin_ids"], p_attr["coords"], strict=True):
-                if natom > 0:
-                    dists = np.linalg.norm(system.coords_bohr - pos_p[None, :], axis=1)
-                    k_near = int(np.argmin(dists))
-                    if float(dists[k_near]) < 0.45:
-                        aim_parent_atom[int(bid_p)] = k_near
+                dists = np.linalg.norm(system.coords_bohr - pos_p[None, :], axis=1)
+                k_near = int(np.argmin(dists))
+                if float(dists[k_near]) < NUCLEUS_MATCH_TOL_BOHR:
+                    aim_parent_atom[int(bid_p)] = k_near
 
         basins: list[BasinInfo] = []
         non_nuclear: list[int] = []
         for idx, bid in enumerate(sorted_ids):
             ib = int(bid)
-            coords: np.ndarray | None = None
-            fval: float | None = None
-            if ib in attr_map:
-                coords, fval = attr_map[ib]
+            coords, fval = attr_map.get(ib, (None, None))
 
             near: list[tuple[int, str, float]] = []
             if coords is not None and natom > 0:
                 dists = np.linalg.norm(system.coords_bohr - coords[None, :], axis=1)
-                order = np.argsort(dists)
-                for k_idx in order[: min(2, natom)]:
+                for k_idx in np.argsort(dists)[: min(2, natom)]:
                     ki = int(k_idx)
                     near.append((ki, _atom_label(system, ki), float(dists[ki])))
-            elif len(self._parents) == 2 and (ib >> 31) in aim_parent_atom:
-                ki = aim_parent_atom[ib >> 31]
-                near.append((ki, _atom_label(system, ki), 0.0))
+            elif len(self._parents) == 2 and (ib >> REFINEMENT_SHIFT) in aim_parent_atom:
+                ki = aim_parent_atom[ib >> REFINEMENT_SHIFT]
+                near.append((ki, _atom_label(system, ki), float("nan")))
 
             nuc_idx = basin_to_nuc.get(ib)
             if self.kind == "aim":
@@ -1121,10 +1062,7 @@ class Partition:
             if nuc_idx is None:
                 non_nuclear.append(ib)
 
-            pop: float | None = None
-            pa: float | None = None
-            pb: float | None = None
-            kt: float | None = None
+            pop = pa = pb = kt = None
             dip: np.ndarray | None = None
             if res1e is not None and ib in res1e_idx:
                 ri = res1e_idx[ib]
@@ -1163,6 +1101,8 @@ class Partition:
     def classify(self, pts_bohr: np.ndarray) -> dict[str, np.ndarray]:
         ffi, lib = get_ffi_and_lib()
         pts = np.ascontiguousarray(pts_bohr, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[1] != 3:
+            raise ValueError("pts_bohr must have shape (npts, 3)")
         npts = pts.shape[0]
         bids = np.empty(npts, dtype=np.int64)
         conf = np.empty(npts, dtype=np.float64)
@@ -1188,14 +1128,3 @@ class Partition:
                 with contextlib.suppress(Exception):
                     parent.close()
             check_status(rc)
-
-    def __enter__(self) -> Partition:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        if getattr(self, "_handle", 0) != 0:
-            with contextlib.suppress(Exception):
-                self.close()

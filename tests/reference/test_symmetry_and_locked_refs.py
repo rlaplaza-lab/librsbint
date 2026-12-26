@@ -3,26 +3,9 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
+from pyscf import dft, gto, scf
 
 import librsbint as lr
-
-pyscf = pytest.importorskip("pyscf")
-from pyscf import dft, gto, scf  # noqa: E402
-
-
-def _pyscf_rhf_components(mol, mf) -> dict[str, float]:
-    dm = mf.make_rdm1()
-    j_ao, k_ao = mf.get_jk(mol, dm)
-    return {
-        "n_elec": float(mol.nelectron),
-        "kinetic": float(np.einsum("ij,ij->", dm, mol.intor("int1e_kin"))),
-        "v_en": float(np.einsum("ij,ij->", dm, mol.intor("int1e_nuc"))),
-        "e_hartree": float(0.5 * np.einsum("ij,ij->", dm, j_ao)),
-        "e_exchange": float(-0.25 * np.einsum("ij,ij->", dm, k_ao)),
-        "v_nn": float(mol.energy_nuc()),
-        "e_tot": float(mf.e_tot),
-    }
 
 
 def _rotated_methane_atom_str(angle_deg: float = 17.0) -> str:
@@ -47,27 +30,17 @@ def _rotated_methane_atom_str(angle_deg: float = 17.0) -> str:
     )
 
 
-def test_locked_golden_iqa_values():
+def test_locked_golden_iqa_values(h2_sto3g_rhf, lih_sto3g_rhf, pyscf_components):
     """Lock deterministic golden IQA terms on H2 (HF & PBE0) and LiH (HF AIM & ELF)."""
-    backend = "fmm" if lr.features()["fmm3d"] else "direct"
-
     # 1. H2 (STO-3G, HF AIM)
-    mol_h2 = gto.M(atom="H 0 0 -0.7; H 0 0 0.7", basis="sto-3g", unit="Bohr", verbose=0)
-    mf_h2 = scf.RHF(mol_h2).run()
-    ref_h2 = _pyscf_rhf_components(mol_h2, mf_h2)
+    mol_h2, mf_h2 = h2_sto3g_rhf
+    ref_h2 = pyscf_components(mol_h2, mf_h2)
     with lr.from_pyscf(mol_h2, mf_h2) as wf, wf.partition("aim", ngrid_axis=9) as p:
         res = wf.run_iqa(
-            p,
-            method="hf",
-            backend=backend,
-            eps_fmm=1e-7,
-            atol=2e-4,
-            max_depth=5,
-            max_points=25000,
-            rule_order=4,
+            p, method="hf", eps_fmm=1e-7, atol=2e-4, max_depth=5, max_points=25000, rule_order=4
         )
     assert res.diagnostics["assembly_residual"] < 1e-12
-    assert abs(res.totals["e_total_assembled"] - ref_h2["e_tot"]) < 5e-4
+    assert abs(res.totals["e_total_assembled"] - ref_h2["E_tot"]) < 5e-4
     assert np.allclose(res.populations, [1.0, 1.0], atol=2e-4)
     assert np.allclose(res.e_self, [-0.44693, -0.44693], atol=5e-4)
     assert abs(float(res.e_inter[0, 1]) - (-0.222892)) < 5e-4
@@ -88,7 +61,6 @@ def test_locked_golden_iqa_values():
                 p,
                 method="dft_pendas2016",
                 functional="pbe0",
-                backend=backend,
                 eps_fmm=1e-7,
                 atol=2e-4,
                 max_depth=5,
@@ -106,15 +78,13 @@ def test_locked_golden_iqa_values():
         assert np.allclose(res_dft.lambda_scale, [1.0558, 1.0558], atol=5e-4)
 
     # 3. LiH (STO-3G, HF AIM & ELF golden references)
-    mol_lih = gto.M(atom="Li 0 0 0; H 0 0 3.0", basis="sto-3g", unit="Bohr", verbose=0)
-    mf_lih = scf.RHF(mol_lih).run()
-    ref_lih = _pyscf_rhf_components(mol_lih, mf_lih)
+    mol_lih, mf_lih = lih_sto3g_rhf
+    ref_lih = pyscf_components(mol_lih, mf_lih)
     with lr.from_pyscf(mol_lih, mf_lih) as wf:
         with wf.partition("aim", ngrid_axis=9) as p_aim:
             res_aim = wf.run_iqa(
                 p_aim,
                 method="hf",
-                backend=backend,
                 eps_fmm=1e-7,
                 atol=2e-4,
                 max_depth=7,
@@ -125,7 +95,6 @@ def test_locked_golden_iqa_values():
             res_elf = wf.run_iqa(
                 p_elf,
                 method="hf",
-                backend=backend,
                 eps_fmm=1e-7,
                 atol=2e-4,
                 max_depth=7,
@@ -134,7 +103,7 @@ def test_locked_golden_iqa_values():
                 nuclear_policy="by_basin",
             )
 
-    assert abs(res_aim.totals["e_total_assembled"] - ref_lih["e_tot"]) < 1.5e-3
+    assert abs(res_aim.totals["e_total_assembled"] - ref_lih["E_tot"]) < 1.5e-3
     assert np.allclose(res_aim.populations, [2.1438, 1.8561], atol=1.5e-3)
     assert np.allclose(res_aim.e_self, [-7.1301, -0.4385], atol=2.5e-3)
     assert abs(float(res_aim.e_inter[0, 1]) - (-0.29298)) < 2e-3
@@ -142,7 +111,7 @@ def test_locked_golden_iqa_values():
     assert abs(float(res_aim.v_xc[0, 1]) - (-0.05254)) < 1.5e-3
     assert abs(float(res_aim.deloc_matrix[0, 1]) - 0.29085) < 2e-3
 
-    assert abs(res_elf.totals["e_total_assembled"] - ref_lih["e_tot"]) < 1.5e-3
+    assert abs(res_elf.totals["e_total_assembled"] - ref_lih["E_tot"]) < 1.5e-3
     assert np.allclose(res_elf.populations, [2.0195, 1.9804], atol=2e-3)
     assert np.allclose(res_elf.e_self, [-7.1550, -0.3191], atol=3e-3)
     assert abs(float(res_elf.e_inter[0, 1]) - (-0.38761)) < 2.5e-3
@@ -151,9 +120,8 @@ def test_locked_golden_iqa_values():
     assert abs(float(res_elf.deloc_matrix[0, 1]) - 0.15344) < 2e-3
 
 
-def test_methane_td_symmetry_aim_and_elf():
+def test_methane_td_symmetry_aim_and_elf(pyscf_components):
     """Verify CH4 (Td, STO-3G) full HF-IQA recovery and Td equivalence across AIM and ELF."""
-    backend = "fmm" if lr.features()["fmm3d"] else "direct"
     a = 2.06 / np.sqrt(3.0)
     mol_axis = gto.M(
         atom=f"C 0 0 0; H {a} {a} {a}; H {a} {-a} {-a}; H {-a} {a} {-a}; H {-a} {-a} {a}",
@@ -162,14 +130,12 @@ def test_methane_td_symmetry_aim_and_elf():
         verbose=0,
     )
     mf_axis = scf.RHF(mol_axis).run()
-    ref_axis = _pyscf_rhf_components(mol_axis, mf_axis)
+    ref_axis = pyscf_components(mol_axis, mf_axis)
 
-    # 1. Axis-aligned CH4 AIM full HF-IQA
     with lr.from_pyscf(mol_axis, mf_axis) as wf, wf.partition("aim", ngrid_axis=9) as p_aim:
         res_aim = wf.run_iqa(
             p_aim,
             method="hf",
-            backend=backend,
             eps_fmm=1e-5,
             atol=1e-3,
             max_depth=7,
@@ -182,7 +148,7 @@ def test_methane_td_symmetry_aim_and_elf():
     assert res_aim.all_nuclei_assigned is True
     assert res_aim.diagnostics["assembly_residual"] < 1e-12
     assert abs(float(np.sum(res_aim.populations)) - ref_axis["n_elec"]) < 5e-3
-    assert abs(res_aim.totals["e_total_assembled"] - ref_axis["e_tot"]) < 5e-3
+    assert abs(res_aim.totals["e_total_assembled"] - ref_axis["E_tot"]) < 5e-3
 
     c_idx = next(i for i, lbl in enumerate(res_aim.basin_labels) if lbl.startswith("C"))
     h_idx = [i for i, lbl in enumerate(res_aim.basin_labels) if lbl.startswith("H")]
@@ -199,16 +165,14 @@ def test_methane_td_symmetry_aim_and_elf():
     assert 5.75 < float(res_aim.populations[c_idx]) < 5.95
     assert 1.00 < float(np.mean(res_aim.populations[h_idx])) < 1.08
 
-    # 2. Rotated Td CH4 ELF full HF-IQA (off Cartesian diagonal separatrices)
     mol_rot = gto.M(atom=_rotated_methane_atom_str(17.0), basis="sto-3g", unit="Bohr", verbose=0)
     mf_rot = scf.RHF(mol_rot).run()
-    assert abs(float(mf_rot.e_tot) - ref_axis["e_tot"]) < 1e-10
+    assert abs(float(mf_rot.e_tot) - ref_axis["E_tot"]) < 1e-10
 
     with lr.from_pyscf(mol_rot, mf_rot) as wf, wf.partition("elf", ngrid_axis=9) as p_elf:
         res_elf = wf.run_iqa(
             p_elf,
             method="hf",
-            backend=backend,
             eps_fmm=1e-5,
             atol=1e-3,
             max_depth=7,
@@ -222,7 +186,7 @@ def test_methane_td_symmetry_aim_and_elf():
     assert res_elf.all_nuclei_assigned is True
     assert res_elf.diagnostics["assembly_residual"] < 1e-12
     assert abs(float(np.sum(res_elf.populations)) - ref_axis["n_elec"]) < 5e-3
-    assert abs(res_elf.totals["e_total_assembled"] - ref_axis["e_tot"]) < 0.10
+    assert abs(res_elf.totals["e_total_assembled"] - ref_axis["E_tot"]) < 0.10
 
     core_idx = next(i for i, lbl in enumerate(res_elf.basin_labels) if lbl.startswith("C("))
     val_idx = [i for i, lbl in enumerate(res_elf.basin_labels) if lbl.startswith("V(")]
@@ -236,9 +200,8 @@ def test_methane_td_symmetry_aim_and_elf():
     assert np.ptp(vv_einter) < 2e-2
 
 
-def test_benzene_d6h_symmetry_aim_and_elf():
+def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
     """Verify C6H6 (D6h, STO-3G) AIM (12 basins) and ELF (24 basins) symmetry and aromaticity."""
-    backend = "fmm" if lr.features()["fmm3d"] else "direct"
     rcc, rch = 2.63, 2.05
     atoms = []
     for k in range(6):
@@ -247,17 +210,16 @@ def test_benzene_d6h_symmetry_aim_and_elf():
         atoms.append(f"H {(rcc + rch) * np.cos(th):.8f} {(rcc + rch) * np.sin(th):.8f} 0.0")
     mol = gto.M(atom="; ".join(atoms), basis="sto-3g", unit="Bohr", verbose=0)
     mf = scf.RHF(mol).run()
-    ref = _pyscf_rhf_components(mol, mf)
+    ref = pyscf_components(mol, mf)
 
     with lr.from_pyscf(mol, mf) as wf:
-        # 1. Benzene AIM (12 basins): 1e + Coulomb J_AB + delocalization indices
         with wf.partition("aim", ngrid_axis=9) as p_aim:
             lbls_aim = p_aim.basin_labels(wf.system)
             with wf.grid(
                 p_aim, atol=2e-3, init_level=2, max_depth=7, max_points=70000, rule_order=4
             ) as g_aim:
                 r1_aim = lr.integrate_1e(g_aim, p_aim, wf.system, wf.basis, wf.state, duffy_order=4)
-                j_aim = lr.coulomb_matrix(g_aim, wf.basis, wf.state, backend=backend, eps_fmm=1e-5)
+                j_aim = lr.coulomb_matrix(g_aim, wf.basis, wf.state, eps_fmm=1e-5)
                 ov_aim = lr.basin_overlaps(g_aim, wf.basis, wf.state)
 
         assert len(lbls_aim) == 12
@@ -266,8 +228,8 @@ def test_benzene_d6h_symmetry_aim_and_elf():
         assert len(c_idx) == 6 and len(h_idx) == 6
 
         assert abs(float(np.sum(r1_aim["populations"])) - ref["n_elec"]) < 5e-3
-        assert abs(float(np.sum(r1_aim["kinetic_tau"])) - ref["kinetic"]) < 0.35
-        assert abs(float(j_aim["e_hartree"]) - ref["e_hartree"]) < 0.50
+        assert abs(float(np.sum(r1_aim["kinetic_tau"])) - ref["T"]) < 0.35
+        assert abs(float(j_aim["e_hartree"]) - ref["E_H"]) < 0.50
 
         c_pops = r1_aim["populations"][c_idx]
         h_pops = r1_aim["populations"][h_idx]
@@ -275,12 +237,10 @@ def test_benzene_d6h_symmetry_aim_and_elf():
         assert np.ptp(r1_aim["kinetic_tau"][h_idx]) < 1e-2
         assert np.ptp(c_pops) < 0.12
         assert np.ptp(r1_aim["kinetic_tau"][c_idx]) < 0.25
-        # D2h mirror-pair equivalence on Cartesian grid
         assert abs(float(c_pops[0] - c_pops[3])) < 3e-3
         assert abs(float(c_pops[1] - c_pops[5])) < 3e-3
         assert abs(float(c_pops[2] - c_pops[4])) < 3e-3
 
-        # Aromatic delocalization indices: ortho > para > meta > 0 with D6h equivalence
         deloc = ov_aim["deloc_matrix"]
         ortho = [float(deloc[c_idx[i], c_idx[(i + 1) % 6]]) for i in range(6)]
         meta = [float(deloc[c_idx[i], c_idx[(i + 2) % 6]]) for i in range(6)]
@@ -292,7 +252,6 @@ def test_benzene_d6h_symmetry_aim_and_elf():
         assert np.ptp(ch_deloc) < 8e-3
         assert float(np.mean(ortho)) > float(np.mean(para)) > float(np.mean(meta)) > 0.0
 
-        # 2. Benzene ELF (24 aromatic basins: 6 C(C), 6 V(C,H), 12 V(C,C) pi pairs)
         with wf.partition("elf", ngrid_axis=11) as p_elf:
             lbls_elf = p_elf.basin_labels(wf.system)
             with wf.grid(

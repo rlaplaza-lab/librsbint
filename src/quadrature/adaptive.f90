@@ -1,22 +1,29 @@
 module librsbint_adaptive
-  use librsbint_kinds,           only: dp, i32, i64
-  use librsbint_errors,          only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
-  use librsbint_labels,          only: CLASS_OK, BASIN_AMBIGUOUS
-  use librsbint_cell,            only: octree_cell_t, CELL_STATE_EXTERIOR
-  use librsbint_partition,       only: partition_t
-  use librsbint_octree,          only: octree_t, octree_init_uniform, octree_classify_all, &
-                                       octree_refine_mask
-  use librsbint_field_api,       only: field_t
-  use librsbint_cell_rules,      only: eval_cell_points_classified
-  use librsbint_error_estimator, only: estimate_cell_error
-  use librsbint_omp_utils,       only: compensated_sum_dp
+  use librsbint_kinds,      only: dp, i32, i64
+  use librsbint_config,     only: DEFAULT_QUAD_ATOL, DEFAULT_QUAD_RTOL, DEFAULT_QUAD_INIT_LEVEL, &
+                                  DEFAULT_QUAD_MAX_DEPTH, DEFAULT_QUAD_MAX_POINTS, DEFAULT_QUAD_RULE_ORDER
+  use librsbint_errors,     only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
+  use librsbint_labels,     only: BASIN_AMBIGUOUS
+  use librsbint_utils,      only: sort_indices_by_dp
+  use librsbint_cell,       only: octree_cell_t, CELL_STATE_INTERIOR, CELL_STATE_EXTERIOR
+  use librsbint_partition,  only: partition_t
+  use librsbint_octree,     only: octree_t, octree_init_uniform, octree_classify_all, &
+                                  octree_refine_mask
+  use librsbint_field_api,  only: field_t
+  use librsbint_cell_rules, only: eval_cell_points_classified, eval_cell_rule_scalar
+  use librsbint_omp_utils,  only: compensated_sum_dp
   implicit none
   private
+
+  real(dp), parameter :: GEOM_ERR_FLOOR_COEF = 0.05_dp
+  real(dp), parameter :: NUC_TIER_REL_BAND   = 0.75_dp
+  real(dp), parameter :: NUC_TIER_STEP_FRAC  = 0.40_dp
+  real(dp), parameter :: ERR_MARK_REL_FLOOR  = 0.05_dp
 
   type, public :: quadrature_t
     integer(i64) :: nq                    = 0_i64
     integer(i32) :: ncells                = 0_i32
-    integer(i32) :: rule_order            = 4_i32
+    integer(i32) :: rule_order            = DEFAULT_QUAD_RULE_ORDER
     integer(i32) :: max_level             = 0_i32
     integer(i64) :: source_partition_hash = 0_i64
     integer(i64) :: field_hash            = 0_i64
@@ -26,9 +33,8 @@ module librsbint_adaptive
     real(dp)     :: est_err_geometry      = 0.0_dp
     real(dp)     :: est_err_total         = 0.0_dp
     integer(i64) :: n_ambiguous_pts       = 0_i64
-    real(dp)     :: target_atol           = 1.0e-5_dp
+    real(dp)     :: target_atol           = DEFAULT_QUAD_ATOL
 
-    ! Morton-sorted active leaves and contiguous point cloud
     type(octree_cell_t), allocatable :: cells(:)
     integer(i64), allocatable :: cell_offsets(:)  ! (ncells + 1), 1-based CSR offsets
     real(dp),     allocatable :: x(:,:)           ! (3, nq)
@@ -42,8 +48,42 @@ module librsbint_adaptive
 
 contains
 
+  ! Estimate local integration error on an octree leaf comparing order_lo vs order_hi rules.
+  subroutine estimate_cell_error(cell, part, order_lo, order_hi, integral_hi, &
+                                 err_smooth, err_geom, err, fld)
+    type(octree_cell_t), intent(in) :: cell
+    type(partition_t),   intent(in) :: part
+    integer(i32),        intent(in) :: order_lo, order_hi
+    real(dp),            intent(out) :: integral_hi, err_smooth, err_geom
+    type(error_t),       intent(inout) :: err
+    type(field_t),       intent(in), optional :: fld
+
+    real(dp) :: i_lo, abs_lo, amb_lo, i_hi, abs_hi, amb_hi, diff
+
+    integral_hi = 0.0_dp
+    err_smooth  = 0.0_dp
+    err_geom    = 0.0_dp
+    if (cell%state == CELL_STATE_EXTERIOR) then
+      call err%clear(); return
+    end if
+
+    call eval_cell_rule_scalar(cell, part, order_lo, i_lo, abs_lo, amb_lo, err, fld=fld)
+    if (.not. err%is_ok()) return
+    call eval_cell_rule_scalar(cell, part, order_hi, i_hi, abs_hi, amb_hi, err, fld=fld)
+    if (.not. err%is_ok()) return
+
+    integral_hi = i_hi
+    diff = abs(i_hi - i_lo)
+    if (cell%state == CELL_STATE_INTERIOR) then
+      err_smooth = diff
+    else
+      err_geom = max(diff, GEOM_ERR_FLOOR_COEF * max(abs_hi, abs_lo) / real(order_hi, dp)) + amb_hi
+    end if
+    call err%clear()
+  end subroutine estimate_cell_error
+
   ! Build an error-controlled adaptive quadrature point cloud on an octree over [bbox_min, bbox_max].
-  ! Uses a global worst-error refinement priority strategy (separating geometric vs smooth error).
+  ! Caches per-cell error estimates across iterations so only newly split children are re-evaluated.
   subroutine build_adaptive_quadrature(part, bbox_min, bbox_max, quad, err, &
                                        fld, nuc_coords, nuc_h_targets, atol, rtol, &
                                        init_level, max_depth, max_points, rule_order, &
@@ -63,20 +103,20 @@ contains
     real(dp) :: tol_a, tol_r, tot_int, tot_es, tot_eg, tot_err, budget, thresh
     real(dp) :: rord_scale, max_ratio, ratio_i
     integer(i32) :: lvl0, dmax, rord, ord_lo, ord_hi, i, iter, max_iter, n_active
-    integer(i32) :: n_mark, k_cap, n_pts_cell, n_to_split, istat
-    integer(i64) :: pmax, nq_est, offset, n_amb
+    integer(i32) :: n_mark, k_cap, n_pts_cell, npts_out, n_to_split, istat
+    integer(i64) :: pmax, nq_est, offset, n_amb, step_pts
     real(dp), allocatable :: cell_int(:), cell_es(:), cell_eg(:), cell_etot(:)
     integer(i32), allocatable :: order_idx(:)
     logical, allocatable :: mask(:)
     type(error_t) :: local_err
-    logical :: any_err, drop_ext
+    logical :: any_err, drop_ext, has_fld
 
-    tol_a = 1.0e-5_dp;    if (present(atol))       tol_a = atol
-    tol_r = 1.0e-6_dp;    if (present(rtol))       tol_r = rtol
-    lvl0  = 2_i32;        if (present(init_level)) lvl0  = init_level
-    dmax  = 7_i32;        if (present(max_depth))  dmax  = max_depth
-    pmax  = 500000_i64;   if (present(max_points)) pmax  = max_points
-    rord  = 4_i32;        if (present(rule_order)) rord  = rule_order
+    tol_a = DEFAULT_QUAD_ATOL;       if (present(atol))       tol_a = atol
+    tol_r = DEFAULT_QUAD_RTOL;       if (present(rtol))       tol_r = rtol
+    lvl0  = DEFAULT_QUAD_INIT_LEVEL; if (present(init_level)) lvl0  = init_level
+    dmax  = DEFAULT_QUAD_MAX_DEPTH;  if (present(max_depth))  dmax  = max_depth
+    pmax  = DEFAULT_QUAD_MAX_POINTS; if (present(max_points)) pmax  = max_points
+    rord  = DEFAULT_QUAD_RULE_ORDER; if (present(rule_order)) rord  = rule_order
 
     if (rord < 2_i32 .or. rord > 12_i32) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "rule_order must be in [2, 12]")
@@ -85,19 +125,14 @@ contains
     ord_lo = max(2_i32, rord - 2_i32)
     ord_hi = rord
     if (ord_lo == ord_hi) ord_hi = rord + 2_i32
+    has_fld = present(fld)
 
     call octree_init_uniform(bbox_min, bbox_max, lvl0, tree, err)
     if (.not. err%is_ok()) return
 
-    if (present(nuc_coords)) then
-      call octree_classify_all(tree, part, err, nuc_coords=nuc_coords, &
-                               nuc_h_targets=nuc_h_targets)
-    else
-      call octree_classify_all(tree, part, err)
-    end if
+    call octree_classify_all(tree, part, err, nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
     if (.not. err%is_ok()) return
 
-    ! Drop exterior cells only for non-exhaustive (bounded implicit) partitions
     drop_ext = (.not. part%exhaustive)
     max_iter = max(1_i32, 3_i32 * (dmax - lvl0 + 1_i32))
 
@@ -106,7 +141,6 @@ contains
     tot_err = 0.0_dp
 
     do iter = 1_i32, max_iter
-      ! Count current active non-exterior points
       n_active = 0_i32
       do i = 1_i32, tree%ncells
         if (tree%cells(i)%state /= CELL_STATE_EXTERIOR) n_active = n_active + 1_i32
@@ -114,8 +148,7 @@ contains
       nq_est = int(n_active, i64) * int(rord * rord * rord, i64)
       k_cap  = int(max(1_i64, (pmax - nq_est) / (7_i64 * int(rord * rord * rord, i64))), i32)
 
-      ! Priority 0: resolve most under-resolved nuclear-cusp tier first (ratio = side / h_target)
-      ! so heavy-atom 1s cores refine before light atoms and symmetry-equivalent tiers split together.
+      ! Priority 0: resolve most under-resolved nuclear-cusp tier first
       if (iter < max_iter .and. nq_est < pmax) then
         rord_scale = real(rord, dp) / 4.0_dp
         max_ratio = 0.0_dp
@@ -136,16 +169,15 @@ contains
             if (tree%cells(i)%has_nucleus .and. tree%cells(i)%nuc_h_target > 0.0_dp .and. &
                 tree%cells(i)%level < dmax) then
               ratio_i = tree%cells(i)%side / (tree%cells(i)%nuc_h_target * rord_scale)
-              if (ratio_i >= 0.75_dp * max_ratio .and. ratio_i > 1.0_dp) then
+              if (ratio_i >= NUC_TIER_REL_BAND * max_ratio .and. ratio_i > 1.0_dp) then
                 mask(i) = .true.
                 n_to_split = n_to_split + 1_i32
               end if
             end if
           end do
-          ! Only split the full symmetry tier when it fits within k_cap and <= 40% of max_points
+          step_pts = 7_i64 * int(n_to_split, i64) * int(rord * rord * rord, i64)
           if (n_to_split > 0_i32 .and. n_to_split <= k_cap .and. &
-              nq_est + int(7_i64 * int(n_to_split, i64) * int(rord * rord * rord, i64), i64) <= &
-              max(nq_est, int(0.40_dp * real(pmax, dp), i64) + int(n_active, i64) * int(rord * rord * rord, i64))) then
+              step_pts <= int(NUC_TIER_STEP_FRAC * real(pmax, dp), i64)) then
             call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
                                     nuc_h_targets=nuc_h_targets, &
                                     max_level_cap=dmax, drop_exterior=drop_ext)
@@ -159,49 +191,38 @@ contains
 
       allocate(cell_int(tree%ncells), cell_es(tree%ncells), cell_eg(tree%ncells), &
                cell_etot(tree%ncells), order_idx(tree%ncells), mask(tree%ncells))
-      cell_int  = 0.0_dp
-      cell_es   = 0.0_dp
-      cell_eg   = 0.0_dp
-      cell_etot = 0.0_dp
-      any_err   = .false.
+      any_err = .false.
 
-      if (present(fld)) then
-        !$omp parallel default(none) &
-        !$omp shared(tree, part, fld, ord_lo, ord_hi, cell_int, cell_es, cell_eg, cell_etot, any_err) &
-        !$omp private(i, local_err)
-        call local_err%clear()
-        !$omp do schedule(dynamic, 4)
-        do i = 1_i32, tree%ncells
-          call estimate_cell_error(tree%cells(i), part, ord_lo, ord_hi, &
-                                   cell_int(i), cell_es(i), cell_eg(i), local_err, fld=fld)
-          cell_etot(i) = cell_es(i) + cell_eg(i)
-          tree%cells(i)%err_est = cell_etot(i)
+      !$omp parallel default(none) &
+      !$omp shared(tree, part, fld, has_fld, ord_lo, ord_hi, cell_int, cell_es, cell_eg, cell_etot, any_err) &
+      !$omp private(i, local_err)
+      call local_err%clear()
+      !$omp do schedule(dynamic, 4)
+      do i = 1_i32, tree%ncells
+        if (.not. tree%cells(i)%err_valid) then
+          if (has_fld) then
+            call estimate_cell_error(tree%cells(i), part, ord_lo, ord_hi, &
+                                     tree%cells(i)%int_est, tree%cells(i)%err_smooth, &
+                                     tree%cells(i)%err_geom, local_err, fld=fld)
+          else
+            call estimate_cell_error(tree%cells(i), part, ord_lo, ord_hi, &
+                                     tree%cells(i)%int_est, tree%cells(i)%err_smooth, &
+                                     tree%cells(i)%err_geom, local_err)
+          end if
+          tree%cells(i)%err_est   = tree%cells(i)%err_smooth + tree%cells(i)%err_geom
+          tree%cells(i)%err_valid = local_err%is_ok()
           if (.not. local_err%is_ok()) then
             !$omp atomic write
             any_err = .true.
           end if
-        end do
-        !$omp end do
-        !$omp end parallel
-      else
-        !$omp parallel default(none) &
-        !$omp shared(tree, part, ord_lo, ord_hi, cell_int, cell_es, cell_eg, cell_etot, any_err) &
-        !$omp private(i, local_err)
-        call local_err%clear()
-        !$omp do schedule(dynamic, 4)
-        do i = 1_i32, tree%ncells
-          call estimate_cell_error(tree%cells(i), part, ord_lo, ord_hi, &
-                                   cell_int(i), cell_es(i), cell_eg(i), local_err)
-          cell_etot(i) = cell_es(i) + cell_eg(i)
-          tree%cells(i)%err_est = cell_etot(i)
-          if (.not. local_err%is_ok()) then
-            !$omp atomic write
-            any_err = .true.
-          end if
-        end do
-        !$omp end do
-        !$omp end parallel
-      end if
+        end if
+        cell_int(i)  = tree%cells(i)%int_est
+        cell_es(i)   = tree%cells(i)%err_smooth
+        cell_eg(i)   = tree%cells(i)%err_geom
+        cell_etot(i) = tree%cells(i)%err_est
+      end do
+      !$omp end do
+      !$omp end parallel
 
       if (any_err) then
         deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
@@ -220,17 +241,15 @@ contains
         exit
       end if
 
-      ! Sort cells descending by cell_etot (global error priority queue)
       do i = 1_i32, tree%ncells
         order_idx(i) = i
       end do
-      call sort_indices_desc(order_idx, cell_etot)
+      call sort_indices_by_dp(order_idx, cell_etot, descending=.true.)
 
-      ! Mark worst refinable cells accounting for the error excess, respecting max_points cap
-      mask = .false.
-      thresh = max(0.05_dp * cell_etot(order_idx(1)), budget / real(max(1_i32, n_active * 4_i32), dp))
+      mask   = .false.
+      thresh = max(ERR_MARK_REL_FLOOR * cell_etot(order_idx(1)), budget / real(max(1_i32, n_active * 4_i32), dp))
 
-      n_mark = 0_i32
+      n_mark     = 0_i32
       n_to_split = 0_i32
       do i = 1_i32, tree%ncells
         if (n_mark >= k_cap) exit
@@ -238,7 +257,7 @@ contains
         if (tree%cells(order_idx(i))%state == CELL_STATE_EXTERIOR) cycle
         if (tree%cells(order_idx(i))%level >= dmax) cycle
         mask(order_idx(i)) = .true.
-        n_mark = n_mark + 1_i32
+        n_mark     = n_mark + 1_i32
         n_to_split = n_to_split + 1_i32
       end do
 
@@ -247,13 +266,9 @@ contains
         exit
       end if
 
-      if (present(nuc_coords)) then
-        call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
-                                nuc_h_targets=nuc_h_targets, &
-                                max_level_cap=dmax, drop_exterior=drop_ext)
-      else
-        call octree_refine_mask(tree, mask, part, err, max_level_cap=dmax, drop_exterior=drop_ext)
-      end if
+      call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
+                              nuc_h_targets=nuc_h_targets, &
+                              max_level_cap=dmax, drop_exterior=drop_ext)
       deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
       if (.not. err%is_ok()) return
     end do
@@ -305,13 +320,13 @@ contains
     n_amb   = 0_i64
 
     !$omp parallel default(none) shared(quad, part, rord, n_pts_cell, any_err) &
-    !$omp private(i, offset, local_err) reduction(+:n_amb)
+    !$omp private(i, offset, npts_out, local_err) reduction(+:n_amb)
     call local_err%clear()
     !$omp do schedule(dynamic, 4)
     do i = 1_i32, quad%ncells
       offset = quad%cell_offsets(i)
       call eval_cell_points_classified( &
-        quad%cells(i), part, rord, n_pts_cell, &
+        quad%cells(i), part, rord, npts_out, &
         quad%x(:, offset:offset + n_pts_cell - 1_i64), &
         quad%w(offset:offset + n_pts_cell - 1_i64), &
         quad%basin_id(offset:offset + n_pts_cell - 1_i64), &
@@ -333,42 +348,5 @@ contains
     end if
     call err%clear()
   end subroutine build_adaptive_quadrature
-
-  subroutine sort_indices_desc(idx, vals)
-    integer(i32), intent(inout) :: idx(:)
-    real(dp),     intent(in)    :: vals(:)
-    integer(i32) :: n, i, tmp
-
-    n = size(idx, kind=i32)
-    if (n <= 1_i32) return
-    do i = n / 2_i32, 1_i32, -1_i32
-      call sift_desc(idx, vals, i, n)
-    end do
-    do i = n, 2_i32, -1_i32
-      tmp = idx(1); idx(1) = idx(i); idx(i) = tmp
-      call sift_desc(idx, vals, 1_i32, i - 1_i32)
-    end do
-  end subroutine sort_indices_desc
-
-  subroutine sift_desc(idx, vals, s, e)
-    integer(i32), intent(inout) :: idx(:)
-    real(dp),     intent(in)    :: vals(:)
-    integer(i32), intent(in)    :: s, e
-    integer(i32) :: root, child, sw, tmp
-
-    root = s
-    do while (2_i32 * root <= e)
-      child = 2_i32 * root
-      sw    = root
-      ! Min-heap on vals so heapsort produces descending order
-      if (vals(idx(sw)) > vals(idx(child))) sw = child
-      if (child + 1_i32 <= e) then
-        if (vals(idx(sw)) > vals(idx(child + 1_i32))) sw = child + 1_i32
-      end if
-      if (sw == root) exit
-      tmp = idx(root); idx(root) = idx(sw); idx(sw) = tmp
-      root = sw
-    end do
-  end subroutine sift_desc
 
 end module librsbint_adaptive

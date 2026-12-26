@@ -2,10 +2,14 @@ program test_topology
   use librsbint_kinds,           only: dp, i32, i64
   use librsbint_errors,          only: error_t
   use librsbint_labels,          only: CLASS_OK, CLASS_OUTSIDE, CLASS_AMBIGUOUS, &
-                                       combine_basin_ids, split_combined_basin_id
+                                       split_combined_basin_id
+  use librsbint_cell,            only: octree_cell_t, CELL_STATE_BOUNDARY
+  use librsbint_boundary,        only: classify_octree_cell
   use librsbint_field_api,       only: field_t, field_make_analytic_gauss
+  use librsbint_test_utils,      only: assert_ok
   use librsbint_partition,       only: partition_t, PART_KIND_GRADIENT_FIELD, &
-                                       IMPLICIT_SPHERE, IMPLICIT_TWO_SPHERES, IMPLICIT_HALFSPACE, &
+                                       IMPLICIT_SPHERE, IMPLICIT_ELLIPSOID, &
+                                       IMPLICIT_TWO_SPHERES, IMPLICIT_HALFSPACE, &
                                        BOOL_INTERSECTION, BOOL_COMMON_REFINEMENT, &
                                        partition_make_implicit, partition_make_boolean
   use librsbint_critical_points, only: find_critical_point, CP_MODE_ANY, CP_TYPE_BOND
@@ -17,8 +21,9 @@ program test_topology
   implicit none
 
   type(field_t), target :: fld
-  type(partition_t), target :: part_g, part_s1, part_s2, part_hs, part_bool, part_cr
+  type(partition_t), target :: part_g, part_s1, part_s2, part_hs, part_bool, part_cr, part_tiny
   type(octree_t) :: tree
+  type(octree_cell_t) :: probe_cell
   type(error_t) :: err
   real(dp) :: centers(3, 2), alphas(2), amps(2), bmin(3), bmax(3)
   real(dp) :: cp_pos(3), cp_val, eigs(3), conf, vol_tot, expected_vol
@@ -98,9 +103,25 @@ program test_topology
 
   ! Common refinement of sphere (basin 1) and double-Gaussian (basins 1, 2)
   call partition_make_boolean(BOOL_COMMON_REFINEMENT, part_g, part_s1, part_cr, err)
+  call assert_ok(err, "common refinement")
   call classify_point(part_cr, [0.0_dp, 0.0_dp, 0.5_dp], bid, conf, st, err)
+  call assert_ok(err, "classify common refinement")
   call split_combined_basin_id(bid, id1, id2)
   if (st /= CLASS_OK .or. id1 /= 2_i64 .or. id2 /= 1_i64) error stop "common refinement ID failed"
+
+  ! 4. Regression: coarse cell containing a small ellipsoid whose 27 stencil points are all OUTSIDE must be BOUNDARY
+  call partition_make_implicit(IMPLICIT_ELLIPSOID, bmin, bmax, [0.35_dp, 0.35_dp, 0.35_dp], &
+                               [0.10_dp, 0.08_dp, 0.06_dp], part_tiny, err, basin_id=1_i64)
+  call assert_ok(err, "tiny ellipsoid")
+  probe_cell%xmin = [-2.0_dp, -2.0_dp, -2.0_dp]
+  probe_cell%xmax = [ 2.0_dp,  2.0_dp,  2.0_dp]
+  probe_cell%side = 4.0_dp
+  probe_cell%level = 0_i32
+  call classify_octree_cell(part_tiny, probe_cell, err)
+  call assert_ok(err, "classify_octree_cell")
+  if (probe_cell%state /= CELL_STATE_BOUNDARY) then
+    error stop "Coarse cell enclosing an attractor with exterior stencil must be CELL_STATE_BOUNDARY"
+  end if
 
   write(*, '(A)') "test_topology PASSED"
 end program test_topology

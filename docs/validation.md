@@ -15,17 +15,28 @@
 | `test_hf_exchange` | M6 HF determinant exchange & delocalization | 1e $J+X=0$, 2e $X = -\frac{1}{2}J$, FMM vs Direct, fractional-occ rejection |
 | `test_dft_pendas2016` | M7 Libxc C ABI & Francisco 2016 algebra | HF limit $\lambda_A=1$, exact additivity (`< 1e-14`), ghost-basin guard, CAM/VV10 & ELF rejection |
 | `test_rdm2` | M8 2-RDM validation & indefinite factorization | CI indefinite eigenvalues, physicist==chemist ordering, bad-trace `INVARIANT` error, HF 2-RDM == $J+X$ (`0.00E+00`) |
-| `test_screening_lowrank` | M9 $L^1$–$L^2$ Coulomb bound, screening, low-rank, pivoted Cholesky | Certified bound $\ge$ exact self-energy, actual $\Delta E \le$ budget (`5.6e-14`), exact rank-2 Cholesky |
+| `test_screening_lowrank` | M9 $L^1$–$L^2$ Coulomb bound & orbital-pair screening | Certified bound $\ge$ exact self-energy, actual $\Delta E \le$ budget (`5.6e-14`) |
+| `test_nearfield_graph` | Near-field spatial hash & cell neighbor graph | Exact parity with brute-force neighbor enumeration |
+| `test_localization` | Löwdin Pipek–Mezey orbital localization | Orthogonality preservation, convergence, unitary invariance |
 
 ## 2. Python & PySCF Reference Suite (`pytest`)
-- `tests/python/test_smoke_m0.py`: library version, features, HDF5 v0.1 schema round-trip, handle lifecycle.
-- `tests/python/test_topology_m2.py`: implicit domains, disconnected spheres, boolean intersections, QTAIM/ELF attractors.
-- `tests/reference/test_fields_pyscf.py`: AO values/gradients/Laplacians, $\rho$, $\tau$, ELF vs PySCF `eval_gto`/`eval_rho` (`H`, `He`, `H2`, `LiH` cart, `H2O def2-SVP`, `< 1e-11`).
-- `tests/reference/test_quadrature_1e_pyscf.py`: populations, kinetic energy gauge ($\tau$ vs Laplacian), $V_{en}$ nuclear Duffy vs PySCF (`He`, `H2`, `LiH`).
-- `tests/reference/test_coulomb_pyscf.py`: Direct vs FMM3D classical Coulomb $J_{AB}$ vs PySCF $E_H$ (`He`, `H2`, `LiH`, max $|\Delta J| < 10^{-10}$).
-- `tests/reference/test_hf_iqa_pyscf.py`: Full HF-IQA energy reconstruction vs PySCF, occupied-orbital unitary rotation invariance (`< 1e-11`), delocalization sum rule, `H2O` ELF `nuclear_policy="separate"`, HDF5 results export.
+- `tests/python/test_smoke.py`: library version, features, handle lifecycle, closed-handle and input shape validation.
+- `tests/python/test_hdf5_schema.py`: HDF5 v0.1 schema round-trip, atomic write cleanup, `normalization_convention` handling.
+- `tests/python/test_partition_targeting.py`: `PartitionReport`, `BasinGroups`, `Results.group`/`coarsen`/UTF-8 HDF5 round-trip, and pure-NumPy adapter regression tests.
+- `tests/reference/test_pyscf_fields.py`: AO values/gradients/Laplacians, $\rho$, $\tau$, ELF vs PySCF `eval_gto`/`eval_rho` (`H`, `He`, `H2`, `LiH` cart, `H2O def2-SVP`, `< 1e-11`).
+- `tests/reference/test_topology_molecules.py`: molecular QTAIM, ELF, and QTAIM $\cap$ ELF topology (`H2`, `H2O`).
+- `tests/reference/test_one_electron_conservation.py`: populations, kinetic energy gauge ($\tau$ vs Laplacian), $V_{en}$ nuclear Duffy vs PySCF (`He`, `H2`, `LiH`).
+- `tests/reference/test_fmm_vs_direct.py`: Direct Coulomb conventions and Direct vs FMM3D classical Coulomb $J_{AB}$ vs PySCF $E_H$ (`He`, `H2`, `LiH`).
+- `tests/reference/test_hf_iqa_pyscf.py`: Full HF-IQA energy reconstruction vs PySCF, occupied-orbital unitary rotation invariance (`< 1e-11`), delocalization sum rule, HDF5 results export.
 - `tests/reference/test_dft_pendas2016_pyscf.py`: LDA (`SVWN`), GGA (`PBE`), global hybrids (`B3LYP`, `PBE0`) on `H2`, open-shell UKS `H` atom, polar `LiH` PBE0 + CAM-B3LYP and non-atomic ELF gate enforcement.
 - `tests/reference/test_correlated_iqa_pyscf.py`: Stretched `H2` ($R=2.5\,a_0$, 6-31G) `CASSCF(2,2)` exact 2-RDM IQA and `He` (6-31G) `MP2` IQA with transparent perturbative contraction audit.
+- `tests/reference/test_elf_integration_pyscf.py`: `H2O` (6-31G) and `C2H4` (STO-3G) ELF basin integration, Silvi variance/covariance sum rules, and QTAIM $\cap$ ELF populations.
+- `tests/reference/test_iqa_partition_recovery_pyscf.py`: Total-energy recovery and built-in coarsening invariance across QTAIM, ELF, and QTAIM $\cap$ ELF (`LiH`, `H2O`).
+- `tests/reference/test_partition_first_api.py`: Unified `Wavefunction.partition` / `run_iqa` workflows, boolean `&` partitions, and generic scalar-field basins.
+- `tests/reference/test_partition_targeting_pyscf.py`: Two-stage partition inspection, upfront vs post-hoc fragment grouping, and non-atomic ELF targeting.
+- `tests/reference/test_scaling_features_pyscf.py`: Pipek–Mezey localization invariance (RKS & UKS), active-space CAS 2-RDM parity, and fragment-group IQA additivity.
+- `tests/reference/test_symmetry_and_locked_refs.py`: Locked golden IQA values (`H2`, `LiH`) and $T_d$ (`CH4`) / $D_{6h}$ (`C6H6`) symmetry tests.
+- `tests/reference/test_wavefunction_adapters.py`: Analytic AO overlap (`s`–`f`), `.wfn`, `.wfx`, `.fchk`, `.molden` (PySCF & ORCA), PySCF, Psi4, and raw NumPy density-matrix adapters.
 
 ## 3. Running the Full Matrix
 ```bash

@@ -142,6 +142,6 @@ program test_localization
     error stop "Screened exchange accuracy check failed"
   end if
 
-  write(*, '(A,I3,A,I2,A,I2,A,ES10.2,A,ES10.2)') "test_localization PASSED (sweeps=", nsweeps, &
-    ", kept=", srep_loc%n_kept, "/", srep_loc%n_total, ", inv_err=", diff_x, ", scr_err=", diff_scr
+  write(*, '(A,I3,A,I2,A,I2,A,ES10.2,A,ES10.2,A)') "test_localization PASSED (sweeps=", nsweeps, &
+    ", kept=", srep_loc%n_kept, "/", srep_loc%n_total, ", inv_err=", diff_x, ", scr_err=", diff_scr, ")"
 end program test_localization

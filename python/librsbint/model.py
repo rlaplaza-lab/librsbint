@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import contextlib
 from pathlib import Path
 
 import numpy as np
 
-from ._ffi import check_status, get_ffi_and_lib
+from ._common import resolve_norm_mode
+from ._ffi import _OwnedHandle, check_status, get_ffi_and_lib
 from .io import read_state_hdf5
 
 
-class System:
+class System(_OwnedHandle):
     """Molecular system backed by a Fortran system_t handle."""
 
     def __init__(
@@ -24,38 +24,44 @@ class System:
     ) -> None:
         ffi, lib = get_ffi_and_lib()
         z_int = np.ascontiguousarray(atomic_numbers, dtype=np.int32)
-        if nuclear_charges is None:
-            z_chg = np.ascontiguousarray(z_int, dtype=np.float64)
-        else:
-            z_chg = np.ascontiguousarray(nuclear_charges, dtype=np.float64)
+        if z_int.ndim != 1 or z_int.size == 0:
+            raise ValueError("atomic_numbers must be a non-empty 1D array")
+        z_chg = (
+            np.ascontiguousarray(z_int, dtype=np.float64)
+            if nuclear_charges is None
+            else np.ascontiguousarray(nuclear_charges, dtype=np.float64)
+        )
+        if z_chg.shape != z_int.shape:
+            raise ValueError("nuclear_charges must have the same shape as atomic_numbers")
         coords = np.ascontiguousarray(coords_bohr, dtype=np.float64)
         if coords.ndim != 2 or coords.shape[1] != 3 or coords.shape[0] != z_int.shape[0]:
             raise ValueError("coords_bohr must have shape (natom, 3)")
 
-        # Fortran expects column-major (3, natom), matching C-contiguous row-major (natom, 3).
         handle_out = ffi.new("librsbint_handle_t *")
-        rc = lib.librsbint_create_system(
-            int(z_int.shape[0]),
-            ffi.from_buffer("const int32_t *", z_int),
-            ffi.from_buffer("const double *", z_chg),
-            ffi.from_buffer("const double *", coords),
-            float(net_charge),
-            int(spin_mult),
-            handle_out,
+        check_status(
+            lib.librsbint_create_system(
+                int(z_int.shape[0]),
+                ffi.from_buffer("const int32_t *", z_int),
+                ffi.from_buffer("const double *", z_chg),
+                ffi.from_buffer("const double *", coords),
+                float(net_charge),
+                int(spin_mult),
+                handle_out,
+            )
         )
-        check_status(rc)
 
-        self._handle: int = int(handle_out[0])
+        self._handle = int(handle_out[0])
         self.atomic_numbers = z_int.copy()
         self.nuclear_charges = z_chg.copy()
         self.coords_bohr = coords.copy()
         self.net_charge = float(net_charge)
         self.spin_mult = int(spin_mult)
+        self._natom: int | None = None
+        self._nuclear_repulsion: float | None = None
 
     @classmethod
     def from_hdf5(cls, path: str | Path) -> System:
-        data = read_state_hdf5(path)
-        s = data["system"]
+        s = read_state_hdf5(path)["system"]
         return cls(
             atomic_numbers=s["atomic_numbers"],
             coords_bohr=s["coords_bohr"],
@@ -65,45 +71,27 @@ class System:
         )
 
     @property
-    def handle(self) -> int:
-        if self._handle == 0:
-            raise RuntimeError("System handle has been closed")
-        return self._handle
-
-    @property
     def natom(self) -> int:
-        ffi, lib = get_ffi_and_lib()
-        n = ffi.new("int32_t *")
-        check_status(lib.librsbint_system_natom(self.handle, n))
-        return int(n[0])
+        h = self.handle
+        if self._natom is None:
+            ffi, lib = get_ffi_and_lib()
+            n = ffi.new("int32_t *")
+            check_status(lib.librsbint_system_natom(h, n))
+            self._natom = int(n[0])
+        return self._natom
 
     @property
     def nuclear_repulsion(self) -> float:
-        ffi, lib = get_ffi_and_lib()
-        v = ffi.new("double *")
-        check_status(lib.librsbint_system_nuclear_repulsion(self.handle, v))
-        return float(v[0])
-
-    def close(self) -> None:
-        if getattr(self, "_handle", 0) != 0:
-            _, lib = get_ffi_and_lib()
-            rc = lib.librsbint_destroy_handle(self._handle)
-            self._handle = 0
-            check_status(rc)
-
-    def __enter__(self) -> System:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        if getattr(self, "_handle", 0) != 0:
-            with contextlib.suppress(Exception):
-                self.close()
+        h = self.handle
+        if self._nuclear_repulsion is None:
+            ffi, lib = get_ffi_and_lib()
+            v = ffi.new("double *")
+            check_status(lib.librsbint_system_nuclear_repulsion(h, v))
+            self._nuclear_repulsion = float(v[0])
+        return self._nuclear_repulsion
 
 
-class GaussianBasis:
+class GaussianBasis(_OwnedHandle):
     """Gaussian AO basis backed by a Fortran gaussian_basis_t handle."""
 
     def __init__(
@@ -126,29 +114,42 @@ class GaussianBasis:
         pe = np.ascontiguousarray(prim_exponents, dtype=np.float64)
         pc = np.ascontiguousarray(prim_coeffs, dtype=np.float64)
 
+        if coords.ndim != 2 or coords.shape[1] != 3:
+            raise ValueError("coords_bohr must have shape (natom, 3)")
+        nshell = int(sc.size)
+        if sc.ndim != 1 or sl.shape != (nshell,) or ss.shape != (nshell,):
+            raise ValueError(
+                "shell_centers, shell_ang_mom, shell_is_spherical must be 1D (nshell,)"
+            )
+        if so.shape != (nshell + 1,):
+            raise ValueError("shell_prim_offsets must have shape (nshell + 1,)")
+        if pe.ndim != 1 or pc.shape != pe.shape:
+            raise ValueError("prim_exponents and prim_coeffs must be 1D arrays of equal length")
+
         h_out = ffi.new("librsbint_handle_t *")
-        rc = lib.librsbint_create_basis(
-            int(coords.shape[0]),
-            ffi.from_buffer("const double *", coords),
-            int(sc.size),
-            ffi.from_buffer("const int32_t *", sc),
-            ffi.from_buffer("const int32_t *", sl),
-            ffi.from_buffer("const int32_t *", ss),
-            ffi.from_buffer("const int32_t *", so),
-            int(pe.size),
-            ffi.from_buffer("const double *", pe),
-            ffi.from_buffer("const double *", pc),
-            int(norm_mode),
-            h_out,
+        check_status(
+            lib.librsbint_create_basis(
+                int(coords.shape[0]),
+                ffi.from_buffer("const double *", coords),
+                nshell,
+                ffi.from_buffer("const int32_t *", sc),
+                ffi.from_buffer("const int32_t *", sl),
+                ffi.from_buffer("const int32_t *", ss),
+                ffi.from_buffer("const int32_t *", so),
+                int(pe.size),
+                ffi.from_buffer("const double *", pe),
+                ffi.from_buffer("const double *", pc),
+                int(norm_mode),
+                h_out,
+            )
         )
-        check_status(rc)
         self._handle = int(h_out[0])
+        self._nao: int | None = None
 
     @classmethod
     def from_hdf5(cls, path: str | Path) -> GaussianBasis:
         data = read_state_hdf5(path)
         b = data["basis"]
-        norm = 0 if b.get("normalization_convention", "pyscf_radial") == "pyscf_radial" else 1
         return cls(
             coords_bohr=data["system"]["coords_bohr"],
             shell_centers=b["shell_centers"],
@@ -157,21 +158,18 @@ class GaussianBasis:
             shell_prim_offsets=b["shell_prim_offsets"],
             prim_exponents=b["prim_exponents"],
             prim_coeffs=b["prim_coeffs"],
-            norm_mode=norm,
+            norm_mode=resolve_norm_mode(b),
         )
 
     @property
-    def handle(self) -> int:
-        if self._handle == 0:
-            raise RuntimeError("GaussianBasis handle has been closed")
-        return self._handle
-
-    @property
     def nao(self) -> int:
-        ffi, lib = get_ffi_and_lib()
-        n = ffi.new("int32_t *")
-        check_status(lib.librsbint_basis_nao(self.handle, n))
-        return int(n[0])
+        h = self.handle
+        if self._nao is None:
+            ffi, lib = get_ffi_and_lib()
+            n = ffi.new("int32_t *")
+            check_status(lib.librsbint_basis_nao(h, n))
+            self._nao = int(n[0])
+        return self._nao
 
     def eval_ao(
         self, pts_bohr: np.ndarray, *, grad: bool = False, lap: bool = False
@@ -202,26 +200,8 @@ class GaussianBasis:
             out["lap"] = l_arr
         return out
 
-    def close(self) -> None:
-        if getattr(self, "_handle", 0) != 0:
-            _, lib = get_ffi_and_lib()
-            rc = lib.librsbint_destroy_handle(self._handle)
-            self._handle = 0
-            check_status(rc)
 
-    def __enter__(self) -> GaussianBasis:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        if getattr(self, "_handle", 0) != 0:
-            with contextlib.suppress(Exception):
-                self.close()
-
-
-class ElectronicState:
+class ElectronicState(_OwnedHandle):
     """Validated spin-resolved electronic state backed by a Fortran handle."""
 
     def __init__(
@@ -247,31 +227,37 @@ class ElectronicState:
         if s.ndim != 2 or s.shape[0] != s.shape[1] or da.shape != s.shape or db.shape != s.shape:
             raise ValueError("overlap, dm_alpha, dm_beta must be square (nao, nao)")
         h_out = ffi.new("librsbint_handle_t *")
-        rc = lib.librsbint_create_state(
-            int(s.shape[0]),
-            ffi.from_buffer("const double *", s),
-            ffi.from_buffer("const double *", da),
-            ffi.from_buffer("const double *", db),
-            float(n_alpha),
-            float(n_beta),
-            1 if is_restricted else 0,
-            1 if is_complex else 0,
-            float(tol_norm),
-            h_out,
+        check_status(
+            lib.librsbint_create_state(
+                int(s.shape[0]),
+                ffi.from_buffer("const double *", s),
+                ffi.from_buffer("const double *", da),
+                ffi.from_buffer("const double *", db),
+                float(n_alpha),
+                float(n_beta),
+                1 if is_restricted else 0,
+                1 if is_complex else 0,
+                float(tol_norm),
+                h_out,
+            )
         )
-        check_status(rc)
         self._handle = int(h_out[0])
+        self._nao = int(s.shape[0])
         self.n_alpha = float(n_alpha)
         self.n_beta = float(n_beta)
         self.is_restricted = bool(is_restricted)
         if mo_coeff_alpha is not None and mo_occ_alpha is not None:
-            self.set_mos(
-                mo_coeff_alpha,
-                mo_occ_alpha,
-                mo_coeff_beta=mo_coeff_beta,
-                mo_occ_beta=mo_occ_beta,
-                tol_ortho=tol_norm,
-            )
+            try:
+                self.set_mos(
+                    mo_coeff_alpha,
+                    mo_occ_alpha,
+                    mo_coeff_beta=mo_coeff_beta,
+                    mo_occ_beta=mo_occ_beta,
+                    tol_ortho=tol_norm,
+                )
+            except Exception:
+                self.close()
+                raise
 
     def set_mos(
         self,
@@ -285,18 +271,22 @@ class ElectronicState:
         ffi, lib = get_ffi_and_lib()
         ca = np.ascontiguousarray(mo_coeff_alpha, dtype=np.float64)
         oa = np.ascontiguousarray(mo_occ_alpha, dtype=np.float64)
-        if ca.ndim != 2 or oa.ndim != 1 or ca.shape[1] != oa.shape[0]:
+        if ca.ndim != 2 or oa.ndim != 1 or ca.shape[0] != self._nao or ca.shape[1] != oa.shape[0]:
             raise ValueError(
-                "mo_coeff_alpha must have shape (nao, nmo) matching mo_occ_alpha (nmo,)"
+                f"mo_coeff_alpha must have shape ({self._nao}, nmo) matching mo_occ_alpha (nmo,)"
             )
-        cb = (
-            np.ascontiguousarray(mo_coeff_beta, dtype=np.float64)
-            if mo_coeff_beta is not None
-            else None
-        )
-        ob = (
-            np.ascontiguousarray(mo_occ_beta, dtype=np.float64) if mo_occ_beta is not None else None
-        )
+        if (mo_coeff_beta is None) != (mo_occ_beta is None):
+            raise ValueError("Provide both mo_coeff_beta and mo_occ_beta, or neither")
+        cb: np.ndarray | None = None
+        ob: np.ndarray | None = None
+        if mo_coeff_beta is not None and mo_occ_beta is not None:
+            cb = np.ascontiguousarray(mo_coeff_beta, dtype=np.float64)
+            ob = np.ascontiguousarray(mo_occ_beta, dtype=np.float64)
+            if cb.shape != ca.shape or ob.shape != oa.shape:
+                raise ValueError(
+                    "mo_coeff_beta and mo_occ_beta must match alpha shapes "
+                    f"{ca.shape} and {oa.shape}"
+                )
         check_status(
             lib.librsbint_state_set_mos(
                 self.handle,
@@ -311,8 +301,7 @@ class ElectronicState:
 
     @classmethod
     def from_hdf5(cls, path: str | Path) -> ElectronicState:
-        data = read_state_hdf5(path)
-        e = data["electronic"]
+        e = read_state_hdf5(path)["electronic"]
         return cls(
             overlap=e["overlap"],
             dm_alpha=e["dm_alpha"],
@@ -327,12 +316,6 @@ class ElectronicState:
             mo_occ_beta=e.get("mo_occ_beta"),
         )
 
-    @property
-    def handle(self) -> int:
-        if self._handle == 0:
-            raise RuntimeError("ElectronicState handle has been closed")
-        return self._handle
-
     def eval_fields(
         self,
         basis: GaussianBasis,
@@ -345,6 +328,8 @@ class ElectronicState:
     ) -> dict[str, np.ndarray]:
         ffi, lib = get_ffi_and_lib()
         pts = np.ascontiguousarray(pts_bohr, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[1] != 3:
+            raise ValueError("pts_bohr must have shape (npts, 3)")
         npts = pts.shape[0]
         ra = np.empty(npts, dtype=np.float64)
         rb = np.empty(npts, dtype=np.float64)
@@ -376,21 +361,3 @@ class ElectronicState:
         if elfv is not None:
             out["elf"] = elfv
         return out
-
-    def close(self) -> None:
-        if getattr(self, "_handle", 0) != 0:
-            _, lib = get_ffi_and_lib()
-            rc = lib.librsbint_destroy_handle(self._handle)
-            self._handle = 0
-            check_status(rc)
-
-    def __enter__(self) -> ElectronicState:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        if getattr(self, "_handle", 0) != 0:
-            with contextlib.suppress(Exception):
-                self.close()

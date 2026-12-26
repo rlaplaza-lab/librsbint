@@ -3,10 +3,11 @@ program test_dft_pendas2016
   use librsbint_errors,        only: error_t, LIBRSBINT_ERR_UNSUPPORTED
   use librsbint_partition,     only: PART_KIND_QTAIM, PART_KIND_ELF
   use librsbint_libxc_adapter, only: libxc_is_available, libxc_get_version, xc_functional_t, &
-                                     xc_functional_init, xc_eval_exc_batch, &
+                                     xc_functional_init, xc_functional_destroy, xc_eval_exc_batch, &
                                      XC_ID_LDA_X, XC_ID_LDA_C_VWN, XC_ID_GGA_X_PBE, &
                                      XC_ID_GGA_C_PBE, XC_ID_HYB_GGA_B3LYP, XC_ID_HYB_GGA_PBEH
   use librsbint_pendas_2016,   only: dft_iqa_xc_t, compute_pendas_2016_partition
+  use librsbint_test_utils,    only: assert_ok, assert_close
   implicit none
 
   type(error_t) :: err
@@ -80,30 +81,42 @@ program test_dft_pendas2016
 
     ! LDA (Slater + VWN5)
     call xc_functional_init(2_i32, [XC_ID_LDA_X, XC_ID_LDA_C_VWN], [1.0_dp, 1.0_dp], .false., xc, err)
-    if (.not. err%is_ok()) error stop "LDA init failed"
+    call assert_ok(err, "LDA init")
     if (xc%needs_grad .or. abs(xc%hyb_exx_frac) > 1.0e-15_dp) error stop "LDA metadata mismatch"
 
-    ! Evaluate LDA on sample densities; Slater exchange for rho=1 is -(3/4)*(3/pi)^(1/3) ~ -0.738558766
+    ! Evaluate LDA on sample densities; SVWN5 at rho=1 is ~ -0.79835 Ha
     rho_a = [0.5_dp, 0.25_dp, 0.05_dp, 0.0_dp]
     rho_b = rho_a
     call xc_eval_exc_batch(xc, 4_i32, rho_a, rho_b, eps_xc, err)
-    if (.not. err%is_ok()) error stop "LDA eval failed"
-    if (eps_xc(1) >= -0.73_dp .or. eps_xc(1) <= -0.85_dp) error stop "Unexpected LDA eps_xc at rho=1"
+    call assert_ok(err, "LDA eval")
+    call xc_functional_destroy(xc)
+    if (eps_xc(1) >= -0.78_dp .or. eps_xc(1) <= -0.82_dp) error stop "Unexpected LDA eps_xc at rho=1"
+    if (eps_xc(2) >= eps_xc(3) .or. eps_xc(3) >= 0.0_dp) error stop "LDA eps_xc non-monotonic"
+    call assert_close(eps_xc(4), 0.0_dp, 1.0e-15_dp, "LDA vacuum eps_xc")
 
     ! PBE GGA
     call xc_functional_init(2_i32, [XC_ID_GGA_X_PBE, XC_ID_GGA_C_PBE], [1.0_dp, 1.0_dp], .true., xc, err)
-    if (.not. err%is_ok() .or. .not. xc%needs_grad) error stop "PBE init failed"
+    call assert_ok(err, "PBE init")
+    if (.not. xc%needs_grad) error stop "PBE needs_grad should be true"
     grad_a = 0.1_dp; grad_b = 0.05_dp
     call xc_eval_exc_batch(xc, 4_i32, rho_a, rho_b, eps_xc, err, grad_a=grad_a, grad_b=grad_b)
-    if (.not. err%is_ok()) error stop "PBE polarized eval failed"
-    if (eps_xc(1) >= 0.0_dp) error stop "PBE eps_xc should be negative"
+    call assert_ok(err, "PBE polarized eval")
+    call xc_functional_destroy(xc)
+    if (eps_xc(1) >= -0.70_dp .or. eps_xc(2) >= 0.0_dp .or. eps_xc(3) >= 0.0_dp) then
+      error stop "Unexpected PBE eps_xc values"
+    end if
+    call assert_close(eps_xc(4), 0.0_dp, 1.0e-15_dp, "PBE vacuum eps_xc")
 
     ! Global hybrid PBE0 (a_x = 0.25) and B3LYP (a_x = 0.20)
     call xc_functional_init(1_i32, [XC_ID_HYB_GGA_PBEH], [1.0_dp], .false., xc, err)
-    if (.not. err%is_ok() .or. abs(xc%hyb_exx_frac - 0.25_dp) > 1.0e-12_dp) error stop "PBE0 a_x mismatch"
+    call assert_ok(err, "PBE0 init")
+    call assert_close(xc%hyb_exx_frac, 0.25_dp, 1.0e-12_dp, "PBE0 a_x")
+    call xc_functional_destroy(xc)
 
     call xc_functional_init(1_i32, [XC_ID_HYB_GGA_B3LYP], [1.0_dp], .false., xc, err)
-    if (.not. err%is_ok() .or. abs(xc%hyb_exx_frac - 0.20_dp) > 1.0e-12_dp) error stop "B3LYP a_x mismatch"
+    call assert_ok(err, "B3LYP init")
+    call assert_close(xc%hyb_exx_frac, 0.20_dp, 1.0e-12_dp, "B3LYP a_x")
+    call xc_functional_destroy(xc)
 
     ! Reject range-separated hybrid CAM-B3LYP (433) and nonlocal VV10 (255)
     call xc_functional_init(1_i32, [433_i32], [1.0_dp], .false., xc, err)
@@ -112,7 +125,8 @@ program test_dft_pendas2016
     call xc_functional_init(1_i32, [255_i32], [1.0_dp], .false., xc, err)
     if (err%code /= LIBRSBINT_ERR_UNSUPPORTED) error stop "VV10 must be rejected as UNSUPPORTED"
   else
-    print '(A)', "  Libxc not built; skipped Libxc C ABI evaluation checks."
+    print '(A)', "  Libxc not built; skipping Libxc C ABI evaluation checks."
+    stop 77
   end if
 
   print '(A)', "test_dft_pendas2016: ALL PASSED"

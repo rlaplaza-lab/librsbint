@@ -1,25 +1,38 @@
 module librsbint_density
   use librsbint_kinds,         only: dp, i32
+  use librsbint_utils,         only: dgemm
   use librsbint_basis,         only: gaussian_basis_t
   use librsbint_gaussian_eval, only: eval_ao_batch_active
   use librsbint_orbitals,      only: electronic_state_t
   implicit none
   private
 
-  interface
-    subroutine dgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
-      import :: dp
-      character(len=1), intent(in) :: transa, transb
-      integer, intent(in) :: m, n, k, lda, ldb, ldc
-      real(dp), intent(in) :: alpha, beta
-      real(dp), intent(in) :: a(lda, *), b(ldb, *)
-      real(dp), intent(inout) :: c(ldc, *)
-    end subroutine dgemm
-  end interface
+  integer, parameter :: H_I(6) = [1, 1, 1, 2, 2, 3]
+  integer, parameter :: H_J(6) = [1, 2, 3, 2, 3, 3]
+  integer, parameter :: H_MAP(3, 3) = reshape([1, 2, 3, 2, 4, 5, 3, 5, 6], [3, 3])
 
-  public :: eval_density_batch
+  public :: eval_density_batch, hess6_to_mat3, kinetic_lap_from_tau
 
 contains
+
+  ! Unpack symmetric 6-vector (xx, xy, xz, yy, yz, zz) into 3x3 matrix
+  pure subroutine hess6_to_mat3(h6, h3)
+    real(dp), intent(in)  :: h6(6)
+    real(dp), intent(out) :: h3(3, 3)
+    h3(1, 1) = h6(1)
+    h3(1, 2) = h6(2); h3(2, 1) = h6(2)
+    h3(1, 3) = h6(3); h3(3, 1) = h6(3)
+    h3(2, 2) = h6(4)
+    h3(2, 3) = h6(5); h3(3, 2) = h6(5)
+    h3(3, 3) = h6(6)
+  end subroutine hess6_to_mat3
+
+  ! Exact relation between Laplacian kinetic energy density K(r) and positive-definite tau(r):
+  !   K(r) = -(1/2) sum D_{mu,nu} chi_mu (lap chi_nu) = tau(r) - (1/4) lap(rho(r))
+  pure elemental real(dp) function kinetic_lap_from_tau(tau, lap_rho) result(k_dens)
+    real(dp), intent(in) :: tau, lap_rho
+    k_dens = tau - 0.25_dp * lap_rho
+  end function kinetic_lap_from_tau
 
   ! Evaluate one spin channel from active AOs using occupied MOs C_occ (O(n_act * n_occ * npts))
   subroutine eval_spin_via_mos(n_act, npts, n_occ, ao_idx, c_occ, ao_val, &
@@ -35,9 +48,6 @@ contains
     integer(i32) :: i, q, c, a_c, b_c
     real(dp), allocatable :: c_sub(:,:), mo_v(:,:), mo_g(:,:,:), mo_l(:,:), mo_h(:,:,:)
     real(dp) :: t_val, l_term, gt_val
-    integer, parameter :: H_I(6) = [1, 1, 1, 2, 2, 3]
-    integer, parameter :: H_J(6) = [1, 2, 3, 2, 3, 3]
-    integer, parameter :: H_MAP(3, 3) = reshape([1, 2, 3, 2, 4, 5, 3, 5, 6], [3, 3])
 
     if (n_occ <= 0_i32) then
       rho(1:npts) = 0.0_dp
@@ -68,8 +78,8 @@ contains
                    c_sub, int(n_act), ao_grad(:, :, c), int(n_act), 0.0_dp, mo_g(:, :, c), int(n_occ))
       end do
       if (do_g) then
-        do c = 1_i32, 3_i32
-          do q = 1_i32, npts
+        do q = 1_i32, npts
+          do c = 1_i32, 3_i32
             grad(c, q) = 2.0_dp * dot_product(mo_g(:, q, c), mo_v(:, q))
           end do
         end do
@@ -102,16 +112,16 @@ contains
                      c_sub, int(n_act), ao_hess(:, :, c), int(n_act), 0.0_dp, mo_h(:, :, c), int(n_occ))
         end do
         if (do_h) then
-          do c = 1_i32, 6_i32
-            do q = 1_i32, npts
+          do q = 1_i32, npts
+            do c = 1_i32, 6_i32
               hess(c, q) = 2.0_dp * dot_product(mo_h(:, q, c), mo_v(:, q)) + &
                            2.0_dp * dot_product(mo_g(:, q, H_I(c)), mo_g(:, q, H_J(c)))
             end do
           end do
         end if
         if (do_gt) then
-          do a_c = 1_i32, 3_i32
-            do q = 1_i32, npts
+          do q = 1_i32, npts
+            do a_c = 1_i32, 3_i32
               gt_val = 0.0_dp
               do b_c = 1_i32, 3_i32
                 gt_val = gt_val + dot_product(mo_h(:, q, H_MAP(a_c, b_c)), mo_g(:, q, b_c))
@@ -142,9 +152,6 @@ contains
     integer(i32) :: i, j, q, c, a_c, b_c
     real(dp), allocatable :: d_sub(:,:), m_val(:,:), m_grad(:,:,:)
     real(dp) :: t_val, l_term, gt_val
-    integer, parameter :: H_I(6) = [1, 1, 1, 2, 2, 3]
-    integer, parameter :: H_J(6) = [1, 2, 3, 2, 3, 3]
-    integer, parameter :: H_MAP(3, 3) = reshape([1, 2, 3, 2, 4, 5, 3, 5, 6], [3, 3])
 
     allocate(d_sub(n_act, n_act), m_val(n_act, npts))
     do j = 1_i32, n_act
@@ -161,8 +168,8 @@ contains
     end do
 
     if (do_g) then
-      do c = 1_i32, 3_i32
-        do q = 1_i32, npts
+      do q = 1_i32, npts
+        do c = 1_i32, 3_i32
           grad(c, q) = 2.0_dp * dot_product(ao_grad(:, q, c), m_val(:, q))
         end do
       end do
@@ -187,16 +194,16 @@ contains
         end do
       end if
       if (do_h) then
-        do c = 1_i32, 6_i32
-          do q = 1_i32, npts
+        do q = 1_i32, npts
+          do c = 1_i32, 6_i32
             hess(c, q) = 2.0_dp * dot_product(ao_hess(:, q, c), m_val(:, q)) + &
                          2.0_dp * dot_product(ao_grad(:, q, H_I(c)), m_grad(:, q, H_J(c)))
           end do
         end do
       end if
       if (do_gt) then
-        do a_c = 1_i32, 3_i32
-          do q = 1_i32, npts
+        do q = 1_i32, npts
+          do a_c = 1_i32, 3_i32
             gt_val = 0.0_dp
             do b_c = 1_i32, 3_i32
               gt_val = gt_val + dot_product(ao_hess(:, q, H_MAP(a_c, b_c)), m_grad(:, q, b_c))

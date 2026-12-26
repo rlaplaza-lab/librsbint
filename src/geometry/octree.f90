@@ -1,10 +1,11 @@
 module librsbint_octree
-  use librsbint_kinds,    only: dp, i32, i64
-  use librsbint_errors,   only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
-  use librsbint_cell,     only: octree_cell_t, cell_make, OCTREE_MAX_LEVEL, &
-                                CELL_STATE_BOUNDARY, CELL_STATE_AMBIGUOUS, CELL_STATE_EXTERIOR
-  use librsbint_partition,only: partition_t
-  use librsbint_boundary, only: classify_octree_cell
+  use librsbint_kinds,     only: dp, i32, i64
+  use librsbint_constants, only: DEFAULT_NUC_H_TARGET
+  use librsbint_errors,    only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
+  use librsbint_cell,      only: octree_cell_t, cell_make, OCTREE_MAX_LEVEL, &
+                                 CELL_STATE_BOUNDARY, CELL_STATE_AMBIGUOUS, CELL_STATE_EXTERIOR
+  use librsbint_partition, only: partition_t
+  use librsbint_boundary,  only: classify_octree_cell
   implicit none
   private
 
@@ -17,7 +18,7 @@ module librsbint_octree
   end type octree_t
 
   public :: octree_init_uniform, octree_classify_all, octree_refine_mask
-  public :: octree_refine_boundaries, octree_sort_morton, octree_total_volume
+  public :: octree_refine_boundaries, octree_total_volume
 
 contains
 
@@ -41,7 +42,6 @@ contains
       return
     end if
 
-    ! Cubic root domain enclosing [bbox_min, bbox_max] so every octree leaf is an exact cube
     side   = maxval(spans)
     center = 0.5_dp * (bbox_min + bbox_max)
     tree%root_side = side
@@ -70,64 +70,84 @@ contains
     call err%clear()
   end subroutine octree_init_uniform
 
+  ! Shared OpenMP classifier for either all cells (if indices absent) or a subset of indices.
+  subroutine classify_cells_parallel(cells, n_work, part, err, indices, nuc_coords, nuc_h_targets)
+    type(octree_cell_t), intent(inout) :: cells(:)
+    integer(i32),        intent(in)    :: n_work
+    type(partition_t),   intent(in)    :: part
+    type(error_t),       intent(inout) :: err
+    integer(i32),        intent(in), optional :: indices(:)
+    real(dp),            intent(in), optional :: nuc_coords(:,:)
+    real(dp),            intent(in), optional :: nuc_h_targets(:)
+
+    integer(i32) :: i, cid, n_nuc
+    real(dp), allocatable :: h_loc(:)
+    type(error_t) :: local_err
+    logical :: any_err, has_nuc, has_idx
+
+    any_err = .false.
+    has_nuc = present(nuc_coords)
+    has_idx = present(indices)
+    call err%clear()
+    if (n_work <= 0_i32) return
+
+    if (has_nuc) then
+      n_nuc = size(nuc_coords, 2, kind=i32)
+      allocate(h_loc(max(1_i32, n_nuc)))
+      h_loc = DEFAULT_NUC_H_TARGET
+      if (present(nuc_h_targets)) then
+        if (size(nuc_h_targets, kind=i32) >= n_nuc .and. n_nuc > 0_i32) then
+          h_loc(1:n_nuc) = nuc_h_targets(1:n_nuc)
+        end if
+      end if
+    else
+      allocate(h_loc(1))
+      h_loc = DEFAULT_NUC_H_TARGET
+    end if
+
+    !$omp parallel default(none) &
+    !$omp shared(cells, n_work, part, indices, nuc_coords, h_loc, has_nuc, has_idx, any_err) &
+    !$omp private(i, cid, local_err)
+    call local_err%clear()
+    !$omp do schedule(dynamic, 4)
+    do i = 1_i32, n_work
+      if (has_idx) then
+        cid = indices(i)
+      else
+        cid = i
+      end if
+      if (has_nuc) then
+        call classify_octree_cell(part, cells(cid), local_err, &
+                                  nuc_coords=nuc_coords, nuc_h_targets=h_loc)
+      else
+        call classify_octree_cell(part, cells(cid), local_err)
+      end if
+      if (.not. local_err%is_ok()) then
+        !$omp atomic write
+        any_err = .true.
+      end if
+    end do
+    !$omp end do
+    !$omp end parallel
+
+    deallocate(h_loc)
+    if (any_err) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Error while classifying octree cells")
+    end if
+  end subroutine classify_cells_parallel
+
   subroutine octree_classify_all(tree, part, err, nuc_coords, nuc_h_targets)
     type(octree_t),    intent(inout) :: tree
     type(partition_t), intent(in)    :: part
     type(error_t),     intent(inout) :: err
     real(dp),          intent(in), optional :: nuc_coords(:,:)
     real(dp),          intent(in), optional :: nuc_h_targets(:)
-    integer(i32) :: i, n_nuc
-    real(dp), allocatable :: h_loc(:)
-    type(error_t) :: local_err
-    logical :: any_err
 
-    any_err = .false.
-    call err%clear()
-
-    if (present(nuc_coords)) then
-      n_nuc = size(nuc_coords, 2, kind=i32)
-      allocate(h_loc(max(1_i32, n_nuc)))
-      h_loc = 0.35_dp
-      if (present(nuc_h_targets)) then
-        if (size(nuc_h_targets, kind=i32) >= n_nuc .and. n_nuc > 0_i32) then
-          h_loc(1:n_nuc) = nuc_h_targets(1:n_nuc)
-        end if
-      end if
-      !$omp parallel default(none) shared(tree, part, nuc_coords, h_loc, any_err) private(i, local_err)
-      call local_err%clear()
-      !$omp do schedule(dynamic, 4)
-      do i = 1_i32, tree%ncells
-        call classify_octree_cell(part, tree%cells(i), local_err, &
-                                  nuc_coords=nuc_coords, nuc_h_targets=h_loc)
-        if (.not. local_err%is_ok()) then
-          !$omp atomic write
-          any_err = .true.
-        end if
-      end do
-      !$omp end do
-      !$omp end parallel
-      deallocate(h_loc)
-    else
-      !$omp parallel default(none) shared(tree, part, any_err) private(i, local_err)
-      call local_err%clear()
-      !$omp do schedule(dynamic, 4)
-      do i = 1_i32, tree%ncells
-        call classify_octree_cell(part, tree%cells(i), local_err)
-        if (.not. local_err%is_ok()) then
-          !$omp atomic write
-          any_err = .true.
-        end if
-      end do
-      !$omp end do
-      !$omp end parallel
-    end if
-
-    if (any_err) then
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Error while classifying octree cells")
-    end if
+    call classify_cells_parallel(tree%cells, tree%ncells, part, err, &
+                                 nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
   end subroutine octree_classify_all
 
-  ! Split every leaf with mask(i) == .true. into 8 child cubes and re-sort by Morton code
+  ! Split every leaf with mask(i) == .true. into 8 child cubes in strict Morton order
   subroutine octree_refine_mask(tree, mask, part, err, nuc_coords, nuc_h_targets, &
                                 max_level_cap, drop_exterior)
     type(octree_t),    intent(inout) :: tree
@@ -139,12 +159,10 @@ contains
     integer(i32),      intent(in), optional :: max_level_cap
     logical,           intent(in), optional :: drop_exterior
 
-    integer(i32) :: cap, i, n_keep, n_split, new_n, pos, ox, oy, oz, clvl, istat, cstart, n_nuc
-    logical :: do_drop, any_err
+    integer(i32) :: cap, i, n_keep, n_split, new_n, pos, ox, oy, oz, clvl, istat, cstart
+    logical :: do_drop
     type(octree_cell_t), allocatable :: next_cells(:)
     integer(i32), allocatable :: new_indices(:)
-    real(dp), allocatable :: h_loc(:)
-    type(error_t) :: local_err
 
     cap = OCTREE_MAX_LEVEL
     if (present(max_level_cap)) cap = min(cap, max_level_cap)
@@ -167,7 +185,7 @@ contains
     end if
 
     new_n = n_keep + 8_i32 * n_split
-    allocate(next_cells(new_n), new_indices(8_i32 * n_split), stat=istat)
+    allocate(next_cells(new_n), new_indices(max(1_i32, 8_i32 * n_split)), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate refined octree cells")
       return
@@ -180,10 +198,11 @@ contains
       if (mask(i) .and. tree%cells(i)%level < cap) then
         clvl = tree%cells(i)%level + 1_i32
         if (clvl > tree%max_level) tree%max_level = clvl
+        ! Child emission order (oz, oy, ox) strictly preserves parent Morton Z-order
         do oz = 0_i32, 1_i32
           do oy = 0_i32, 1_i32
             do ox = 0_i32, 1_i32
-              pos = pos + 1_i32
+              pos    = pos + 1_i32
               cstart = cstart + 1_i32
               next_cells(pos) = cell_make(tree%root_min, tree%root_side, clvl, &
                                           2_i32 * tree%cells(i)%ix + ox, &
@@ -199,59 +218,16 @@ contains
       end if
     end do
 
-    ! Classify newly created child cells in parallel
-    any_err = .false.
-    if (present(nuc_coords)) then
-      n_nuc = size(nuc_coords, 2, kind=i32)
-      allocate(h_loc(max(1_i32, n_nuc)))
-      h_loc = 0.35_dp
-      if (present(nuc_h_targets)) then
-        if (size(nuc_h_targets, kind=i32) >= n_nuc .and. n_nuc > 0_i32) then
-          h_loc(1:n_nuc) = nuc_h_targets(1:n_nuc)
-        end if
-      end if
-      !$omp parallel default(none) &
-      !$omp shared(next_cells, new_indices, cstart, part, nuc_coords, h_loc, any_err) &
-      !$omp private(i, local_err)
-      call local_err%clear()
-      !$omp do schedule(dynamic, 4)
-      do i = 1_i32, cstart
-        call classify_octree_cell(part, next_cells(new_indices(i)), local_err, &
-                                  nuc_coords=nuc_coords, nuc_h_targets=h_loc)
-        if (.not. local_err%is_ok()) then
-          !$omp atomic write
-          any_err = .true.
-        end if
-      end do
-      !$omp end do
-      !$omp end parallel
-      deallocate(h_loc)
-    else
-      !$omp parallel default(none) shared(next_cells, new_indices, cstart, part, any_err) &
-      !$omp private(i, local_err)
-      call local_err%clear()
-      !$omp do schedule(dynamic, 4)
-      do i = 1_i32, cstart
-        call classify_octree_cell(part, next_cells(new_indices(i)), local_err)
-        if (.not. local_err%is_ok()) then
-          !$omp atomic write
-          any_err = .true.
-        end if
-      end do
-      !$omp end do
-      !$omp end parallel
-    end if
-
+    call classify_cells_parallel(next_cells, cstart, part, err, indices=new_indices, &
+                                 nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
     deallocate(new_indices)
-    if (any_err) then
+    if (.not. err%is_ok()) then
       deallocate(next_cells)
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Error while classifying refined octree children")
       return
     end if
 
     call move_alloc(next_cells, tree%cells)
     tree%ncells = new_n
-    call octree_sort_morton(tree)
     call err%clear()
   end subroutine octree_refine_mask
 
@@ -275,18 +251,14 @@ contains
         deallocate(mask)
         exit
       end if
-      if (present(nuc_coords)) then
-        call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, max_level_cap=max_level_cap)
-      else
-        call octree_refine_mask(tree, mask, part, err, max_level_cap=max_level_cap)
-      end if
+      call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
+                              max_level_cap=max_level_cap)
       deallocate(mask)
       if (.not. err%is_ok()) return
     end do
     call err%clear()
   end subroutine octree_refine_boundaries
 
-  ! Deterministic in-place heapsort by (morton_id, level) - O(N log N) worst-case
   subroutine octree_sort_morton(tree)
     type(octree_t), intent(inout) :: tree
     integer(i32) :: n, i
@@ -294,14 +266,11 @@ contains
 
     n = tree%ncells
     if (n <= 1_i32) return
-
     do i = n / 2_i32, 1_i32, -1_i32
       call sift_down(tree%cells, i, n)
     end do
     do i = n, 2_i32, -1_i32
-      tmp = tree%cells(1)
-      tree%cells(1) = tree%cells(i)
-      tree%cells(i) = tmp
+      tmp = tree%cells(1); tree%cells(1) = tree%cells(i); tree%cells(i) = tmp
       call sift_down(tree%cells, 1_i32, i - 1_i32)
     end do
   end subroutine octree_sort_morton
@@ -330,9 +299,7 @@ contains
         if (cell_less(arr(swap_i), arr(child + 1_i32))) swap_i = child + 1_i32
       end if
       if (swap_i == root) exit
-      tmp = arr(root)
-      arr(root) = arr(swap_i)
-      arr(swap_i) = tmp
+      tmp = arr(root); arr(root) = arr(swap_i); arr(swap_i) = tmp
       root = swap_i
     end do
   end subroutine sift_down

@@ -1,6 +1,11 @@
+add_library(rsbint_test_utils STATIC test_utils.f90)
+target_link_libraries(rsbint_test_utils PUBLIC rsbint)
+target_include_directories(rsbint_test_utils PUBLIC "${CMAKE_Fortran_MODULE_DIRECTORY}")
+librsbint_apply_compiler_options(rsbint_test_utils)
+
 function(librsbint_add_fortran_test name source)
   add_executable(${name} ${source})
-  target_link_libraries(${name} PRIVATE rsbint)
+  target_link_libraries(${name} PRIVATE rsbint_test_utils rsbint)
   target_include_directories(${name} PRIVATE "${CMAKE_Fortran_MODULE_DIRECTORY}")
   if(HAVE_OPENMP)
     target_compile_definitions(${name} PRIVATE HAVE_OPENMP=1)
@@ -12,6 +17,7 @@ function(librsbint_add_fortran_test name source)
   endif()
   librsbint_apply_compiler_options(${name})
   add_test(NAME ${name} COMMAND ${name})
+  set_tests_properties(${name} PROPERTIES SKIP_RETURN_CODE 77)
 endfunction()
 
 librsbint_add_fortran_test(test_core test_core.f90)
@@ -29,8 +35,12 @@ librsbint_add_fortran_test(test_nearfield_graph test_nearfield_graph.f90)
 librsbint_add_fortran_test(test_localization test_localization.f90)
 
 if(HAVE_MPI AND MPIEXEC_EXECUTABLE)
+  set(_mpi_extra_flags "")
+  if(MPI_Fortran_LIBRARY_VERSION_STRING MATCHES "Open MPI")
+    list(APPEND _mpi_extra_flags "--oversubscribe")
+  endif()
   add_test(
     NAME test_mpi_omp_2ranks
-    COMMAND ${MPIEXEC_EXECUTABLE} --oversubscribe ${MPIEXEC_NUMPROC_FLAG} 2 $<TARGET_FILE:test_mpi_omp>
+    COMMAND ${MPIEXEC_EXECUTABLE} ${_mpi_extra_flags} ${MPIEXEC_NUMPROC_FLAG} 2 $<TARGET_FILE:test_mpi_omp>
   )
 endif()

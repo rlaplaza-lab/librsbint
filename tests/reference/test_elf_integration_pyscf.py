@@ -3,35 +3,18 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
+from pyscf import gto, scf
 
 import librsbint as lr
 
-pyscf = pytest.importorskip("pyscf")
-from pyscf import gto, scf  # noqa: E402
 
-
-def test_h2o_elf_basin_integration_silvi_and_qtaim_intersection(tmp_path):
+def test_h2o_elf_basin_integration_silvi_and_qtaim_intersection(tmp_path, h2o_631g_rhf):
     """Validate H2O (6-31G) 5 ELF basins: populations, symmetry, Silvi variance, and QTAIM∩ELF."""
-    mol = gto.M(
-        atom="O 0 0 0; H 0 1.43 1.11; H 0 -1.43 1.11",
-        basis="6-31g",
-        unit="Bohr",
-        verbose=0,
-    )
-    mf = scf.RHF(mol).run()
-    h5 = tmp_path / "h2o_elf.h5"
-    lr.export_pyscf_state(mol, mf, h5)
+    mol, mf = h2o_631g_rhf
 
-    with (
-        lr.System.from_hdf5(h5) as sys_obj,
-        lr.GaussianBasis.from_hdf5(h5) as bas_obj,
-        lr.ElectronicState.from_hdf5(h5) as st_obj,
-    ):
+    with lr.from_pyscf(mol, mf) as wf:
         elf = lr.integrate_elf(
-            sys_obj,
-            bas_obj,
-            st_obj,
+            wf,
             ngrid_axis=13,
             atol=3e-3,
             max_depth=5,
@@ -42,17 +25,14 @@ def test_h2o_elf_basin_integration_silvi_and_qtaim_intersection(tmp_path):
             include_qtaim_intersection=True,
         )
 
-        # Exactly 5 textbook ELF basins: 1 core C(O), 2 protonated V(O,H), 2 lone pairs V(O)
         assert elf.basin_ids.size == 5
         assert elf.synaptic_types.count("core") == 1
         assert elf.synaptic_types.count("protonated") == 2
         assert elf.synaptic_types.count("monosynaptic") == 2
 
-        # Electron conservation
         assert abs(float(np.sum(elf.populations)) - 10.0) < 0.25
         assert elf.diagnostics["unassigned_electrons"] < 2e-2
 
-        # Exact C2v symmetry of O-H bond basins and O lone pairs
         oh_pops = [
             elf.populations[i] for i, t in enumerate(elf.synaptic_types) if t == "protonated"
         ]
@@ -66,25 +46,21 @@ def test_h2o_elf_basin_integration_silvi_and_qtaim_intersection(tmp_path):
         assert 1.2 < oh_pops[0] < 1.9
         assert 2.1 < lp_pops[0] < 2.8
 
-        # Silvi exact variance-covariance sum rule: sigma^2(A) == -sum_{B != A} cov(A, B)
         cov = elf.covariance_matrix
-        row_sums = np.sum(cov, axis=1)
-        assert np.max(np.abs(row_sums)) < 0.1
+        assert np.max(np.abs(np.sum(cov, axis=1))) < 0.1
         assert np.all(elf.variance > 0.0)
         assert np.all((elf.relative_fluctuation > 0.0) & (elf.relative_fluctuation < 1.0))
         assert np.all(elf.volumes > 0.0)
 
-        # QTAIM ∩ ELF population conservation & HDF5 serialization
         assert elf.qtaim_elf_populations is not None
         assert "C(O1)" in elf.qtaim_elf_populations
         tot_inter = sum(sum(d.values()) for d in elf.qtaim_elf_populations.values())
         assert abs(tot_inter - 10.0) < 0.6
-        out_h5 = elf.to_hdf5(tmp_path / "h2o_elf_results.h5")
-        assert out_h5.exists()
+        assert elf.to_hdf5(tmp_path / "h2o_elf_results.h5").exists()
         assert "Total N =" in elf.summary_table()
 
 
-def test_ethylene_elf_eight_basins_and_double_bond(tmp_path):
+def test_ethylene_elf_eight_basins_and_double_bond():
     """Validate C2H4 (STO-3G) 8 ELF basins including the two banana V(C,C) pi-bond attractors."""
     mol = gto.M(
         atom=(
@@ -97,18 +73,10 @@ def test_ethylene_elf_eight_basins_and_double_bond(tmp_path):
         verbose=0,
     )
     mf = scf.RHF(mol).run()
-    h5 = tmp_path / "c2h4_elf.h5"
-    lr.export_pyscf_state(mol, mf, h5)
 
-    with (
-        lr.System.from_hdf5(h5) as sys_obj,
-        lr.GaussianBasis.from_hdf5(h5) as bas_obj,
-        lr.ElectronicState.from_hdf5(h5) as st_obj,
-    ):
+    with lr.from_pyscf(mol, mf) as wf:
         elf = lr.integrate_elf(
-            sys_obj,
-            bas_obj,
-            st_obj,
+            wf,
             ngrid_axis=13,
             atol=4e-3,
             max_depth=5,
@@ -118,7 +86,6 @@ def test_ethylene_elf_eight_basins_and_double_bond(tmp_path):
             include_iqa=False,
         )
 
-        # Exactly 8 textbook ELF basins: 2 C(C) cores, 4 V(C,H) bonds, 2 banana V(C,C) attractors
         assert elf.basin_ids.size == 8
         assert elf.synaptic_types.count("core") == 2
         assert elf.synaptic_types.count("protonated") == 4

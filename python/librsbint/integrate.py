@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
-import contextlib
-import datetime as dt
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import h5py
 import numpy as np
 
-from ._ffi import build_summary, check_status, features, get_ffi_and_lib, version
-from .basins import Partition, _unpack_wf_or_sbs
-from .io import SCHEMA_NAME, SCHEMA_VERSION
+from ._common import (
+    align_basin_overlaps,
+    atomic_hdf5_write,
+    write_hdf5_provenance,
+    write_hdf5_strings,
+)
+from ._ffi import _OwnedHandle, check_status, features, get_ffi_and_lib
+from .basins import Partition, _unpack_wf_and_partition, _unpack_wf_or_sbs
 from .model import ElectronicState, GaussianBasis
-from .results import compute_population_fluctuations, format_delocalization_table
+from .results import _FluctuationMixin, compute_population_fluctuations, format_delocalization_table
 
 GRID_QUALITY_PRESETS: dict[str, dict[str, int | float]] = {
     "coarse": {
@@ -76,7 +78,7 @@ def compensated_sum(values: np.ndarray) -> float:
     return float(out[0])
 
 
-class Grid:
+class Grid(_OwnedHandle):
     """Adaptive octree quadrature point cloud backed by a Fortran quadrature_t handle."""
 
     def __init__(self, handle: int) -> None:
@@ -98,20 +100,10 @@ class Grid:
         max_points: int | None = None,
         rule_order: int | None = None,
     ) -> Grid:
-        """Build an adaptive octree quadrature grid for a partition.
-
-        Accepts either ``Grid.build(wf, partition, ...)`` or legacy
-        ``Grid.build(system, basis, state, partition, ...)``. Pass ``quality="coarse"``,
-        ``"standard"``, or ``"tight"`` for curated presets (any explicit keyword overrides).
-        """
-        if hasattr(wf_or_system, "system") and hasattr(wf_or_system, "basis"):
-            system, basis, st = wf_or_system.system, wf_or_system.basis, wf_or_system.state
-            part = basis_or_partition if isinstance(basis_or_partition, Partition) else partition
-        else:
-            system, basis, st = _unpack_wf_or_sbs(wf_or_system, basis_or_partition, state)
-            part = partition
-        if part is None:
-            raise TypeError("Missing Partition argument in Grid.build")
+        """Build an adaptive octree quadrature grid for a partition."""
+        _, system, basis, st, part = _unpack_wf_and_partition(
+            wf_or_system, basis_or_partition, state, partition, caller="Grid.build"
+        )
 
         if quality is not None:
             qkey = quality.strip().lower()
@@ -152,12 +144,6 @@ class Grid:
         )
         return cls(int(h_out[0]))
 
-    @property
-    def handle(self) -> int:
-        if self._handle == 0:
-            raise RuntimeError("Grid handle has been closed")
-        return self._handle
-
     def info(self) -> dict[str, int | float]:
         ffi, lib = get_ffi_and_lib()
         nq = ffi.new("int64_t *")
@@ -175,24 +161,6 @@ class Grid:
             "est_err_geometry": float(eg[0]),
             "n_ambiguous_pts": int(na[0]),
         }
-
-    def close(self) -> None:
-        if getattr(self, "_handle", 0) != 0:
-            _, lib = get_ffi_and_lib()
-            rc = lib.librsbint_destroy_handle(self._handle)
-            self._handle = 0
-            check_status(rc)
-
-    def __enter__(self) -> Grid:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-    def __del__(self) -> None:
-        if getattr(self, "_handle", 0) != 0:
-            with contextlib.suppress(Exception):
-                self.close()
 
 
 def integrate_1e(
@@ -352,7 +320,7 @@ def basin_overlaps(
 
 
 @dataclass
-class BasinResults:
+class BasinResults(_FluctuationMixin):
     """Partition-agnostic 1e, localization/delocalization, and variance/covariance results."""
 
     partition_kind: str
@@ -369,29 +337,6 @@ class BasinResults:
     deloc_matrix: np.ndarray
     diagnostics: dict[str, float]
     metadata: dict[str, Any] = field(default_factory=dict)
-
-    @property
-    def populations(self) -> np.ndarray:
-        return self.pop_alpha + self.pop_beta
-
-    @property
-    def variance(self) -> np.ndarray:
-        """Basin electron-population variance ``sigma^2(Omega_A) = N_A - lambda(A)``."""
-        return self.populations - self.loc_idx
-
-    @property
-    def relative_fluctuation(self) -> np.ndarray:
-        """Relative population fluctuation ``lambda_F(Omega_A) = sigma^2(Omega_A) / N_A``."""
-        pops = self.populations
-        return np.where(pops > 1e-12, self.variance / np.maximum(pops, 1e-12), 0.0)
-
-    @property
-    def covariance_matrix(self) -> np.ndarray:
-        """Inter-basin covariance: ``cov(A,A) = sigma^2(A)``, ``cov(A,B) = -0.5*delta(A,B)``."""
-        _, _, cov = compute_population_fluctuations(
-            self.populations, self.loc_idx, self.deloc_matrix
-        )
-        return cov
 
     def summary_table(self) -> str:
         """Format basin populations, localization/fluctuation indices, volumes, and T_tau."""
@@ -434,44 +379,30 @@ class BasinResults:
     def to_hdf5(self, path: str | Path) -> Path:
         """Atomically write 1e basin properties, delocalization, and covariance matrices to HDF5."""
         dest = Path(path)
-        tmp = dest.with_suffix(dest.suffix + ".tmp")
-        with h5py.File(tmp, "w") as f:
-            f.attrs["schema_name"] = SCHEMA_NAME
-            f.attrs["schema_version"] = SCHEMA_VERSION
-            f.attrs["units_length"] = "bohr"
-            f.attrs["units_energy"] = "hartree"
-            f.attrs["units_charge"] = "e"
-
+        with atomic_hdf5_write(dest) as f:
             g = f.create_group("basin_results")
             g.attrs["partition_kind"] = self.partition_kind
             g.create_dataset("basin_ids", data=np.ascontiguousarray(self.basin_ids))
-            g.create_dataset("labels", data=np.asarray(self.labels, dtype="S48"))
-            g.create_dataset("populations", data=np.ascontiguousarray(self.populations))
-            g.create_dataset("pop_alpha", data=np.ascontiguousarray(self.pop_alpha))
-            g.create_dataset("pop_beta", data=np.ascontiguousarray(self.pop_beta))
-            g.create_dataset("volumes", data=np.ascontiguousarray(self.volumes))
-            g.create_dataset("kinetic_tau", data=np.ascontiguousarray(self.kinetic_tau))
-            g.create_dataset("kinetic_lap", data=np.ascontiguousarray(self.kinetic_lap))
-            g.create_dataset("v_en", data=np.ascontiguousarray(self.v_en))
-            g.create_dataset("dipoles", data=np.ascontiguousarray(self.dipoles))
-            g.create_dataset("loc_idx", data=np.ascontiguousarray(self.loc_idx))
-            g.create_dataset("deloc_matrix", data=np.ascontiguousarray(self.deloc_matrix))
-            g.create_dataset("variance", data=np.ascontiguousarray(self.variance))
-            g.create_dataset(
-                "relative_fluctuation", data=np.ascontiguousarray(self.relative_fluctuation)
-            )
-            g.create_dataset("covariance_matrix", data=np.ascontiguousarray(self.covariance_matrix))
+            write_hdf5_strings(g, "labels", self.labels)
+            for name, arr in [
+                ("populations", self.populations),
+                ("pop_alpha", self.pop_alpha),
+                ("pop_beta", self.pop_beta),
+                ("volumes", self.volumes),
+                ("kinetic_tau", self.kinetic_tau),
+                ("kinetic_lap", self.kinetic_lap),
+                ("v_en", self.v_en),
+                ("dipoles", self.dipoles),
+                ("loc_idx", self.loc_idx),
+                ("deloc_matrix", self.deloc_matrix),
+                ("variance", self.variance),
+                ("relative_fluctuation", self.relative_fluctuation),
+                ("covariance_matrix", self.covariance_matrix),
+            ]:
+                g.create_dataset(name, data=np.ascontiguousarray(arr))
             for k, v in self.diagnostics.items():
                 g.attrs[k] = float(v)
-
-            gp = f.create_group("provenance")
-            gp.attrs["library_version"] = ".".join(str(x) for x in version())
-            gp.attrs["build_summary"] = build_summary()
-            gp.attrs["timestamp_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
-            for k, v in self.metadata.items():
-                gp.attrs[str(k)] = v
-
-        tmp.replace(dest)
+            write_hdf5_provenance(f, extra=self.metadata)
         return dest
 
 
@@ -493,23 +424,14 @@ def integrate_basins(
     rho_vol_cut: float = 1e-3,
     max_basins: int = 256,
 ) -> BasinResults:
-    """Integrate 1e observables, delocalization indices, and covariances on any partition.
-
-    Runs without 2-electron Coulomb/exchange integration, making it fast for QTAIM, ELF,
-    AIM ∩ ELF, or arbitrary scalar-field/boolean partitions.
-    """
-    if hasattr(wf_or_system, "system") and hasattr(wf_or_system, "basis"):
-        system, bas, st = wf_or_system.system, wf_or_system.basis, wf_or_system.state
-        part = basis_or_partition if isinstance(basis_or_partition, Partition) else partition
-    else:
-        system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis_or_partition, state)
-        part = partition
-    if part is None:
-        raise TypeError("Missing Partition argument in integrate_basins")
+    """Integrate 1e observables, delocalization indices, and covariances on any partition."""
+    _, system, bas, st, part = _unpack_wf_and_partition(
+        wf_or_system, basis_or_partition, state, partition, caller="integrate_basins"
+    )
 
     owns_grid = grid is None
-    if grid is None:
-        active_grid = Grid.build(
+    active_grid = (
+        Grid.build(
             system,
             bas,
             st,
@@ -522,8 +444,10 @@ def integrate_basins(
             max_points=max_points,
             rule_order=rule_order,
         )
-    else:
-        active_grid = grid
+        if owns_grid
+        else grid
+    )
+    assert active_grid is not None
 
     try:
         res1e = integrate_1e(
@@ -538,21 +462,7 @@ def integrate_basins(
         ovlp = basin_overlaps(active_grid, bas, st, rho_vol_cut=rho_vol_cut, max_basins=max_basins)
 
         bids = np.asarray(res1e["basin_ids"], dtype=np.int64)
-        nb = bids.size
-        ovlp_idx = {int(ovlp["basin_ids"][i]): i for i in range(ovlp["basin_ids"].size)}
-        loc_aligned = np.zeros(nb, dtype=np.float64)
-        deloc_aligned = np.zeros((nb, nb), dtype=np.float64)
-        vol_aligned = np.zeros(nb, dtype=np.float64)
-        for i in range(nb):
-            ii = ovlp_idx.get(int(bids[i]))
-            if ii is not None:
-                loc_aligned[i] = ovlp["loc_idx"][ii]
-                vol_aligned[i] = ovlp["volumes"][ii]
-                for j in range(nb):
-                    jj = ovlp_idx.get(int(bids[j]))
-                    if jj is not None:
-                        deloc_aligned[i, j] = ovlp["deloc_matrix"][ii, jj]
-
+        loc_aligned, deloc_aligned, vol_aligned = align_basin_overlaps(bids, ovlp)
         labels = part.basin_labels(system, bids)
         ginfo = active_grid.info()
         return BasinResults(

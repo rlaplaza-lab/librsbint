@@ -2,6 +2,7 @@ module librsbint_assembly
   use librsbint_kinds,        only: dp, i32, i64
   use librsbint_errors,       only: error_t
   use librsbint_labels,       only: CLASS_OK
+  use librsbint_utils,        only: find_basin_slot
   use librsbint_partition,    only: partition_t
   use librsbint_classifier,   only: classify_point
   use librsbint_one_electron, only: one_electron_results_t
@@ -10,8 +11,8 @@ module librsbint_assembly
   implicit none
   private
 
-  integer(i32), parameter, public :: NUC_POLICY_SEPARATE = 0_i32  ! non-atomic / ELF partitions
-  integer(i32), parameter, public :: NUC_POLICY_BY_BASIN = 1_i32  ! QTAIM atomic nuclear ownership
+  integer(i32), parameter, public :: NUC_POLICY_SEPARATE = 0_i32
+  integer(i32), parameter, public :: NUC_POLICY_BY_BASIN = 1_i32
 
   type, public :: iqa_results_t
     integer(i32) :: nbasins        = 0_i32
@@ -20,32 +21,17 @@ module librsbint_assembly
     logical      :: all_nuclei_assigned = .false.
 
     integer(i64), allocatable :: basin_ids(:)
-    integer(i32), allocatable :: nucleus_to_basin(:) ! (natom), 1..nbasins or 0 if unassigned
+    integer(i32), allocatable :: nucleus_to_basin(:)
 
-    ! 1e observables
     real(dp), allocatable :: pop_alpha(:), pop_beta(:), populations(:)
     real(dp), allocatable :: kinetic_tau(:), kinetic_lap(:)
-    real(dp), allocatable :: v_en(:,:)       ! (nbasins, natom)
-    real(dp), allocatable :: v_nn(:,:)       ! (natom, natom), symmetric off-diagonal Z_K Z_L / R_KL
-    real(dp), allocatable :: dipoles(:,:)    ! (3, nbasins)
+    real(dp), allocatable :: v_en(:,:), v_nn(:,:), dipoles(:,:)
 
-    ! 2e raw ordered symmetric matrices (diagonal_includes_half = .false.)
-    real(dp), allocatable :: j_matrix(:,:)   ! (nbasins, nbasins)
-    real(dp), allocatable :: x_matrix(:,:)   ! (nbasins, nbasins)
-    real(dp), allocatable :: loc_idx(:)      ! (nbasins)
-    real(dp), allocatable :: deloc_matrix(:,:) ! (nbasins, nbasins)
+    real(dp), allocatable :: j_matrix(:,:), x_matrix(:,:)
+    real(dp), allocatable :: loc_idx(:), deloc_matrix(:,:)
 
-    ! Assembled IQA energies (valid when all_nuclei_assigned == .true.):
-    !   e_self(A)     = T_A + sum_{K in A} V_en(A,K) + 0.5*J_AA + 0.5*X_AA
-    !   v_cl(A, B)    = J_AB + sum_{L in B} V_en(A,L) + sum_{K in A} V_en(B,K) + sum_{K in A, L in B} V_nn(K,L)  (A /= B)
-    !   v_xc(A, B)    = X_AB  (A /= B; symmetric unordered pair sum)
-    !   e_inter(A, B) = v_cl(A, B) + v_xc(A, B)  (A /= B, 0 on diagonal)
-    real(dp), allocatable :: e_self(:)       ! (nbasins)
-    real(dp), allocatable :: v_cl(:,:)       ! (nbasins, nbasins)
-    real(dp), allocatable :: v_xc(:,:)       ! (nbasins, nbasins)
-    real(dp), allocatable :: e_inter(:,:)    ! (nbasins, nbasins)
+    real(dp), allocatable :: e_self(:), v_cl(:,:), v_xc(:,:), e_inter(:,:)
 
-    ! Component totals & diagnostics
     real(dp) :: total_electrons      = 0.0_dp
     real(dp) :: unassigned_electrons = 0.0_dp
     real(dp) :: tail_electrons       = 0.0_dp
@@ -59,7 +45,6 @@ module librsbint_assembly
     real(dp) :: total_e_assembled    = 0.0_dp
     real(dp) :: assembly_residual    = 0.0_dp
 
-    ! Optional DFT-IQA (Francisco 2016) fields
     logical :: is_dft = .false.
     real(dp) :: total_exc_semi       = 0.0_dp
     real(dp) :: total_exc_dft        = 0.0_dp
@@ -76,18 +61,6 @@ module librsbint_assembly
   public :: assemble_hf_iqa, assemble_dft_iqa, assemble_rdm2_iqa
 
 contains
-
-  pure integer(i32) function find_slot(basin_ids, nb, bid) result(s)
-    integer(i64), intent(in) :: basin_ids(:), bid
-    integer(i32), intent(in) :: nb
-    integer(i32) :: k
-    s = 0_i32
-    do k = 1_i32, nb
-      if (basin_ids(k) == bid) then
-        s = k; return
-      end if
-    end do
-  end function find_slot
 
   subroutine assemble_hf_iqa(res1e, part, natom, nuc_charges, nuc_coords, &
                              j_mat, x_mat, loc_idx, deloc_mat, nuclear_policy, out_iqa, err, &
@@ -142,7 +115,6 @@ contains
     out_iqa%loc_idx(1:nb)            = loc_idx(1:nb)
     out_iqa%deloc_matrix(1:nb, 1:nb) = deloc_mat(1:nb, 1:nb)
 
-    ! Nuclear repulsion matrix V_nn(K, L)
     out_iqa%v_nn = 0.0_dp
     out_iqa%total_v_nn = 0.0_dp
     do k = 1_i32, natom
@@ -156,7 +128,6 @@ contains
       end do
     end do
 
-    ! Component totals (always exact regardless of nuclear ownership policy)
     out_iqa%total_electrons      = res1e%total_electrons
     out_iqa%unassigned_electrons = res1e%unassigned_electrons
     out_iqa%tail_electrons       = res1e%tail_electrons
@@ -171,10 +142,7 @@ contains
 
     out_iqa%nucleus_to_basin    = 0_i32
     out_iqa%all_nuclei_assigned = .false.
-    out_iqa%e_self  = 0.0_dp
-    out_iqa%v_cl    = 0.0_dp
-    out_iqa%v_xc    = 0.0_dp
-    out_iqa%e_inter = 0.0_dp
+    out_iqa%e_self = 0.0_dp; out_iqa%v_cl = 0.0_dp; out_iqa%v_xc = 0.0_dp; out_iqa%e_inter = 0.0_dp
 
     use_groups = present(raw_basin_ids_in) .and. present(raw_to_group_in)
     nb_raw = 0_i32
@@ -188,21 +156,20 @@ contains
         slot_k = 0_i32
         if (st_k == CLASS_OK .and. bid_k > 0_i64) then
           if (use_groups) then
-            raw_slot = find_slot(raw_basin_ids_in, nb_raw, bid_k)
+            raw_slot = find_basin_slot(nb_raw, raw_basin_ids_in, bid_k)
             if (raw_slot > 0_i32) slot_k = raw_to_group_in(raw_slot)
           else
-            slot_k = find_slot(out_iqa%basin_ids, nb, bid_k)
+            slot_k = find_basin_slot(nb, out_iqa%basin_ids, bid_k)
           end if
         end if
-        ! Fallback for Gaussian-shifted QTAIM attractors: check nearest nuclear-tagged attractor
         if (slot_k == 0_i32 .and. allocated(part%basins)) then
           do a = 1_i32, part%nbasins
             if (part%basins(a)%is_nuclear .and. part%basins(a)%nucleus_idx == k) then
               if (use_groups) then
-                raw_slot = find_slot(raw_basin_ids_in, nb_raw, part%basins(a)%id)
+                raw_slot = find_basin_slot(nb_raw, raw_basin_ids_in, part%basins(a)%id)
                 if (raw_slot > 0_i32) slot_k = raw_to_group_in(raw_slot)
               else
-                slot_k = find_slot(out_iqa%basin_ids, nb, part%basins(a)%id)
+                slot_k = find_basin_slot(nb, out_iqa%basin_ids, part%basins(a)%id)
               end if
               exit
             end if
@@ -213,19 +180,24 @@ contains
       end do
 
       if (out_iqa%all_nuclei_assigned) then
-        ! Intra-basin self-energies E_self(A)
         do a = 1_i32, nb
           out_iqa%e_self(a) = out_iqa%kinetic_tau(a) + &
                               0.5_dp * out_iqa%j_matrix(a, a) + &
                               0.5_dp * out_iqa%x_matrix(a, a)
         end do
+        ! Accumulate V_en and V_nn into E_self and V_cl in O(nb * natom + natom^2)
         do k = 1_i32, natom
           ba = out_iqa%nucleus_to_basin(k)
           out_iqa%e_self(ba) = out_iqa%e_self(ba) + out_iqa%v_en(ba, k)
+          do a = 1_i32, nb
+            if (a /= ba) then
+              out_iqa%v_cl(a, ba) = out_iqa%v_cl(a, ba) + out_iqa%v_en(a, k)
+              out_iqa%v_cl(ba, a) = out_iqa%v_cl(ba, a) + out_iqa%v_en(a, k)
+            end if
+          end do
           do l = k + 1_i32, natom
             bb = out_iqa%nucleus_to_basin(l)
             if (ba == bb) then
-              ! Multiple nuclei inside one basin -> add their V_nn to self energy
               out_iqa%e_self(ba) = out_iqa%e_self(ba) + out_iqa%v_nn(k, l)
             else
               out_iqa%v_cl(ba, bb) = out_iqa%v_cl(ba, bb) + out_iqa%v_nn(k, l)
@@ -234,23 +206,13 @@ contains
           end do
         end do
 
-        ! Inter-basin classical V_cl(A, B) and exchange V_xc(A, B) (unordered pair sums, A /= B)
-        ! Symmetrize raw J and X off-diagonals so sum(E_self) + 0.5*sum(E_inter) == E_components
-        ! to machine precision even under finite FMM asymmetry.
         do a = 1_i32, nb
           do b = a + 1_i32, nb
             out_iqa%v_cl(a, b) = out_iqa%v_cl(a, b) + &
                                  0.5_dp * (out_iqa%j_matrix(a, b) + out_iqa%j_matrix(b, a))
-            do k = 1_i32, natom
-              if (out_iqa%nucleus_to_basin(k) == b) then
-                out_iqa%v_cl(a, b) = out_iqa%v_cl(a, b) + out_iqa%v_en(a, k)
-              else if (out_iqa%nucleus_to_basin(k) == a) then
-                out_iqa%v_cl(a, b) = out_iqa%v_cl(a, b) + out_iqa%v_en(b, k)
-              end if
-            end do
-            out_iqa%v_cl(b, a)    = out_iqa%v_cl(a, b)
-            out_iqa%v_xc(a, b)    = 0.5_dp * (out_iqa%x_matrix(a, b) + out_iqa%x_matrix(b, a))
-            out_iqa%v_xc(b, a)    = out_iqa%v_xc(a, b)
+            out_iqa%v_cl(b, a) = out_iqa%v_cl(a, b)
+            out_iqa%v_xc(a, b) = 0.5_dp * (out_iqa%x_matrix(a, b) + out_iqa%x_matrix(b, a))
+            out_iqa%v_xc(b, a) = out_iqa%v_xc(a, b)
             out_iqa%e_inter(a, b) = out_iqa%v_cl(a, b) + out_iqa%v_xc(a, b)
             out_iqa%e_inter(b, a) = out_iqa%e_inter(a, b)
           end do
@@ -278,9 +240,8 @@ contains
     integer(i64),                 intent(in), optional :: raw_basin_ids_in(:)
     integer(i32),                 intent(in), optional :: raw_to_group_in(:)
 
-    integer(i32) :: nb, a, b, k, l, ba, bb
+    integer(i32) :: nb, a, b
 
-    ! First assemble 1e + classical Coulomb + nuclear mapping via HF helper
     call assemble_hf_iqa(res1e, part, natom, nuc_charges, nuc_coords, &
                          j_mat, x_ks, loc_idx, deloc_mat, nuclear_policy, out_iqa, err, &
                          raw_basin_ids_in=raw_basin_ids_in, raw_to_group_in=raw_to_group_in)
@@ -303,37 +264,21 @@ contains
     out_iqa%lambda_scale(1:nb)   = dft_xc%lambda_scale(1:nb)
     out_iqa%vxc_intra(1:nb)      = dft_xc%vxc_intra(1:nb)
 
-    ! Component total uses DFT E_xc (not raw KS HF exchange)
     out_iqa%total_e_components = out_iqa%total_kinetic_tau + out_iqa%total_v_en + &
                                  out_iqa%total_e_hartree + out_iqa%total_exc_dft + &
                                  out_iqa%total_v_nn
-
-    ! Populate scaled Pendás 2016 inter-basin V_xc(A,B) even when nuclei are separate
     out_iqa%v_xc(1:nb, 1:nb) = dft_xc%vxc_inter(1:nb, 1:nb)
 
     if (out_iqa%all_nuclei_assigned) then
-      ! Replace 0.5*X_AA with scaled V_xc(A,A) in E_self(A)
       do a = 1_i32, nb
-        out_iqa%e_self(a) = out_iqa%kinetic_tau(a) + &
-                            0.5_dp * out_iqa%j_matrix(a, a) + &
-                            dft_xc%vxc_intra(a)
+        out_iqa%e_self(a) = out_iqa%e_self(a) - 0.5_dp * out_iqa%x_matrix(a, a) + dft_xc%vxc_intra(a)
       end do
-      do k = 1_i32, natom
-        ba = out_iqa%nucleus_to_basin(k)
-        out_iqa%e_self(ba) = out_iqa%e_self(ba) + out_iqa%v_en(ba, k)
-        do l = k + 1_i32, natom
-          bb = out_iqa%nucleus_to_basin(l)
-          if (ba == bb) out_iqa%e_self(ba) = out_iqa%e_self(ba) + out_iqa%v_nn(k, l)
-        end do
-      end do
-
       do a = 1_i32, nb
         do b = a + 1_i32, nb
           out_iqa%e_inter(a, b) = out_iqa%v_cl(a, b) + out_iqa%v_xc(a, b)
           out_iqa%e_inter(b, a) = out_iqa%e_inter(a, b)
         end do
       end do
-
       out_iqa%total_e_assembled = sum(out_iqa%e_self(1:nb)) + 0.5_dp * sum(out_iqa%e_inter(1:nb, 1:nb))
       out_iqa%assembly_residual = abs(out_iqa%total_e_assembled - out_iqa%total_e_components)
     end if
@@ -341,8 +286,6 @@ contains
     call err%clear()
   end subroutine assemble_dft_iqa
 
-  ! Assemble correlated 2-RDM IQA given raw classical J_AB and correlated XC pair matrix W_xc(A,B).
-  ! Raw ordered full pair matrix W_AB = J_AB + W_xc(A,B); E_ee = 0.5 * sum_{A,B} W_AB.
   subroutine assemble_rdm2_iqa(res1e, part, natom, nuc_charges, nuc_coords, &
                                j_mat, w_xc, nuclear_policy, out_iqa, err, &
                                raw_basin_ids_in, raw_to_group_in)
@@ -362,11 +305,6 @@ contains
     nb = res1e%nbasins
     allocate(zero_loc(max(1_i32, nb)), zero_deloc(max(1_i32, nb), max(1_i32, nb)))
     zero_loc = 0.0_dp; zero_deloc = 0.0_dp
-
-    ! Exact algebraic identity: assemble_hf_iqa with x_mat = w_xc produces:
-    !   E_self(A) = T_A + sum_{K in A} V_en(A,K) + 0.5*J_AA + 0.5*W_xc(A,A)
-    !   V_xc(A,B) = W_xc(A,B)  (A /= B)
-    !   E_total   = T + V_en + 0.5*sum(J) + 0.5*sum(W_xc) + V_nn = T + V_en + E_ee + V_nn
     call assemble_hf_iqa(res1e, part, natom, nuc_charges, nuc_coords, &
                          j_mat, w_xc, zero_loc, zero_deloc, nuclear_policy, out_iqa, err, &
                          raw_basin_ids_in=raw_basin_ids_in, raw_to_group_in=raw_to_group_in)

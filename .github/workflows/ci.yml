@@ -74,11 +74,10 @@ jobs:
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
             -DLIBRSBINT_BUILD_TESTS=ON \
-            -DLIBRSBINT_WARNINGS_AS_ERRORS=ON
-          grep -q "OpenMP_Fortran_FOUND:INTERNAL=TRUE" build/CMakeCache.txt || \
-            grep -q "FIND_PACKAGE_MESSAGE_DETAILS_OpenMP_Fortran" build/CMakeCache.txt
-          grep -q "FIND_PACKAGE_MESSAGE_DETAILS_MPI_Fortran" build/CMakeCache.txt
-          grep -q "FIND_PACKAGE_MESSAGE_DETAILS_Libxc" build/CMakeCache.txt
+            -DLIBRSBINT_WARNINGS_AS_ERRORS=ON \
+            -DLIBRSBINT_REQUIRE_OPENMP=ON \
+            -DLIBRSBINT_REQUIRE_MPI=ON \
+            -DLIBRSBINT_REQUIRE_LIBXC=ON
 
       - name: Build
         run: cmake --build build -j
@@ -165,26 +164,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.deps/fmm3d
-          key: fmm3d-omp-ubuntu2404-x86_64v2-v2
+          key: fmm3d-omp-ubuntu2404-x86_64v2-v3
 
       - name: Build Flatiron FMM3D (on cache miss)
         if: steps.cache-fmm3d.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 https://github.com/flatironinstitute/FMM3D.git /tmp/FMM3D
-          cat <<'EOF' > /tmp/FMM3D/make.inc
-          FFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=legacy -w
-          CFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=gnu17
-          CXXFLAGS= -std=c++11 -DSCTL_PROFILE=-1 -fPIC -O3 -march=x86-64-v2 -funroll-loops
-          EOF
-          make -C /tmp/FMM3D lib OMP=ON -j
-          mkdir -p ~/.deps/fmm3d/lib
-          cp /tmp/FMM3D/lib/libfmm3d.so ~/.deps/fmm3d/lib/
+        run: BUILD_LIBXC=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
 
       - name: Configure and build librsbint with FMM3D
         run: |
           cmake -S . -B build-fmm -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DFMM3D_ROOT="$HOME/.deps/fmm3d" \
+            -DLIBRSBINT_REQUIRE_FMM3D=ON \
             -DLIBRSBINT_BUILD_TESTS=ON \
             -DLIBRSBINT_WARNINGS_AS_ERRORS=ON
           cmake --build build-fmm -j
@@ -195,8 +186,8 @@ jobs:
           OPENBLAS_NUM_THREADS: "1"
           PYTHONPATH: python
           LIBRSBINT_LIB: ${{ github.workspace }}/build-fmm/librsbint.so
-          LD_LIBRARY_PATH: /home/runner/.deps/fmm3d/lib
         run: |
+          export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir build-fmm --output-on-failure --timeout 300 \
             -R "test_fmm_adapter|test_hf_exchange|test_rdm2|test_screening_lowrank"
           python -m pip install --upgrade pip numpy scipy h5py cffi pytest pyscf
@@ -227,25 +218,16 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.deps/fmm3d
-          key: fmm3d-omp-ubuntu2404-x86_64v2-v2
+          key: fmm3d-omp-ubuntu2404-x86_64v2-v3
 
       - name: Build Flatiron FMM3D (on cache miss)
         if: steps.cache-fmm3d.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 https://github.com/flatironinstitute/FMM3D.git /tmp/FMM3D
-          cat <<'EOF' > /tmp/FMM3D/make.inc
-          FFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=legacy -w
-          CFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=gnu17
-          CXXFLAGS= -std=c++11 -DSCTL_PROFILE=-1 -fPIC -O3 -march=x86-64-v2 -funroll-loops
-          EOF
-          make -C /tmp/FMM3D lib OMP=ON -j
-          mkdir -p ~/.deps/fmm3d/lib
-          cp /tmp/FMM3D/lib/libfmm3d.so ~/.deps/fmm3d/lib/
+        run: BUILD_LIBXC=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
 
       - name: Build and install Python package (scikit-build-core + FMM3D + Libxc)
         run: |
           python -m pip install --upgrade pip
-          CMAKE_ARGS="-DFMM3D_ROOT=$HOME/.deps/fmm3d -DLIBRSBINT_WARNINGS_AS_ERRORS=ON" \
+          CMAKE_ARGS="-DFMM3D_ROOT=$HOME/.deps/fmm3d -DLIBRSBINT_REQUIRE_FMM3D=ON -DLIBRSBINT_WARNINGS_AS_ERRORS=ON" \
             python -m pip install ".[test]" pytest-xdist pytest-cov
 
       - name: Run full pytest suite (parallel)
@@ -284,26 +266,18 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.deps/fmm3d
-          key: fmm3d-omp-ubuntu2404-x86_64v2-v2
+          key: fmm3d-omp-ubuntu2404-x86_64v2-v3
 
       - name: Build Flatiron FMM3D (on cache miss)
         if: steps.cache-fmm3d.outputs.cache-hit != 'true'
-        run: |
-          git clone --depth 1 https://github.com/flatironinstitute/FMM3D.git /tmp/FMM3D
-          cat <<'EOF' > /tmp/FMM3D/make.inc
-          FFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=legacy -w
-          CFLAGS= -fPIC -O3 -march=x86-64-v2 -funroll-loops -std=gnu17
-          CXXFLAGS= -std=c++11 -DSCTL_PROFILE=-1 -fPIC -O3 -march=x86-64-v2 -funroll-loops
-          EOF
-          make -C /tmp/FMM3D lib OMP=ON -j
-          mkdir -p ~/.deps/fmm3d/lib
-          cp /tmp/FMM3D/lib/libfmm3d.so ~/.deps/fmm3d/lib/
+        run: BUILD_LIBXC=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
 
       - name: Configure and build (coverage)
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DFMM3D_ROOT="$HOME/.deps/fmm3d" \
+            -DLIBRSBINT_REQUIRE_FMM3D=ON \
             -DCMAKE_Fortran_FLAGS="--coverage -O2 -g" \
             -DCMAKE_EXE_LINKER_FLAGS="--coverage" \
             -DCMAKE_SHARED_LINKER_FLAGS="--coverage" \
@@ -320,19 +294,7 @@ jobs:
           export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir build --output-on-failure --timeout 300
           python -m pip install --upgrade pip numpy scipy h5py cffi pytest pyscf
-          python -m pytest tests/python \
-            tests/reference/test_pyscf_fields.py \
-            tests/reference/test_topology_molecules.py \
-            tests/reference/test_one_electron_conservation.py \
-            tests/reference/test_direct_coulomb_pyscf.py \
-            tests/reference/test_fmm_vs_direct.py \
-            tests/reference/test_hf_iqa_pyscf.py \
-            tests/reference/test_dft_pendas2016_pyscf.py \
-            tests/reference/test_correlated_iqa_pyscf.py \
-            tests/reference/test_scaling_features_pyscf.py \
-            tests/reference/test_partition_targeting_pyscf.py \
-            tests/reference/test_wavefunction_adapters.py \
-            -k "not LiH" -q
+          python -m pytest tests/python tests/reference -k "not LiH and not benzene" -q
 
       - name: Coverage report
         run: |

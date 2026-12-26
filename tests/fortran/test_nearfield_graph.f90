@@ -129,6 +129,6 @@ program test_nearfield_graph
   end if
 
   deallocate(pair_seen, slot_of_pt, cell_act, f1, f2, pair_vals, pair_w, cell_mask)
-  write(*, '(A,I6,A,ES10.2,A,ES10.2)') "test_nearfield_graph PASSED (pairs=", n_graph, &
-    ", single_err=", err_s, ", batch_err=", err_b
+  write(*, '(A,I6,A,ES10.2,A,ES10.2,A)') "test_nearfield_graph PASSED (pairs=", n_graph, &
+    ", single_err=", err_s, ", batch_err=", err_b, ")"
 end program test_nearfield_graph

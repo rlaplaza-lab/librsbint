@@ -26,179 +26,118 @@ from ._overlap import (
     nsph_for_l,
 )
 
-# ---------------------------------------------------------------------------
-# Spherical harmonic permutations: source order -> PySCF/librsbint order
-# Given source AO vector chi_src, chi_src[idx] = sign * chi_pyscf[k]
-# Equivalently, C_pyscf = T @ C_src where chi_src = T.T @ chi_pyscf.
-# ---------------------------------------------------------------------------
+_VALID_CONVENTIONS = frozenset({"pyscf", "gaussian", "psi4", "molden", "molden_orca"})
 
-# Psi4 pure spherical order (libint2 CCA): ALL l >= 1 start at m = 0 (including p: pz, px, py!)
-_PSI4_SPH_M_ORDER: dict[int, list[int]] = {
-    0: [0],
-    1: [0, 1, -1],  # pz, px, py
-    2: [0, 1, -1, 2, -2],
-    3: [0, 1, -1, 2, -2, 3, -3],
-    4: [0, 1, -1, 2, -2, 3, -3, 4, -4],
+
+def _cca_m_order(ang_l: int, *, p_starts_at_0: bool = False) -> list[int]:
+    if ang_l == 0:
+        return [0]
+    if ang_l == 1 and not p_starts_at_0:
+        return [1, -1, 0]
+    order = [0]
+    for m in range(1, ang_l + 1):
+        order.extend((m, -m))
+    return order
+
+
+def _pyscf_m_order(ang_l: int) -> list[int]:
+    if ang_l == 1:
+        return [1, -1, 0]
+    return list(range(-ang_l, ang_l + 1))
+
+
+# ORCA spherical phase flips relative to PySCF/libcint solid harmonics
+_ORCA_NEG_M: dict[int, frozenset[int]] = {
+    3: frozenset({-3, 3}),
+    4: frozenset({-4, -3, 3, 4}),
 }
 
-# Gaussian / Molden pure spherical order: p is [px, py, pz]; l >= 2 is [0, +1, -1, +2, -2, ...]
-_CCA_SPH_M_ORDER: dict[int, list[int]] = {
-    0: [0],
-    1: [1, -1, 0],  # px, py, pz
-    2: [0, 1, -1, 2, -2],
-    3: [0, 1, -1, 2, -2, 3, -3],
-    4: [0, 1, -1, 2, -2, 3, -3, 4, -4],
+# Shared Cartesian orderings for l = 0..2 (Gaussian, Molden, WFN/WFX) and l = 3 (Gaussian, Molden)
+_CART_012: dict[int, list[tuple[int, int, int]]] = {
+    0: [(0, 0, 0)],
+    1: [(1, 0, 0), (0, 1, 0), (0, 0, 1)],
+    2: [(2, 0, 0), (0, 2, 0), (0, 0, 2), (1, 1, 0), (1, 0, 1), (0, 1, 1)],
 }
+_CART_3_GAUSS_MOLDEN: list[tuple[int, int, int]] = [
+    (3, 0, 0),
+    (0, 3, 0),
+    (0, 0, 3),
+    (1, 2, 0),
+    (2, 1, 0),
+    (2, 0, 1),
+    (1, 0, 2),
+    (0, 1, 2),
+    (0, 2, 1),
+    (1, 1, 1),
+]
+_CART_3_WFN: list[tuple[int, int, int]] = [
+    (3, 0, 0),
+    (0, 3, 0),
+    (0, 0, 3),
+    (2, 1, 0),
+    (2, 0, 1),
+    (0, 2, 1),
+    (1, 2, 0),
+    (1, 0, 2),
+    (0, 1, 2),
+    (1, 1, 1),
+]
+_CART_4_GAUSS_WFN: list[tuple[int, int, int]] = [
+    (0, 0, 4),
+    (0, 1, 3),
+    (0, 2, 2),
+    (0, 3, 1),
+    (0, 4, 0),
+    (1, 0, 3),
+    (1, 1, 2),
+    (1, 2, 1),
+    (1, 3, 0),
+    (2, 0, 2),
+    (2, 1, 1),
+    (2, 2, 0),
+    (3, 0, 1),
+    (3, 1, 0),
+    (4, 0, 0),
+]
+_CART_4_MOLDEN: list[tuple[int, int, int]] = [
+    (4, 0, 0),
+    (0, 4, 0),
+    (0, 0, 4),
+    (3, 1, 0),
+    (3, 0, 1),
+    (1, 3, 0),
+    (0, 3, 1),
+    (1, 0, 3),
+    (0, 1, 3),
+    (2, 2, 0),
+    (2, 0, 2),
+    (0, 2, 2),
+    (2, 1, 1),
+    (1, 2, 1),
+    (1, 1, 2),
+]
 
-# ORCA spherical order (ORCA Molden & ORCA internal):
-#   l=1: [pz, px, py] (m = 0, +1, -1) in ORCA internal; Molden uses [px, py, pz]
-#   l=2..4: [0, +1, -1, +2, -2, ...] with phase flips on f_{+-3}, g_{+-3}, g_{+-4}
-_ORCA_SPH_PHASES: dict[int, dict[int, float]] = {
-    0: {0: 1.0},
-    1: {1: 1.0, -1: 1.0, 0: 1.0},
-    2: {0: 1.0, 1: 1.0, -1: 1.0, 2: 1.0, -2: 1.0},
-    3: {0: 1.0, 1: 1.0, -1: 1.0, 2: 1.0, -2: 1.0, 3: -1.0, -3: -1.0},
-    4: {0: 1.0, 1: 1.0, -1: 1.0, 2: 1.0, -2: 1.0, 3: -1.0, -3: -1.0, 4: -1.0, -4: -1.0},
+GAUSSIAN_CART_ORDER: dict[int, list[tuple[int, int, int]]] = {
+    **_CART_012,
+    3: _CART_3_GAUSS_MOLDEN,
+    4: _CART_4_GAUSS_WFN,
 }
-
-_PYSCF_SPH_M_ORDER: dict[int, list[int]] = {
-    0: [0],
-    1: [1, -1, 0],  # px, py, pz
-    2: [-2, -1, 0, 1, 2],
-    3: [-3, -2, -1, 0, 1, 2, 3],
-    4: [-4, -3, -2, -1, 0, 1, 2, 3, 4],
+MOLDEN_CART_ORDER: dict[int, list[tuple[int, int, int]]] = {
+    **_CART_012,
+    3: _CART_3_GAUSS_MOLDEN,
+    4: _CART_4_MOLDEN,
 }
-
-
-# ---------------------------------------------------------------------------
-# Cartesian AO orderings (list of (ix, iy, iz) tuples in each format's order)
-# ---------------------------------------------------------------------------
 
 # Standard AIMPAC / WFN / WFX Cartesian primitive types 1..35 (1-based index -> (ix, iy, iz))
+_WFN_SEQ = _CART_012[0] + _CART_012[1] + _CART_012[2] + _CART_3_WFN + _CART_4_GAUSS_WFN
 WFN_TYPE_TO_IJK: dict[int, tuple[int, int, int]] = {
-    # s (1)
-    1: (0, 0, 0),
-    # p (2..4)
-    2: (1, 0, 0),
-    3: (0, 1, 0),
-    4: (0, 0, 1),
-    # d (5..10): xx, yy, zz, xy, xz, yz
-    5: (2, 0, 0),
-    6: (0, 2, 0),
-    7: (0, 0, 2),
-    8: (1, 1, 0),
-    9: (1, 0, 1),
-    10: (0, 1, 1),
-    # f (11..20): xxx, yyy, zzz, xxy, xxz, yyz, xyy, xzz, yzz, xyz
-    11: (3, 0, 0),
-    12: (0, 3, 0),
-    13: (0, 0, 3),
-    14: (2, 1, 0),
-    15: (2, 0, 1),
-    16: (0, 2, 1),
-    17: (1, 2, 0),
-    18: (1, 0, 2),
-    19: (0, 1, 2),
-    20: (1, 1, 1),
-    # g (21..35): AIMPAC/WFX standard order
-    21: (0, 0, 4),
-    22: (0, 1, 3),
-    23: (0, 2, 2),
-    24: (0, 3, 1),
-    25: (0, 4, 0),
-    26: (1, 0, 3),
-    27: (1, 1, 2),
-    28: (1, 2, 1),
-    29: (1, 3, 0),
-    30: (2, 0, 2),
-    31: (2, 1, 1),
-    32: (2, 2, 0),
-    33: (3, 0, 1),
-    34: (3, 1, 0),
-    35: (4, 0, 0),
+    idx: ijk for idx, ijk in enumerate(_WFN_SEQ, start=1)
 }
 IJK_TO_WFN_TYPE: dict[tuple[int, int, int], int] = {v: k for k, v in WFN_TYPE_TO_IJK.items()}
 
-# Gaussian .fchk Cartesian ordering
-GAUSSIAN_CART_ORDER: dict[int, list[tuple[int, int, int]]] = {
-    0: [(0, 0, 0)],
-    1: [(1, 0, 0), (0, 1, 0), (0, 0, 1)],
-    2: [(2, 0, 0), (0, 2, 0), (0, 0, 2), (1, 1, 0), (1, 0, 1), (0, 1, 1)],
-    3: [
-        (3, 0, 0),
-        (0, 3, 0),
-        (0, 0, 3),
-        (1, 2, 0),
-        (2, 1, 0),
-        (2, 0, 1),
-        (1, 0, 2),
-        (0, 1, 2),
-        (0, 2, 1),
-        (1, 1, 1),
-    ],
-    4: [
-        (0, 0, 4),
-        (0, 1, 3),
-        (0, 2, 2),
-        (0, 3, 1),
-        (0, 4, 0),
-        (1, 0, 3),
-        (1, 1, 2),
-        (1, 2, 1),
-        (1, 3, 0),
-        (2, 0, 2),
-        (2, 1, 1),
-        (2, 2, 0),
-        (3, 0, 1),
-        (3, 1, 0),
-        (4, 0, 0),
-    ],
-}
-
-# Molden Cartesian ordering (matches Molden specification: 6D, 10F, 15G)
-MOLDEN_CART_ORDER: dict[int, list[tuple[int, int, int]]] = {
-    0: [(0, 0, 0)],
-    1: [(1, 0, 0), (0, 1, 0), (0, 0, 1)],
-    2: [(2, 0, 0), (0, 2, 0), (0, 0, 2), (1, 1, 0), (1, 0, 1), (0, 1, 1)],
-    3: [
-        (3, 0, 0),
-        (0, 3, 0),
-        (0, 0, 3),
-        (1, 2, 0),
-        (2, 1, 0),
-        (2, 0, 1),
-        (1, 0, 2),
-        (0, 1, 2),
-        (0, 2, 1),
-        (1, 1, 1),
-    ],
-    4: [
-        (4, 0, 0),
-        (0, 4, 0),
-        (0, 0, 4),
-        (3, 1, 0),
-        (3, 0, 1),
-        (1, 3, 0),
-        (0, 3, 1),
-        (1, 0, 3),
-        (0, 1, 3),
-        (2, 2, 0),
-        (2, 0, 2),
-        (0, 2, 2),
-        (2, 1, 1),
-        (1, 2, 1),
-        (1, 1, 2),
-    ],
-}
-
 
 def unit_cart_to_pyscf_scale(ix: int, iy: int, iz: int) -> float:
-    """Scale factor converting a unit-normalized Cartesian GTO to librsbint/PySCF Cartesian GTO.
-
-    For l <= 1, librsbint Cartesian GTOs are already unit-normalized (scale = 1.0).
-    For l >= 2, chi_unit(r) = scale * chi_pyscf(r) where:
-      scale = sqrt((2l+1)!! / (4*pi * (2i-1)!! * (2j-1)!! * (2k-1)!!)).
-    """
+    """Scale factor converting a unit-normalized Cartesian GTO to librsbint/PySCF Cartesian GTO."""
     ang_l = ix + iy + iz
     if ang_l <= 1:
         return 1.0
@@ -218,52 +157,39 @@ def shell_ao_transform_to_pyscf(
     is_spherical: bool,
     convention: str,
 ) -> np.ndarray:
-    """Return matrix T(n_pyscf, n_src) such that C_pyscf = T @ C_src (chi_src = T.T @ chi_pyscf).
+    """Return matrix T(n_pyscf, n_src) such that C_pyscf = T @ C_src (chi_src = T.T @ chi_pyscf)."""
+    if convention not in _VALID_CONVENTIONS:
+        raise ValueError(f"Unknown AO convention: {convention!r}")
+    if not (0 <= ang_l <= 4):
+        raise ValueError(f"Unsupported angular momentum l={ang_l} (supported: 0..4)")
 
-    Supported conventions:
-      - ``"pyscf"``: identity
-      - ``"gaussian"``: Gaussian .fchk (5D/7F/9G or 6D/10F/15G unit-normalized)
-      - ``"psi4"``: Psi4 / libint2 CCA (5D/7F/9G or lexicographic Cartesian unit-normalized)
-      - ``"molden"``: standard / PySCF Molden (5D/7F/9G or Molden 6D/10F/15G unit-normalized)
-      - ``"molden_orca"``: ORCA Molden (5D/7F/9G with ORCA f/g phase signs)
-    """
     if convention == "pyscf":
         n = nsph_for_l(ang_l) if is_spherical else ncart_for_l(ang_l)
         return np.eye(n, dtype=np.float64)
 
     if is_spherical:
-        src_m = _PSI4_SPH_M_ORDER[ang_l] if convention == "psi4" else _CCA_SPH_M_ORDER[ang_l]
-        dst_m = _PYSCF_SPH_M_ORDER[ang_l]
-        phases = (
-            _ORCA_SPH_PHASES[ang_l] if convention == "molden_orca" else dict.fromkeys(src_m, 1.0)
+        src_m = _cca_m_order(ang_l, p_starts_at_0=(convention == "psi4"))
+        dst_m = _pyscf_m_order(ang_l)
+        neg_set = (
+            _ORCA_NEG_M.get(ang_l, frozenset()) if convention == "molden_orca" else frozenset()
         )
         n = len(dst_m)
         tmat = np.zeros((n, n), dtype=np.float64)
         for j_src, m_val in enumerate(src_m):
-            i_dst = dst_m.index(m_val)
-            tmat[i_dst, j_src] = phases[m_val]
+            tmat[dst_m.index(m_val), j_src] = -1.0 if m_val in neg_set else 1.0
         return tmat
 
-    # Cartesian shell
-    dst_ijk = get_cart_exponents(ang_l)
     if convention == "psi4":
-        # Psi4/libint2 Cartesian shells use lexicographic (ix, iy, iz) with uniform shell
-        # factor sqrt((2l+1)/(4*pi)) for l >= 2 (dxx=1, dxy=1/3, etc.) and 1.0 for l <= 1.
         nc = ncart_for_l(ang_l)
         scale = 1.0 if ang_l <= 1 else math.sqrt((2 * ang_l + 1) / FOUR_PI)
         return scale * np.eye(nc, dtype=np.float64)
-    if convention == "gaussian":
-        src_ijk = GAUSSIAN_CART_ORDER[ang_l]
-    elif convention in ("molden", "molden_orca"):
-        src_ijk = MOLDEN_CART_ORDER[ang_l]
-    else:
-        raise ValueError(f"Unknown AO convention: {convention!r}")
 
+    dst_ijk = get_cart_exponents(ang_l)
+    src_ijk = GAUSSIAN_CART_ORDER[ang_l] if convention == "gaussian" else MOLDEN_CART_ORDER[ang_l]
     n = len(dst_ijk)
     tmat = np.zeros((n, n), dtype=np.float64)
     for j_src, ijk in enumerate(src_ijk):
-        i_dst = dst_ijk.index(ijk)
-        tmat[i_dst, j_src] = unit_cart_to_pyscf_scale(*ijk)
+        tmat[dst_ijk.index(ijk), j_src] = unit_cart_to_pyscf_scale(*ijk)
     return tmat
 
 
@@ -295,12 +221,7 @@ def transform_mo_and_dm(
     mo_coeff: np.ndarray | None = None,
     dm: np.ndarray | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Transform MO coefficients C and AO density matrix D via C' = T @ C, D' = T @ D @ T^T.
-
-    Invariant preserved:
-      phi_i(r) = chi_src(r)^T C_src = (T^T chi_dst)^T C_src = chi_dst^T (T C_src)
-      rho(r)   = chi_src(r)^T D_src chi_src(r) = chi_dst^T (T D_src T^T) chi_dst
-    """
+    """Transform MO coefficients C and AO density matrix D via C' = T @ C, D' = T @ D @ T^T."""
     mo_out = (
         np.ascontiguousarray(tmat @ mo_coeff, dtype=np.float64) if mo_coeff is not None else None
     )

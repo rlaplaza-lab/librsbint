@@ -1,10 +1,13 @@
 module librsbint_connectivity
   use librsbint_kinds,  only: dp, i32, i64
   use librsbint_errors, only: error_t, LIBRSBINT_ERR_ALLOC
-  use librsbint_cell,   only: octree_cell_t, CELL_STATE_INTERIOR
+  use librsbint_utils,  only: sort_indices_by_dp
+  use librsbint_cell,   only: CELL_STATE_INTERIOR
   use librsbint_octree, only: octree_t
   implicit none
   private
+
+  real(dp), parameter :: FACE_TOUCH_REL_TOL = 1.0e-10_dp
 
   public :: octree_label_components
 
@@ -19,6 +22,7 @@ contains
 
     integer(i32) :: n, n_int, i, j, a, b, ra, rb, istat
     integer(i32), allocatable :: int_idx(:), parent(:), order(:), comp_map(:)
+    real(dp),     allocatable :: xmin_keys(:)
     real(dp) :: eps, ox, oy, oz
     logical :: touch_x, touch_y, touch_z
 
@@ -28,7 +32,6 @@ contains
       tree%cells(i)%component_id = 0_i64
     end do
 
-    ! Collect interior cells with positive basin_id
     n_int = 0_i32
     do i = 1_i32, n
       if (tree%cells(i)%state == CELL_STATE_INTERIOR .and. tree%cells(i)%basin_id > 0_i64) then
@@ -39,7 +42,7 @@ contains
       call err%clear(); return
     end if
 
-    allocate(int_idx(n_int), parent(n_int), order(n_int), comp_map(n_int), stat=istat)
+    allocate(int_idx(n_int), parent(n_int), order(n_int), comp_map(n_int), xmin_keys(n_int), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate connectivity workspace")
       return
@@ -49,23 +52,21 @@ contains
     do i = 1_i32, n
       if (tree%cells(i)%state == CELL_STATE_INTERIOR .and. tree%cells(i)%basin_id > 0_i64) then
         j = j + 1_i32
-        int_idx(j) = i
-        parent(j)  = j
-        order(j)   = j
+        int_idx(j)   = i
+        parent(j)    = j
+        order(j)     = j
+        xmin_keys(j) = tree%cells(i)%xmin(1)
       end if
     end do
 
-    ! Sort order(:) by cell xmin(1) via heapsort for sweep-and-prune face adjacency
-    call sort_by_xmin(order, int_idx, tree%cells)
+    call sort_indices_by_dp(order, xmin_keys, descending=.false.)
 
-    eps = 1.0e-10_dp * tree%root_side
+    eps = FACE_TOUCH_REL_TOL * tree%root_side
     do i = 1_i32, n_int
       a = order(i)
       do j = i + 1_i32, n_int
         b = order(j)
-        ! Sweep-and-prune cutoff along x
         if (tree%cells(int_idx(b))%xmin(1) > tree%cells(int_idx(a))%xmax(1) + eps) exit
-
         if (tree%cells(int_idx(a))%basin_id /= tree%cells(int_idx(b))%basin_id) cycle
 
         ox = min(tree%cells(int_idx(a))%xmax(1), tree%cells(int_idx(b))%xmax(1)) - &
@@ -87,7 +88,6 @@ contains
       end do
     end do
 
-    ! Assign compact deterministic component IDs (1..n_components) in Morton order
     comp_map = 0_i32
     do i = 1_i32, n_int
       ra = uf_find(parent, i)
@@ -98,7 +98,7 @@ contains
       tree%cells(int_idx(i))%component_id = int(comp_map(ra), i64)
     end do
 
-    deallocate(int_idx, parent, order, comp_map)
+    deallocate(int_idx, parent, order, comp_map, xmin_keys)
     call err%clear()
   end subroutine octree_label_components
 
@@ -117,42 +117,5 @@ contains
       cur = nxt
     end do
   end function uf_find
-
-  subroutine sort_by_xmin(order, int_idx, cells)
-    integer(i32), intent(inout) :: order(:)
-    integer(i32), intent(in)    :: int_idx(:)
-    type(octree_cell_t), intent(in) :: cells(:)
-    integer(i32) :: n, i, tmp
-
-    n = size(order, kind=i32)
-    if (n <= 1_i32) return
-    do i = n / 2_i32, 1_i32, -1_i32
-      call sift_x(order, int_idx, cells, i, n)
-    end do
-    do i = n, 2_i32, -1_i32
-      tmp = order(1); order(1) = order(i); order(i) = tmp
-      call sift_x(order, int_idx, cells, 1_i32, i - 1_i32)
-    end do
-  end subroutine sort_by_xmin
-
-  subroutine sift_x(order, int_idx, cells, s, e)
-    integer(i32), intent(inout) :: order(:)
-    integer(i32), intent(in)    :: int_idx(:), s, e
-    type(octree_cell_t), intent(in) :: cells(:)
-    integer(i32) :: root, child, sw, tmp
-
-    root = s
-    do while (2_i32 * root <= e)
-      child = 2_i32 * root
-      sw    = root
-      if (cells(int_idx(order(sw)))%xmin(1) < cells(int_idx(order(child)))%xmin(1)) sw = child
-      if (child + 1_i32 <= e) then
-        if (cells(int_idx(order(sw)))%xmin(1) < cells(int_idx(order(child + 1_i32)))%xmin(1)) sw = child + 1_i32
-      end if
-      if (sw == root) exit
-      tmp = order(root); order(root) = order(sw); order(sw) = tmp
-      root = sw
-    end do
-  end subroutine sift_x
 
 end module librsbint_connectivity

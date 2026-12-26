@@ -1,12 +1,11 @@
 program test_core
   use, intrinsic :: iso_c_binding
   use librsbint_kinds,       only: dp, i32, i64
-  use librsbint_errors,      only: error_t, LIBRSBINT_OK, LIBRSBINT_ERR_HANDLE, &
+  use librsbint_errors,      only: LIBRSBINT_OK, LIBRSBINT_ERR_HANDLE, &
                                    LIBRSBINT_ERR_INVALID_ARG, get_last_error
   use librsbint_omp_utils,   only: compensated_sum_dp, pairwise_sum_dp
   use librsbint_provenance,  only: fnv1a_hash_dp, fnv1a_hash_i64
   use librsbint_handles,     only: handle_active_count
-  use librsbint_c_api,       only: system_compute_vnn
   implicit none
 
   interface

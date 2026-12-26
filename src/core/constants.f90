@@ -18,4 +18,7 @@ module librsbint_constants
   real(dp), parameter, public :: BOHR_TO_ANGSTROM   = 0.529177210903_dp
   real(dp), parameter, public :: ANGSTROM_TO_BOHR   = 1.0_dp / BOHR_TO_ANGSTROM
   real(dp), parameter, public :: HARTREE_TO_KCALMOL = 627.5094740631_dp
+
+  ! Default target octree cell side around nuclei when basis exponent scale is unavailable (bohr)
+  real(dp), parameter, public :: DEFAULT_NUC_H_TARGET = 0.35_dp
 end module librsbint_constants

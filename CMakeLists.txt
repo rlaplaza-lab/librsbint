@@ -132,17 +132,16 @@ set(LIBRSBINT_SOURCES
   src/core/omp_utils.f90
   src/core/mpi_context.f90
   src/core/timers.f90
+  src/geometry/labels.f90
+  src/core/utils.f90
   src/fields/basis.f90
   src/fields/gaussian_eval.f90
   src/fields/orbitals.f90
   src/fields/density.f90
-  src/fields/derivatives.f90
   src/fields/elf.f90
   src/fields/field_api.f90
-  src/geometry/labels.f90
   src/geometry/cell.f90
   src/geometry/partition.f90
-  src/geometry/cutcell.f90
   src/topology/critical_points.f90
   src/topology/attractors.f90
   src/topology/gradient_flow.f90
@@ -152,32 +151,22 @@ set(LIBRSBINT_SOURCES
   src/geometry/connectivity.f90
   src/quadrature/gauss_rules.f90
   src/quadrature/cell_rules.f90
-  src/quadrature/error_estimator.f90
   src/quadrature/adaptive.f90
-  src/quadrature/cache.f90
   src/electrostatics/nearfield.f90
   src/electrostatics/direct_coulomb.f90
-  src/electrostatics/potential_batch.f90
   src/electrostatics/fmm_adapter.f90
-  src/pairdensity/pair_api.f90
   src/pairdensity/orbital_products.f90
   src/pairdensity/localization.f90
   src/pairdensity/screening.f90
   src/pairdensity/hf_exchange.f90
   src/pairdensity/rdm.f90
-  src/pairdensity/lowrank.f90
   src/dft/libxc_adapter.f90
   src/dft/ks_energy.f90
-  src/dft/hybrid_xc.f90
   src/dft/pendas_2016.f90
   src/iqa/one_electron.f90
   src/iqa/two_electron.f90
   src/iqa/assembly.f90
-  src/iqa/energy_audit.f90
   src/io/provenance.f90
-  src/io/hdf5_io.f90
-  src/io/formatted_io.f90
-  src/io/checkpoint.f90
   src/bindings/handles.f90
   src/bindings/c_api.f90
 )

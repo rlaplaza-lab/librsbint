@@ -2,28 +2,23 @@
 
 from __future__ import annotations
 
-import datetime as dt
-import hashlib
 from pathlib import Path
 from typing import Any
 
 import h5py
 import numpy as np
 
-from ._ffi import build_summary, version
-
-SCHEMA_NAME = "librsbint"
-SCHEMA_VERSION = "0.1"
-
-
-def _sha256_arrays(*arrays: np.ndarray) -> str:
-    h = hashlib.sha256()
-    for arr in arrays:
-        a = np.ascontiguousarray(arr)
-        h.update(a.dtype.str.encode("ascii"))
-        h.update(str(a.shape).encode("ascii"))
-        h.update(a.tobytes())
-    return h.hexdigest()
+from ._common import (
+    SCHEMA_NAME,
+    SCHEMA_VERSION,
+    assemble_wavefunction_data,
+    atomic_hdf5_write,
+    build_basis_dict,
+    decode_hdf5_attr,
+    maybe_recover_natural_orbitals,
+    unpack_spin_dm,
+    write_hdf5_provenance,
+)
 
 
 def write_state_hdf5(
@@ -44,7 +39,6 @@ def write_state_hdf5(
 ) -> Path:
     """Write a validated canonical librsbint HDF5 v0.1 file atomically."""
     dest = Path(path)
-    tmp = dest.with_suffix(dest.suffix + ".tmp")
 
     z_int = np.ascontiguousarray(atomic_numbers, dtype=np.int32)
     z_chg = np.ascontiguousarray(nuclear_charges, dtype=np.float64)
@@ -54,13 +48,7 @@ def write_state_hdf5(
     if z_chg.shape != z_int.shape:
         raise ValueError("nuclear_charges and atomic_numbers must have identical shape")
 
-    with h5py.File(tmp, "w") as f:
-        f.attrs["schema_name"] = SCHEMA_NAME
-        f.attrs["schema_version"] = SCHEMA_VERSION
-        f.attrs["units_length"] = "bohr"
-        f.attrs["units_energy"] = "hartree"
-        f.attrs["units_charge"] = "e"
-
+    with atomic_hdf5_write(dest) as f:
         gsys = f.create_group("system")
         d_z = gsys.create_dataset("atomic_numbers", data=z_int)
         d_z.attrs["units"] = "dimensionless"
@@ -94,7 +82,7 @@ def write_state_hdf5(
             gbas.attrs["ao_ordering"] = str(basis.get("ao_ordering", "pyscf_cart"))
             gbas.attrs["spherical_convention"] = str(basis.get("spherical_convention", "pyscf_sph"))
             gbas.attrs["normalization_convention"] = str(
-                basis.get("normalization_convention", "pyscf_gto")
+                basis.get("normalization_convention", "pyscf_radial")
             )
             gbas.attrs["nao"] = int(basis["nao"])
 
@@ -117,7 +105,6 @@ def write_state_hdf5(
             gel.attrs["method"] = str(electronic.get("method", method))
             gel.attrs["functional_id"] = str(electronic.get("functional_id", ""))
 
-        # Standard empty schema groups for predictable inspection
         for grp in ("partition", "quadrature", "pairdensity", "results", "errors"):
             f.require_group(grp)
 
@@ -134,34 +121,45 @@ def write_state_hdf5(
             gpd.attrs["spin_convention"] = str(pairdensity.get("spin_convention", "spin_summed"))
             gpd.attrs["method"] = str(pairdensity.get("method", method))
 
-        gprov = f.create_group("provenance")
-        try:
-            ver_str = ".".join(str(x) for x in version())
-            summary = build_summary()
-        except Exception:
-            ver_str = "0.1.0"
-            summary = "python-only"
-        gprov.attrs["library_version"] = ver_str
-        gprov.attrs["build_summary"] = summary
-        gprov.attrs["timestamp_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
-        gprov.attrs["sha256_inputs"] = _sha256_arrays(*hash_inputs)
+        write_hdf5_provenance(f, hash_inputs=hash_inputs)
 
-    tmp.replace(dest)
     return dest
+
+
+def write_data_hdf5(path: str | Path, data: dict[str, Any]) -> Path:
+    """Write a canonical librsbint data dict to HDF5 v0.1."""
+    s = data["system"]
+    return write_state_hdf5(
+        path,
+        atomic_numbers=s["atomic_numbers"],
+        nuclear_charges=s["nuclear_charges"],
+        coords_bohr=s["coords_bohr"],
+        net_charge=float(s["net_charge"]),
+        spin_mult=int(s["spin_mult"]),
+        nuclear_repulsion=float(s["nuclear_repulsion"]),
+        method=str(s.get("method", "unknown")),
+        reference_e_total=float(s.get("reference_e_total", float("nan"))),
+        reference_e_xc=float(s.get("reference_e_xc", float("nan"))),
+        basis=data.get("basis"),
+        electronic=data.get("electronic"),
+        pairdensity=data.get("pairdensity"),
+    )
 
 
 def read_state_hdf5(path: str | Path) -> dict[str, Any]:
     """Read and validate a canonical librsbint HDF5 v0.1 file."""
     src = Path(path)
     with h5py.File(src, "r") as f:
-        if f.attrs.get("schema_name") != SCHEMA_NAME:
-            raise ValueError(f"Unexpected HDF5 schema_name: {f.attrs.get('schema_name')!r}")
-        if f.attrs.get("schema_version") != SCHEMA_VERSION:
-            raise ValueError(f"Unsupported HDF5 schema_version: {f.attrs.get('schema_version')!r}")
+        schema_name = decode_hdf5_attr(f.attrs.get("schema_name"))
+        schema_ver = decode_hdf5_attr(f.attrs.get("schema_version"))
+        if schema_name != SCHEMA_NAME:
+            raise ValueError(f"Unexpected HDF5 schema_name: {schema_name!r}")
+        if schema_ver != SCHEMA_VERSION:
+            raise ValueError(f"Unsupported HDF5 schema_version: {schema_ver!r}")
 
         gsys = f["system"]
         out: dict[str, Any] = {
-            "schema_version": str(f.attrs["schema_version"]),
+            "schema_version": str(schema_ver),
             "system": {
                 "atomic_numbers": gsys["atomic_numbers"][:],
                 "nuclear_charges": gsys["nuclear_charges"][:],
@@ -169,46 +167,42 @@ def read_state_hdf5(path: str | Path) -> dict[str, Any]:
                 "net_charge": float(gsys.attrs["net_charge"]),
                 "spin_mult": int(gsys.attrs["spin_mult"]),
                 "nuclear_repulsion": float(gsys.attrs["nuclear_repulsion"]),
-                "method": str(gsys.attrs.get("method", "unknown")),
+                "method": str(decode_hdf5_attr(gsys.attrs.get("method", "unknown"))),
                 "reference_e_total": float(gsys.attrs.get("reference_e_total", float("nan"))),
                 "reference_e_xc": float(gsys.attrs.get("reference_e_xc", float("nan"))),
             },
-            "provenance": dict(f["provenance"].attrs) if "provenance" in f else {},
+            "provenance": (
+                {k: decode_hdf5_attr(v) for k, v in f["provenance"].attrs.items()}
+                if "provenance" in f
+                else {}
+            ),
         }
 
-        if "basis" in f and len(f["basis"].keys()) > 0:
-            gbas = f["basis"]
-            out["basis"] = {k: gbas[k][:] for k in gbas}
-            out["basis"].update({k: gbas.attrs[k] for k in gbas.attrs})
-
-        if "electronic" in f and len(f["electronic"].keys()) > 0:
-            gel = f["electronic"]
-            out["electronic"] = {k: gel[k][:] for k in gel}
-            out["electronic"].update({k: gel.attrs[k] for k in gel.attrs})
-
-        if "pairdensity" in f and len(f["pairdensity"].keys()) > 0:
-            gpd = f["pairdensity"]
-            out["pairdensity"] = {k: gpd[k][:] for k in gpd}
-            out["pairdensity"].update({k: gpd.attrs[k] for k in gpd.attrs})
+        for grp_name in ("basis", "electronic", "pairdensity"):
+            if grp_name in f and len(f[grp_name].keys()) > 0:
+                g = f[grp_name]
+                d = {k: g[k][:] for k in g}
+                d.update({k: decode_hdf5_attr(v) for k, v in g.attrs.items()})
+                out[grp_name] = d
 
     return out
 
 
-def _extract_pyscf_mol_and_basis(mol) -> tuple[dict[str, Any], dict[str, Any], np.ndarray]:
+def _extract_pyscf_mol_and_basis(mol: Any) -> tuple[dict[str, Any], dict[str, Any], np.ndarray]:
     """Extract canonical system, segmented Gaussian basis, and AO overlap from PySCF mol."""
     from pyscf import gto
 
     natom = mol.natm
-    z_int = np.array([mol.atom_charge(i) for i in range(natom)], dtype=np.int32)
+    z_int = np.array([gto.charge(mol.atom_pure_symbol(i)) for i in range(natom)], dtype=np.int32)
     z_chg = np.array([float(mol.atom_charge(i)) for i in range(natom)], dtype=np.float64)
     coords = np.ascontiguousarray(mol.atom_coords(unit="Bohr"), dtype=np.float64)
 
-    shell_centers = []
-    shell_ang_mom = []
-    shell_is_sph = []
-    shell_prim_offsets = [0]
-    prim_exps = []
-    prim_coeffs = []
+    shell_centers: list[int] = []
+    shell_ang_mom: list[int] = []
+    shell_is_sph: list[int] = []
+    shell_prim_offsets: list[int] = [0]
+    prim_exps: list[float] = []
+    prim_coeffs: list[float] = []
 
     is_sph = 0 if mol.cart else 1
     for ish in range(mol.nbas):
@@ -237,28 +231,23 @@ def _extract_pyscf_mol_and_basis(mol) -> tuple[dict[str, Any], dict[str, Any], n
         "net_charge": float(mol.charge),
         "spin_mult": int(mol.spin + 1),
         "nuclear_repulsion": float(mol.energy_nuc()),
-        "method": "pyscf",
-        "reference_e_total": float("nan"),
-        "reference_e_xc": float("nan"),
     }
-    bas_dict: dict[str, Any] = {
-        "shell_centers": np.array(shell_centers, dtype=np.int32),
-        "shell_ang_mom": np.array(shell_ang_mom, dtype=np.int32),
-        "shell_is_spherical": np.array(shell_is_sph, dtype=np.int8),
-        "shell_prim_offsets": np.array(shell_prim_offsets, dtype=np.int32),
-        "prim_exponents": np.array(prim_exps, dtype=np.float64),
-        "prim_coeffs": np.array(prim_coeffs, dtype=np.float64),
-        "ao_ordering": "pyscf_cart",
-        "spherical_convention": "pyscf_sph",
-        "normalization_convention": "pyscf_radial",
-        "nao": int(mol.nao),
-    }
+    bas_dict = build_basis_dict(
+        shell_centers=shell_centers,
+        shell_ang_mom=shell_ang_mom,
+        shell_is_spherical=shell_is_sph,
+        shell_prim_offsets=shell_prim_offsets,
+        prim_exponents=prim_exps,
+        prim_coeffs=prim_coeffs,
+        nao=int(mol.nao),
+        normalization_convention="pyscf_radial",
+    )
     return sys_dict, bas_dict, ovlp
 
 
 def extract_pyscf_data(
-    mol,
-    mf_or_dm=None,
+    mol: Any,
+    mf_or_dm: Any = None,
     *,
     dm: Any | None = None,
     dm_alpha: np.ndarray | None = None,
@@ -266,17 +255,7 @@ def extract_pyscf_data(
     derive_natural_orbitals: bool = True,
     allow_non_idempotent_mos: bool = False,
 ) -> dict[str, Any]:
-    """Extract canonical dicts from a PySCF mean-field, CASSCF/MP2, or raw AO density matrix.
-
-    Accepts:
-      - ``extract_pyscf_data(mol, mf)`` for RHF/UHF/ROHF/RKS/UKS/ROKS
-      - ``extract_pyscf_data(mol, mc)`` for CASSCF/CASCI (attaches ``pairdensity``)
-      - ``extract_pyscf_data(mol, pt)`` for RMP2 (attaches ``pairdensity``)
-      - ``extract_pyscf_data(mol, dm)`` or ``dm_alpha=...``, ``dm_beta=...`` for raw AO DMs
-    """
-    from .adapters._overlap import recover_natural_orbitals
-
-    # Route correlated PySCF objects automatically when passed directly
+    """Extract canonical dicts from a PySCF mean-field, CASSCF/MP2, or raw AO density matrix."""
     if mf_or_dm is not None and not isinstance(mf_or_dm, (np.ndarray, tuple, list)):
         if hasattr(mf_or_dm, "fcisolver") and hasattr(mf_or_dm, "ncas"):
             return extract_pyscf_casscf_data(mol, mf_or_dm)
@@ -286,79 +265,40 @@ def extract_pyscf_data(
     sys_dict, bas_dict, ovlp = _extract_pyscf_mol_and_basis(mol)
     n_a, n_b = mol.nelec
 
-    # Raw density-matrix pathway
     dm_input = (
         dm
         if dm is not None
         else (mf_or_dm if isinstance(mf_or_dm, (np.ndarray, tuple, list)) else None)
     )
     if dm_input is not None or dm_alpha is not None or dm_beta is not None:
-        if dm_alpha is not None and dm_beta is not None:
-            dm_a = np.ascontiguousarray(dm_alpha, dtype=np.float64)
-            dm_b = np.ascontiguousarray(dm_beta, dtype=np.float64)
-            is_restricted = False
-        elif dm_input is not None:
-            if isinstance(dm_input, (tuple, list)):
-                dm_a = np.ascontiguousarray(dm_input[0], dtype=np.float64)
-                dm_b = np.ascontiguousarray(dm_input[1], dtype=np.float64)
-                is_restricted = False
-            else:
-                dm_arr = np.ascontiguousarray(dm_input, dtype=np.float64)
-                if dm_arr.ndim == 3 and dm_arr.shape[0] == 2:
-                    dm_a, dm_b = dm_arr[0].copy(), dm_arr[1].copy()
-                    is_restricted = False
-                elif dm_arr.ndim == 2:
-                    dm_a = np.ascontiguousarray(0.5 * dm_arr, dtype=np.float64)
-                    dm_b = dm_a.copy()
-                    is_restricted = True
-                else:
-                    raise ValueError(f"Unsupported PySCF density matrix shape: {dm_arr.shape}")
-        else:
-            raise ValueError("Provide both dm_alpha and dm_beta, or a single dm")
-
+        dm_a, dm_b, is_restricted = unpack_spin_dm(dm_input, dm_alpha, dm_beta)
         tr_a = float(np.einsum("ij,ij->", dm_a, ovlp))
         tr_b = float(np.einsum("ij,ij->", dm_b, ovlp))
-
-        mo_ca: np.ndarray | None = None
-        mo_cb: np.ndarray | None = None
-        mo_oa: np.ndarray | None = None
-        mo_ob: np.ndarray | None = None
-        is_idemp = False
-        if derive_natural_orbitals:
-            ca_no, oa_no, idemp_a, _ = recover_natural_orbitals(ovlp, dm_a)
-            if is_restricted:
-                cb_no, ob_no, idemp_b = ca_no.copy(), oa_no.copy(), idemp_a
-            else:
-                cb_no, ob_no, idemp_b, _ = recover_natural_orbitals(ovlp, dm_b)
-            is_idemp = bool(idemp_a and idemp_b)
-            if is_idemp or allow_non_idempotent_mos:
-                mo_ca, mo_oa = ca_no, oa_no
-                mo_cb, mo_ob = cb_no, ob_no
-
-        sys_dict["method"] = "pyscf_dm"
-        return {
-            "system": sys_dict,
-            "basis": bas_dict,
-            "electronic": {
-                "overlap": ovlp,
-                "dm_alpha": dm_a,
-                "dm_beta": dm_b,
-                "mo_coeff_alpha": mo_ca,
-                "mo_coeff_beta": mo_cb,
-                "mo_occ_alpha": mo_oa,
-                "mo_occ_beta": mo_ob,
-                "n_alpha": tr_a,
-                "n_beta": tr_b,
-                "is_restricted": is_restricted,
-                "is_complex": False,
-                "method": "pyscf_dm",
-                "functional_id": "",
-            },
-            "metadata": {
-                "source_format": "pyscf_dm",
-                "is_idempotent": is_idemp,
-            },
-        }
+        mo_ca, mo_cb, mo_oa, mo_ob, is_idemp = maybe_recover_natural_orbitals(
+            ovlp,
+            dm_a,
+            dm_b,
+            is_restricted=is_restricted,
+            derive=derive_natural_orbitals,
+            allow_non_idempotent=allow_non_idempotent_mos,
+        )
+        return assemble_wavefunction_data(
+            **sys_dict,
+            basis=bas_dict,
+            overlap=ovlp,
+            dm_alpha=dm_a,
+            dm_beta=dm_b,
+            mo_coeff_alpha=mo_ca,
+            mo_coeff_beta=mo_cb,
+            mo_occ_alpha=mo_oa,
+            mo_occ_beta=mo_ob,
+            n_alpha=tr_a,
+            n_beta=tr_b,
+            is_restricted=is_restricted,
+            method="pyscf_dm",
+            source_format="pyscf_dm",
+            metadata={"is_idempotent": is_idemp},
+        )
 
     if mf_or_dm is None:
         raise ValueError("Provide a PySCF mean-field/correlated object or AO density matrix")
@@ -377,7 +317,6 @@ def extract_pyscf_data(
             mo_oa = np.ascontiguousarray(mo_o[0], dtype=np.float64)
             mo_ob = np.ascontiguousarray(mo_o[1], dtype=np.float64)
         else:
-            # ROHF/ROKS: shared mo_coeff, mo_occ in {0, 1, 2}
             mo_ca = np.ascontiguousarray(mo_c, dtype=np.float64)
             mo_cb = mo_ca.copy()
             mo_o_arr = np.asarray(mo_o, dtype=np.float64)
@@ -392,96 +331,100 @@ def extract_pyscf_data(
         mo_oa = np.ascontiguousarray(0.5 * mf.mo_occ, dtype=np.float64)
         mo_ob = mo_oa.copy()
 
-    sys_dict["method"] = type(mf).__name__.lower()
-    sys_dict["reference_e_total"] = float(mf.e_tot)
-    return {
-        "system": sys_dict,
-        "basis": bas_dict,
-        "electronic": {
-            "overlap": ovlp,
-            "dm_alpha": dm_a,
-            "dm_beta": dm_b,
-            "mo_coeff_alpha": mo_ca,
-            "mo_coeff_beta": mo_cb,
-            "mo_occ_alpha": mo_oa,
-            "mo_occ_beta": mo_ob,
-            "n_alpha": float(n_a),
-            "n_beta": float(n_b),
-            "is_restricted": is_restricted,
-            "is_complex": False,
-            "method": type(mf).__name__.lower(),
-            "functional_id": str(getattr(mf, "xc", "")),
-        },
-        "metadata": {"source_format": "pyscf"},
-    }
-
-
-def export_pyscf_state(mol, mf, path: str | Path) -> Path:
-    """Export a converged PySCF mean-field state to canonical librsbint HDF5 v0.1."""
-    data = extract_pyscf_data(mol, mf)
-    s = data["system"]
-    return write_state_hdf5(
-        path,
-        atomic_numbers=s["atomic_numbers"],
-        nuclear_charges=s["nuclear_charges"],
-        coords_bohr=s["coords_bohr"],
-        net_charge=s["net_charge"],
-        spin_mult=s["spin_mult"],
-        nuclear_repulsion=s["nuclear_repulsion"],
-        method=s["method"],
-        reference_e_total=s["reference_e_total"],
-        basis=data["basis"],
-        electronic=data["electronic"],
+    return assemble_wavefunction_data(
+        **sys_dict,
+        basis=bas_dict,
+        overlap=ovlp,
+        dm_alpha=dm_a,
+        dm_beta=dm_b,
+        mo_coeff_alpha=mo_ca,
+        mo_coeff_beta=mo_cb,
+        mo_occ_alpha=mo_oa,
+        mo_occ_beta=mo_ob,
+        n_alpha=float(n_a),
+        n_beta=float(n_b),
+        is_restricted=is_restricted,
+        method=type(mf).__name__.lower(),
+        source_format="pyscf",
+        reference_e_total=float(mf.e_tot),
+        functional_id=str(getattr(mf, "xc", "")),
     )
 
 
-def extract_pyscf_casscf_data(mol, mc) -> dict[str, Any]:
+def export_pyscf_state(mol: Any, mf: Any, path: str | Path) -> Path:
+    """Export a converged PySCF mean-field state to canonical librsbint HDF5 v0.1."""
+    return write_data_hdf5(path, extract_pyscf_data(mol, mf))
+
+
+def extract_pyscf_casscf_data(mol: Any, mc: Any) -> dict[str, Any]:
     """Extract canonical data + MO-space spin-summed 1-RDM & chemist 2-RDM from PySCF CASSCF."""
+    if isinstance(mc.mo_coeff, tuple) or (
+        isinstance(mc.mo_coeff, np.ndarray) and mc.mo_coeff.ndim == 3
+    ):
+        raise NotImplementedError("UCASSCF is not supported; use restricted-orbital CASSCF/CASCI")
+
     base = extract_pyscf_data(mol, mc._scf)
-    mo_coeff = np.ascontiguousarray(mc.mo_coeff, dtype=np.float64)
-    nmo = mo_coeff.shape[1]
     ncore = int(mc.ncore)
     ncas = int(mc.ncas)
+    nocc = ncore + ncas
+    mo_full = np.ascontiguousarray(mc.mo_coeff, dtype=np.float64)
+    mo_coeff = np.ascontiguousarray(mo_full[:, :nocc], dtype=np.float64)
 
-    dm1_cas, dm2_cas = mc.fcisolver.make_rdm12(mc.ci, ncas, mc.nelecas)
-    dm1_mo = np.zeros((nmo, nmo), dtype=np.float64)
-    dm2_mo = np.zeros((nmo, nmo, nmo, nmo), dtype=np.float64)
+    dm1_cas_raw, dm2_cas = mc.fcisolver.make_rdm12(mc.ci, ncas, mc.nelecas)
+    dm1_cas = np.asarray(dm1_cas_raw, dtype=np.float64)
+    dm2_cas_arr = np.asarray(dm2_cas, dtype=np.float64)
 
-    for i in range(ncore):
-        dm1_mo[i, i] = 2.0
-    dm1_mo[ncore : ncore + ncas, ncore : ncore + ncas] = dm1_cas
+    dm1_mo = np.zeros((nocc, nocc), dtype=np.float64)
+    dm2_mo = np.zeros((nocc, nocc, nocc, nocc), dtype=np.float64)
 
-    for i in range(ncore):
-        for j in range(ncore):
-            dm2_mo[i, i, j, j] += 4.0
-            dm2_mo[i, j, j, i] -= 2.0
-    for i in range(ncore):
-        for u in range(ncas):
-            for v in range(ncas):
-                uu, vv = ncore + u, ncore + v
-                dm2_mo[i, i, uu, vv] += 2.0 * dm1_cas[u, v]
-                dm2_mo[uu, vv, i, i] += 2.0 * dm1_cas[u, v]
-                dm2_mo[i, uu, vv, i] -= dm1_cas[u, v]
-                dm2_mo[uu, i, i, vv] -= dm1_cas[u, v]
-    dm2_mo[
-        ncore : ncore + ncas, ncore : ncore + ncas, ncore : ncore + ncas, ncore : ncore + ncas
-    ] = dm2_cas
+    if ncore > 0:
+        core_idx = np.arange(ncore)
+        dm1_mo[core_idx, core_idx] = 2.0
+        dm2_mo[core_idx[:, None], core_idx[:, None], core_idx[None, :], core_idx[None, :]] += 4.0
+        dm2_mo[core_idx[:, None], core_idx[None, :], core_idx[None, :], core_idx[:, None]] -= 2.0
+        act = slice(ncore, nocc)
+        dm2_mo[core_idx, core_idx, act, act] += 2.0 * dm1_cas[None, :, :]
+        dm2_mo[act, act, core_idx, core_idx] += 2.0 * dm1_cas[:, :, None]
+        dm2_mo[core_idx, act, act, core_idx] -= dm1_cas[None, :, :]
+        dm2_mo[act, core_idx, core_idx, act] -= dm1_cas[:, :, None]
 
-    dm1_ao = mo_coeff @ dm1_mo @ mo_coeff.T
-    dm_a = np.ascontiguousarray(0.5 * dm1_ao, dtype=np.float64)
-    occ_half = np.ascontiguousarray(0.5 * np.diag(dm1_mo), dtype=np.float64)
+    act = slice(ncore, nocc)
+    dm1_mo[act, act] = dm1_cas
+    dm2_mo[act, act, act, act] = dm2_cas_arr
+
+    is_open_shell = int(mol.spin) > 0
+    if is_open_shell and hasattr(mc.fcisolver, "make_rdm1s"):
+        dm1a_cas, dm1b_cas = mc.fcisolver.make_rdm1s(mc.ci, ncas, mc.nelecas)
+        dm1a_mo = np.zeros((nocc, nocc), dtype=np.float64)
+        dm1b_mo = np.zeros((nocc, nocc), dtype=np.float64)
+        if ncore > 0:
+            core_idx = np.arange(ncore)
+            dm1a_mo[core_idx, core_idx] = 1.0
+            dm1b_mo[core_idx, core_idx] = 1.0
+        dm1a_mo[act, act] = np.asarray(dm1a_cas, dtype=np.float64)
+        dm1b_mo[act, act] = np.asarray(dm1b_cas, dtype=np.float64)
+        dm_a = np.ascontiguousarray(mo_coeff @ dm1a_mo @ mo_coeff.T, dtype=np.float64)
+        dm_b = np.ascontiguousarray(mo_coeff @ dm1b_mo @ mo_coeff.T, dtype=np.float64)
+        occ_a = np.ascontiguousarray(np.diag(dm1a_mo), dtype=np.float64)
+        occ_b = np.ascontiguousarray(np.diag(dm1b_mo), dtype=np.float64)
+    else:
+        dm1_ao = mo_coeff @ dm1_mo @ mo_coeff.T
+        dm_a = np.ascontiguousarray(0.5 * dm1_ao, dtype=np.float64)
+        dm_b = dm_a.copy()
+        occ_a = np.ascontiguousarray(0.5 * np.diag(dm1_mo), dtype=np.float64)
+        occ_b = occ_a.copy()
 
     base["system"]["method"] = "casscf"
     base["system"]["reference_e_total"] = float(mc.e_tot)
     base["electronic"].update(
         {
             "dm_alpha": dm_a,
-            "dm_beta": dm_a.copy(),
+            "dm_beta": dm_b,
             "mo_coeff_alpha": mo_coeff,
             "mo_coeff_beta": mo_coeff.copy(),
-            "mo_occ_alpha": occ_half,
-            "mo_occ_beta": occ_half.copy(),
-            "is_restricted": True,
+            "mo_occ_alpha": occ_a,
+            "mo_occ_beta": occ_b,
+            "is_restricted": not is_open_shell,
             "method": "casscf",
         }
     )
@@ -496,28 +439,18 @@ def extract_pyscf_casscf_data(mol, mc) -> dict[str, Any]:
     return base
 
 
-def export_pyscf_casscf(mol, mc, path: str | Path) -> Path:
+def export_pyscf_casscf(mol: Any, mc: Any, path: str | Path) -> Path:
     """Export a PySCF CASSCF/CASCI state including 2-RDM to canonical librsbint HDF5 v0.1."""
-    data = extract_pyscf_casscf_data(mol, mc)
-    s = data["system"]
-    return write_state_hdf5(
-        path,
-        atomic_numbers=s["atomic_numbers"],
-        nuclear_charges=s["nuclear_charges"],
-        coords_bohr=s["coords_bohr"],
-        net_charge=s["net_charge"],
-        spin_mult=s["spin_mult"],
-        nuclear_repulsion=s["nuclear_repulsion"],
-        method=s["method"],
-        reference_e_total=s["reference_e_total"],
-        basis=data["basis"],
-        electronic=data["electronic"],
-        pairdensity=data["pairdensity"],
-    )
+    return write_data_hdf5(path, extract_pyscf_casscf_data(mol, mc))
 
 
-def extract_pyscf_mp2_data(mol, pt) -> dict[str, Any]:
+def extract_pyscf_mp2_data(mol: Any, pt: Any) -> dict[str, Any]:
     """Extract canonical data + MO-space spin-summed 1-RDM & chemist 2-RDM from PySCF RMP2."""
+    if isinstance(pt.mo_coeff, tuple) or (
+        isinstance(pt.mo_coeff, np.ndarray) and pt.mo_coeff.ndim == 3
+    ):
+        raise NotImplementedError("UMP2 is not supported; use restricted RMP2")
+
     base = extract_pyscf_data(mol, pt._scf)
     mo_coeff = np.ascontiguousarray(pt.mo_coeff, dtype=np.float64)
     dm1_mo = np.ascontiguousarray(pt.make_rdm1(), dtype=np.float64)
@@ -552,21 +485,6 @@ def extract_pyscf_mp2_data(mol, pt) -> dict[str, Any]:
     return base
 
 
-def export_pyscf_mp2(mol, pt, path: str | Path) -> Path:
+def export_pyscf_mp2(mol: Any, pt: Any, path: str | Path) -> Path:
     """Export a PySCF RMP2 state including 2-RDM to canonical librsbint HDF5 v0.1."""
-    data = extract_pyscf_mp2_data(mol, pt)
-    s = data["system"]
-    return write_state_hdf5(
-        path,
-        atomic_numbers=s["atomic_numbers"],
-        nuclear_charges=s["nuclear_charges"],
-        coords_bohr=s["coords_bohr"],
-        net_charge=s["net_charge"],
-        spin_mult=s["spin_mult"],
-        nuclear_repulsion=s["nuclear_repulsion"],
-        method=s["method"],
-        reference_e_total=s["reference_e_total"],
-        basis=data["basis"],
-        electronic=data["electronic"],
-        pairdensity=data["pairdensity"],
-    )
+    return write_data_hdf5(path, extract_pyscf_mp2_data(mol, pt))

@@ -13,8 +13,8 @@ find_path(Libxc_INCLUDE_DIR
     ENV CONDA_PREFIX
     ENV SPACK_VIEW
     "${LIBXC_ROOT}"
-    "${CMAKE_SOURCE_DIR}/.deps/local"
-    "${CMAKE_SOURCE_DIR}/.deps/libxc"
+    "${PROJECT_SOURCE_DIR}/.deps/local"
+    "${PROJECT_SOURCE_DIR}/.deps/libxc"
     "${CMAKE_PREFIX_PATH}"
     ${PC_LIBXC_INCLUDE_DIRS}
     /opt/homebrew
@@ -30,8 +30,8 @@ find_library(Libxc_C_LIBRARY
     ENV CONDA_PREFIX
     ENV SPACK_VIEW
     "${LIBXC_ROOT}"
-    "${CMAKE_SOURCE_DIR}/.deps/local"
-    "${CMAKE_SOURCE_DIR}/.deps/libxc"
+    "${PROJECT_SOURCE_DIR}/.deps/local"
+    "${PROJECT_SOURCE_DIR}/.deps/libxc"
     "${CMAKE_PREFIX_PATH}"
     ${PC_LIBXC_LIBRARY_DIRS}
     /opt/homebrew

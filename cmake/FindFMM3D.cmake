@@ -8,9 +8,9 @@ find_library(FMM3D_LIBRARY
     ENV CONDA_PREFIX
     ENV SPACK_VIEW
     "${FMM3D_ROOT}"
-    "${CMAKE_SOURCE_DIR}/.deps/local"
-    "${CMAKE_SOURCE_DIR}/.deps/fmm3d"
-    "${CMAKE_SOURCE_DIR}/.deps/fmm3d-src"
+    "${PROJECT_SOURCE_DIR}/.deps/local"
+    "${PROJECT_SOURCE_DIR}/.deps/fmm3d"
+    "${PROJECT_SOURCE_DIR}/.deps/fmm3d-src"
     "${CMAKE_PREFIX_PATH}"
     /opt/homebrew
     /usr/local
@@ -28,11 +28,19 @@ if(FMM3D_FOUND AND FMM3D_LIBRARY MATCHES "\\.a$")
 endif()
 
 if(FMM3D_FOUND AND NOT TARGET FMM3D::fmm3d)
-  add_library(FMM3D::fmm3d UNKNOWN IMPORTED)
-  set_target_properties(FMM3D::fmm3d PROPERTIES
-    IMPORTED_LOCATION "${FMM3D_LIBRARY}"
-  )
   if(NOT FMM3D_IS_STATIC AND NOT APPLE)
-    set_target_properties(FMM3D::fmm3d PROPERTIES IMPORTED_NO_SONAME TRUE)
+    # libfmm3d.so is built without DT_SONAME; link via -L/-l so ld records
+    # "libfmm3d.so" (resolved via RPATH) instead of a fragile relative path.
+    get_filename_component(_fmm3d_dir "${FMM3D_LIBRARY}" DIRECTORY)
+    add_library(FMM3D::fmm3d INTERFACE IMPORTED)
+    set_target_properties(FMM3D::fmm3d PROPERTIES
+      INTERFACE_LINK_DIRECTORIES "${_fmm3d_dir}"
+      INTERFACE_LINK_LIBRARIES "fmm3d"
+    )
+  else()
+    add_library(FMM3D::fmm3d UNKNOWN IMPORTED)
+    set_target_properties(FMM3D::fmm3d PROPERTIES
+      IMPORTED_LOCATION "${FMM3D_LIBRARY}"
+    )
   endif()
 endif()

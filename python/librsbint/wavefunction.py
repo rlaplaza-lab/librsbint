@@ -18,28 +18,20 @@ from typing import Any
 
 import numpy as np
 
-from .adapters._overlap import (
-    audit_wavefunction_data,
-    compute_ao_overlap,
-    recover_natural_orbitals,
+from ._common import (
+    assemble_wavefunction_data,
+    compute_vnn,
+    maybe_recover_natural_orbitals,
+    resolve_norm_mode,
+    unpack_spin_dm,
 )
+from .adapters._overlap import audit_wavefunction_data, compute_ao_overlap
 from .adapters.fchk import read_fchk
 from .adapters.molden import read_molden
 from .adapters.psi4 import extract_psi4_data
 from .adapters.wfn import read_wfn, read_wfx
-from .io import extract_pyscf_data, read_state_hdf5, write_state_hdf5
+from .io import extract_pyscf_data, read_state_hdf5, write_data_hdf5
 from .model import ElectronicState, GaussianBasis, System
-
-
-def _compute_vnn(charges: np.ndarray, coords: np.ndarray) -> float:
-    natom = int(charges.size)
-    vnn = 0.0
-    for i in range(natom):
-        for j in range(i + 1, natom):
-            r = float(np.linalg.norm(coords[i] - coords[j]))
-            if r > 0.0:
-                vnn += float(charges[i] * charges[j]) / r
-    return vnn
 
 
 class Wavefunction:
@@ -60,7 +52,6 @@ class Wavefunction:
         b = data["basis"]
         e = data["electronic"]
 
-        norm_mode = 0 if b.get("normalization_convention", "pyscf_radial") == "pyscf_radial" else 1
         self.system = System(
             atomic_numbers=s["atomic_numbers"],
             coords_bohr=s["coords_bohr"],
@@ -77,7 +68,7 @@ class Wavefunction:
                 shell_prim_offsets=b["shell_prim_offsets"],
                 prim_exponents=b["prim_exponents"],
                 prim_coeffs=b["prim_coeffs"],
-                norm_mode=norm_mode,
+                norm_mode=resolve_norm_mode(b),
             )
             self.state = ElectronicState(
                 overlap=e["overlap"],
@@ -94,7 +85,8 @@ class Wavefunction:
                 mo_occ_beta=e.get("mo_occ_beta"),
             )
         except Exception:
-            self.close()
+            with contextlib.suppress(Exception):
+                self.close()
             raise
 
         pd = data.get("pairdensity") or {}
@@ -107,11 +99,7 @@ class Wavefunction:
         )
 
     def partition(self, field: str = "aim", **kwargs: Any) -> Any:
-        """Build a real-space :class:`Partition` for this wavefunction from any scalar field.
-
-        Supports ``"aim"`` (``"qtaim"``/``"rho"``), ``"elf"``, ``"aim+elf"``, ``"rho_alpha"``,
-        ``"rho_beta"``, ``"tau"``, and ``"neg_lap_rho"`` (VSCC).
-        """
+        """Build a real-space :class:`Partition` for this wavefunction from any scalar field."""
         from .basins import Partition
 
         return Partition.from_field(self, field, **kwargs)
@@ -146,34 +134,25 @@ class Wavefunction:
 
     def to_hdf5(self, path: str | Path) -> Path:
         """Write this wavefunction to a canonical ``librsbint`` HDF5 v0.1 file."""
-        s = self._data["system"]
-        return write_state_hdf5(
-            path,
-            atomic_numbers=s["atomic_numbers"],
-            nuclear_charges=s["nuclear_charges"],
-            coords_bohr=s["coords_bohr"],
-            net_charge=float(s["net_charge"]),
-            spin_mult=int(s["spin_mult"]),
-            nuclear_repulsion=float(s["nuclear_repulsion"]),
-            method=str(s.get("method", "unknown")),
-            reference_e_total=float(s.get("reference_e_total", float("nan"))),
-            reference_e_xc=float(s.get("reference_e_xc", float("nan"))),
-            basis=self._data["basis"],
-            electronic=self._data["electronic"],
-            pairdensity=self._data.get("pairdensity"),
-        )
+        return write_data_hdf5(path, self._data)
 
     def close(self) -> None:
+        first_err: Exception | None = None
         for attr in ("state", "basis", "system"):
             obj = getattr(self, attr, None)
             if obj is not None:
-                with contextlib.suppress(Exception):
+                try:
                     obj.close()
+                except Exception as exc:
+                    if first_err is None:
+                        first_err = exc
+        if first_err is not None:
+            raise first_err
 
     def __enter__(self) -> Wavefunction:
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
         self.close()
 
     def __del__(self) -> None:
@@ -252,12 +231,7 @@ def from_pyscf(
     allow_non_idempotent_mos: bool = False,
     tol_norm: float = 1e-6,
 ) -> Wavefunction:
-    """Construct a :class:`Wavefunction` in memory from PySCF objects or AO density matrices.
-
-    Supports PySCF mean-field (``RHF``/``UHF``/``ROHF``/``RKS``/``UKS``/``ROKS``), correlated
-    (``CASSCF``/``CASCI``/``MP2``), and raw AO density matrices ``dm`` (total ``(nao, nao)`` or
-    spin-resolved ``(2, nao, nao)`` / ``(dm_alpha, dm_beta)``).
-    """
+    """Construct a :class:`Wavefunction` in memory from PySCF objects or AO density matrices."""
     data = extract_pyscf_data(
         mol,
         mf_or_dm,
@@ -280,9 +254,7 @@ def from_psi4(
     allow_non_idempotent_mos: bool = False,
     tol_norm: float = 1e-4,
 ) -> Wavefunction:
-    """Construct a :class:`Wavefunction` directly in memory from a ``psi4.core.Wavefunction``
-    (or user-supplied Psi4/NumPy AO density matrices in Psi4's CCA basis ordering).
-    """
+    """Construct a :class:`Wavefunction` in memory from a ``psi4.core.Wavefunction``."""
     data = extract_psi4_data(
         wfn,
         dm=dm,
@@ -309,12 +281,7 @@ def from_density_matrix(
     allow_non_idempotent_mos: bool = False,
     tol_norm: float = 1e-5,
 ) -> Wavefunction:
-    """Construct a :class:`Wavefunction` directly from raw NumPy geometry, basis dict, and AO DM.
-
-    If ``overlap`` is omitted, the exact analytic Gaussian AO overlap matrix ``S`` is computed
-    automatically. For idempotent density matrices, occupied natural orbitals are recovered via
-    Lowdin diagonalization so HF/DFT-IQA exchange works directly from a density matrix.
-    """
+    """Construct a :class:`Wavefunction` directly from raw NumPy geometry, basis dict, and AO DM."""
     z_int = np.ascontiguousarray(atomic_numbers, dtype=np.int32)
     z_chg = (
         np.ascontiguousarray(z_int, dtype=np.float64)
@@ -327,102 +294,49 @@ def from_density_matrix(
         if overlap is None
         else np.ascontiguousarray(overlap, dtype=np.float64)
     )
-
-    if dm_alpha is not None and dm_beta is not None:
-        da = np.ascontiguousarray(dm_alpha, dtype=np.float64)
-        db = np.ascontiguousarray(dm_beta, dtype=np.float64)
-        is_restricted = False
-    elif dm is not None:
-        if isinstance(dm, tuple):
-            da = np.ascontiguousarray(dm[0], dtype=np.float64)
-            db = np.ascontiguousarray(dm[1], dtype=np.float64)
-            is_restricted = False
-        else:
-            dm_arr = np.ascontiguousarray(dm, dtype=np.float64)
-            if dm_arr.ndim == 3 and dm_arr.shape[0] == 2:
-                da, db = dm_arr[0].copy(), dm_arr[1].copy()
-                is_restricted = False
-            elif dm_arr.ndim == 2:
-                da = np.ascontiguousarray(0.5 * dm_arr, dtype=np.float64)
-                db = da.copy()
-                is_restricted = True
-            else:
-                raise ValueError(f"Unsupported density matrix shape: {dm_arr.shape}")
-    else:
-        raise ValueError("Provide dm or both dm_alpha and dm_beta")
-
+    da, db, is_restricted = unpack_spin_dm(dm, dm_alpha, dm_beta)
     n_alpha = float(np.einsum("ij,ij->", da, ovlp))
     n_beta = float(np.einsum("ij,ij->", db, ovlp))
+    mo_ca, mo_cb, mo_oa, mo_ob, is_idemp = maybe_recover_natural_orbitals(
+        ovlp,
+        da,
+        db,
+        is_restricted=is_restricted,
+        derive=derive_natural_orbitals,
+        allow_non_idempotent=allow_non_idempotent_mos,
+    )
 
-    mo_ca: np.ndarray | None = None
-    mo_cb: np.ndarray | None = None
-    mo_oa: np.ndarray | None = None
-    mo_ob: np.ndarray | None = None
-    is_idemp = False
-
-    if derive_natural_orbitals:
-        ca_no, oa_no, idemp_a, _ = recover_natural_orbitals(ovlp, da)
-        if is_restricted:
-            cb_no, ob_no, idemp_b = ca_no.copy(), oa_no.copy(), idemp_a
-        else:
-            cb_no, ob_no, idemp_b, _ = recover_natural_orbitals(ovlp, db)
-        is_idemp = bool(idemp_a and idemp_b)
-        if is_idemp or allow_non_idempotent_mos:
-            mo_ca, mo_oa = ca_no, oa_no
-            mo_cb, mo_ob = cb_no, ob_no
-
-    data: dict[str, Any] = {
-        "system": {
-            "atomic_numbers": z_int,
-            "nuclear_charges": z_chg,
-            "coords_bohr": coords,
-            "net_charge": float(np.sum(z_chg)) - (n_alpha + n_beta),
-            "spin_mult": round(abs(n_alpha - n_beta)) + 1,
-            "nuclear_repulsion": _compute_vnn(z_chg, coords),
-            "method": "density_matrix",
-            "reference_e_total": float("nan"),
-            "reference_e_xc": float("nan"),
-        },
-        "basis": dict(basis),
-        "electronic": {
-            "overlap": ovlp,
-            "dm_alpha": da,
-            "dm_beta": db,
-            "mo_coeff_alpha": mo_ca,
-            "mo_coeff_beta": mo_cb,
-            "mo_occ_alpha": mo_oa,
-            "mo_occ_beta": mo_ob,
-            "n_alpha": n_alpha,
-            "n_beta": n_beta,
-            "is_restricted": is_restricted,
-            "is_complex": False,
-            "method": "density_matrix",
-            "functional_id": "",
-        },
-        "metadata": {
-            "source_format": "density_matrix",
-            "is_idempotent": is_idemp,
-        },
-    }
+    data = assemble_wavefunction_data(
+        atomic_numbers=z_int,
+        nuclear_charges=z_chg,
+        coords_bohr=coords,
+        net_charge=float(np.sum(z_chg)) - (n_alpha + n_beta),
+        spin_mult=round(abs(n_alpha - n_beta)) + 1,
+        nuclear_repulsion=compute_vnn(z_chg, coords),
+        basis=dict(basis),
+        overlap=ovlp,
+        dm_alpha=da,
+        dm_beta=db,
+        mo_coeff_alpha=mo_ca,
+        mo_coeff_beta=mo_cb,
+        mo_occ_alpha=mo_oa,
+        mo_occ_beta=mo_ob,
+        n_alpha=n_alpha,
+        n_beta=n_beta,
+        is_restricted=is_restricted,
+        method="density_matrix",
+        source_format="density_matrix",
+        metadata={"is_idempotent": is_idemp},
+    )
     audit_wavefunction_data(data, tol_tr=tol_norm, tol_ortho=tol_norm)
     return Wavefunction(data, tol_norm=tol_norm)
 
 
 def load(source: Any, *args: Any, **kwargs: Any) -> Wavefunction:
-    """Auto-detect and load a :class:`Wavefunction` from file path or in-memory QC objects.
-
-    Supported file extensions:
-      - ``.h5``, ``.hdf5`` -> :func:`from_hdf5`
-      - ``.wfn`` -> :func:`from_wfn`
-      - ``.wfx`` -> :func:`from_wfx`
-      - ``.fchk``, ``.fch`` -> :func:`from_fchk`
-      - ``.molden``, ``.molden.input``, ``.mld`` -> :func:`from_molden`
-
-    Supported in-memory objects:
-      - ``load(mol, mf_or_dm, ...)`` -> :func:`from_pyscf` (PySCF ``gto.Mole`` + MF/CASSCF/MP2/DM)
-      - ``load(psi4_wfn, ...)`` -> :func:`from_psi4` (duck-typed ``psi4.core.Wavefunction``)
-    """
+    """Auto-detect and load a :class:`Wavefunction` from file path or in-memory QC objects."""
     if isinstance(source, (str, Path)):
+        if args:
+            raise TypeError(f"load(path) takes no extra positional arguments, got {len(args)}")
         p = Path(source)
         name_low = p.name.lower()
         suf = p.suffix.lower()
@@ -441,13 +355,17 @@ def load(source: Any, *args: Any, **kwargs: Any) -> Wavefunction:
             "supported: .h5, .hdf5, .wfn, .wfx, .fchk, .fch, .molden, .molden.input, .mld"
         )
 
-    # PySCF gto.Mole object (has intor & bas_angular)
     if hasattr(source, "intor") and hasattr(source, "bas_angular"):
+        if len(args) > 1:
+            raise TypeError(
+                f"load(mol, mf_or_dm) takes at most 2 positional args, got {len(args) + 1}"
+            )
         mf_or_dm = args[0] if args else None
         return from_pyscf(source, mf_or_dm, **kwargs)
 
-    # Psi4 Wavefunction object (has molecule, basisset, Da)
     if hasattr(source, "molecule") and hasattr(source, "basisset") and hasattr(source, "Da"):
+        if args:
+            raise TypeError(f"load(psi4_wfn) takes no extra positional arguments, got {len(args)}")
         return from_psi4(source, **kwargs)
 
     raise TypeError(

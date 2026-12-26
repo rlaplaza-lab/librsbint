@@ -8,7 +8,7 @@ program test_mpi_omp
 
   type(mpi_context_t) :: ctx
   type(error_t) :: err
-  integer(i32) :: nt, tid, i
+  integer(i32) :: nt, tid, rank_saved, nprocs_saved
   integer(i64), parameter :: N = 4096_i64
   real(dp), allocatable :: thread_sums(:)
   real(dp) :: local_sum, global_sum, expected_sum
@@ -60,9 +60,12 @@ program test_mpi_omp
   if (maxval(abs(mat - expected_mat)) > 1.0e-13_dp) error stop "2D allreduce mismatch"
 
   deallocate(thread_sums)
-  i = ctx%rank
+  rank_saved   = ctx%rank
+  nprocs_saved = ctx%nprocs
   call mpi_ctx_finalize(ctx, err)
   if (.not. err%is_ok()) error stop "mpi_ctx_finalize failed"
 
-  if (i == 0_i32) write(*, '(A,I0,A,I0)') "test_mpi_omp PASSED (nprocs=", ctx%nprocs, ", omp=", nt
+  if (rank_saved == 0_i32) then
+    write(*, '(A,I0,A,I0,A)') "test_mpi_omp PASSED (nprocs=", nprocs_saved, ", omp=", nt, ")"
+  end if
 end program test_mpi_omp

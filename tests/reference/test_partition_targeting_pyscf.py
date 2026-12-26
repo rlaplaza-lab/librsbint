@@ -15,25 +15,13 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from pyscf import dft, gto, scf
 
 import librsbint as lr
 
 
-def _backend() -> str:
-    return "fmm" if lr.features()["fmm3d"] else "direct"
-
-
-def test_aim_inspect_target_and_posthoc_group_parity(tmp_path: Path) -> None:
+def test_aim_inspect_target_and_posthoc_group_parity(tmp_path: Path, h2o_sto3g_rhf) -> None:
     """AIM describe -> group_by_atoms / named basin_groups matches post-hoc Results.group."""
-    mol = gto.M(
-        atom="O 0 0 0; H 0 1.43 1.11; H 0 -1.43 1.11",
-        basis="sto-3g",
-        unit="Bohr",
-        verbose=0,
-    )
-    mf = scf.RHF(mol).run()
-    be = _backend()
+    mol, mf = h2o_sto3g_rhf
 
     with (
         lr.from_pyscf(mol, mf) as wf,
@@ -50,7 +38,6 @@ def test_aim_inspect_target_and_posthoc_group_parity(tmp_path: Path) -> None:
         assert all(b.population is not None for b in rep_1e.basins)
         assert "Total N =" in rep_1e.summary_table(units="angstrom")
 
-        # Group by 0-based atom indices & verify JSON round-trip (two-job HPC workflow)
         groups = rep_1e.group_by_atoms({"O_frag": [0], "H2_frag": [1, 2]})
         g_path = groups.to_json(tmp_path / "aim_groups.json")
         groups_loaded = lr.BasinGroups.from_json(g_path)
@@ -59,12 +46,10 @@ def test_aim_inspect_target_and_posthoc_group_parity(tmp_path: Path) -> None:
             part,
             grid=grid,
             method="hf",
-            backend=be,
             localize_mos=False,
             eps_screen=0.0,
             eps_fmm=1e-7,
         )
-        # Fast partition-agnostic 1e + delocalization/covariance on AIM (no 2e IQA)
         aim_basins = wf.integrate_basins(part, grid=grid)
         assert aim_basins.partition_kind == "aim"
         assert np.allclose(aim_basins.loc_idx, res_atom.loc_idx, atol=1e-12)
@@ -73,11 +58,11 @@ def test_aim_inspect_target_and_posthoc_group_parity(tmp_path: Path) -> None:
         assert "O1" in aim_basins.summary_table()
         assert "Cov(A,B)" in aim_basins.delocalization_table()
         aim_basins.to_hdf5(tmp_path / "aim_basins.h5")
+
         res_upfront = wf.run_iqa(
             part,
             grid=grid,
             method="hf",
-            backend=be,
             localize_mos=False,
             eps_screen=0.0,
             eps_fmm=1e-7,
@@ -87,16 +72,14 @@ def test_aim_inspect_target_and_posthoc_group_parity(tmp_path: Path) -> None:
             part,
             grid=grid,
             method="hf",
-            backend=be,
             localize_mos=False,
             eps_screen=0.0,
             eps_fmm=1e-7,
             basin_groups={"O_frag": ["O1"]},
             unmapped_basins="rest",
         )
-        # Missing basin fails fast when unmapped_basins="error" (default)
         with pytest.raises(ValueError, match="Unmapped basins"):
-            wf.run_iqa(part, grid=grid, method="hf", backend=be, basin_groups={"O_frag": ["O1"]})
+            wf.run_iqa(part, grid=grid, method="hf", basin_groups={"O_frag": ["O1"]})
 
     res_post = res_atom.group({"O_frag": ["O1"], "H2_frag": ["H*"]})
     assert res_upfront.basin_labels == ["O_frag", "H2_frag"]
@@ -116,21 +99,12 @@ def test_aim_inspect_target_and_posthoc_group_parity(tmp_path: Path) -> None:
     inter_p = res_post.interaction("O_frag", "H2_frag")
     assert abs(inter_u["e_inter"] - inter_p["e_inter"]) < 5e-7
     assert "O_frag -- H2_frag" in res_upfront.interaction_table()
-
-    # HDF5 export with fragment_groups metadata
     res_upfront.to_hdf5(tmp_path / "aim_frag_results.h5")
 
 
-def test_elf_non_atomic_inspect_and_targeted_iqa() -> None:
+def test_elf_non_atomic_inspect_and_targeted_iqa(h2o_sto3g_rhf) -> None:
     """ELF partition has non-nuclear valence basins; inspect and target them cleanly."""
-    mol = gto.M(
-        atom="O 0 0 0; H 0 1.43 1.11; H 0 -1.43 1.11",
-        basis="sto-3g",
-        unit="Bohr",
-        verbose=0,
-    )
-    mf = scf.RHF(mol).run()
-    be = _backend()
+    mol, mf = h2o_sto3g_rhf
 
     with (
         lr.from_pyscf(mol, mf) as wf,
@@ -149,7 +123,6 @@ def test_elf_non_atomic_inspect_and_targeted_iqa() -> None:
             elf_part,
             grid=grid,
             method="hf",
-            backend=be,
             localize_mos=False,
             eps_screen=0.0,
             eps_fmm=1e-7,
@@ -164,10 +137,9 @@ def test_elf_non_atomic_inspect_and_targeted_iqa() -> None:
     assert "Valence -- rest" in res.interaction_table()
 
 
-def test_aim_elf_describe_and_posthoc_dft_group() -> None:
+def test_aim_elf_describe_lih(lih_sto3g_rhf) -> None:
     """aim+elf describe requires grid/include_1e and enumerates composite intersection basins."""
-    mol = gto.M(atom="Li 0 0 0; H 0 0 3.0", basis="sto-3g", unit="Bohr", verbose=0)
-    mf = scf.RHF(mol).run()
+    mol, mf = lih_sto3g_rhf
 
     with lr.from_pyscf(mol, mf) as wf, wf.partition("aim+elf", ngrid_axis=9) as comb:
         with pytest.raises(ValueError, match="no standalone attractors"):
@@ -178,33 +150,32 @@ def test_aim_elf_describe_and_posthoc_dft_group() -> None:
         assert all(b.category == "intersection" for b in rep.basins)
         assert "∩" in rep.summary_table()
 
-    if lr.features()["libxc"]:
-        mf_ks = dft.RKS(mol)
-        mf_ks.xc = "pbe0"
-        mf_ks.kernel()
-        with (
-            lr.from_pyscf(mol, mf_ks) as wf_ks,
-            wf_ks.partition("aim", ngrid_axis=9) as aim,
-        ):
-            # Test method="dft" alias, backend="auto", quality="coarse" preset, max_basins guard
-            with pytest.raises(ValueError, match="exceeding max_basins=1"):
-                wf_ks.run_iqa(
-                    aim,
-                    method="dft",
-                    functional="pbe0",
-                    quality="coarse",
-                    max_points=4000,
-                    max_basins=1,
-                )
-            res_dft = wf_ks.run_iqa(
+
+@pytest.mark.usefixtures("require_libxc")
+def test_posthoc_dft_group_lih(lih_pbe0_rks) -> None:
+    """Post-hoc Results.group(...) on atomic-scaled PBE0 DFT-IQA + max_basins guard."""
+    mol, mf_ks = lih_pbe0_rks
+    expected_be = "fmm" if lr.features()["fmm3d"] else "direct"
+
+    with lr.from_pyscf(mol, mf_ks) as wf_ks, wf_ks.partition("aim", ngrid_axis=9) as aim:
+        with pytest.raises(ValueError, match="exceeding max_basins=1"):
+            wf_ks.run_iqa(
                 aim,
                 method="dft",
                 functional="pbe0",
                 quality="coarse",
                 max_points=4000,
+                max_basins=1,
             )
-            assert res_dft.backend == _backend()
-            grouped = res_dft.group({"LiH_all": ["Li1", "H2"]})
-            assert grouped.basin_labels == ["LiH_all"]
-            assert grouped.diagnostics["assembly_residual"] < 1e-12
-            assert abs(grouped.e_self[0] - res_dft.totals["e_total_assembled"]) < 1e-12
+        res_dft = wf_ks.run_iqa(
+            aim,
+            method="dft",
+            functional="pbe0",
+            quality="coarse",
+            max_points=4000,
+        )
+        assert res_dft.backend == expected_be
+        grouped = res_dft.group({"LiH_all": ["Li1", "H2"]})
+        assert grouped.basin_labels == ["LiH_all"]
+        assert grouped.diagnostics["assembly_residual"] < 1e-12
+        assert abs(grouped.e_self[0] - res_dft.totals["e_total_assembled"]) < 1e-12

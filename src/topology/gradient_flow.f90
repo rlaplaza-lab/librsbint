@@ -1,35 +1,21 @@
 module librsbint_gradient_flow
   use librsbint_kinds,     only: dp, i32, i64
-  use librsbint_errors,    only: error_t
+  use librsbint_errors,    only: error_t, LIBRSBINT_ERR_ALLOC
   use librsbint_labels,    only: CLASS_OK, CLASS_OUTSIDE, CLASS_AMBIGUOUS, CLASS_INVALID, &
                                  BASIN_OUTSIDE, BASIN_AMBIGUOUS, BASIN_INVALID
-  use librsbint_field_api, only: field_t, field_eval_point, field_eval_batch
+  use librsbint_field_api, only: field_t, field_eval_batch
   use librsbint_partition, only: partition_t, PART_KIND_ELF
   implicit none
   private
 
-  public :: trace_gradient_ascent, trace_gradient_ascent_batch
+  real(dp), parameter :: GRAD_ZERO_EPS  = 1.0e-30_dp
+  real(dp), parameter :: RK45_TOL       = 1.0e-4_dp
+  real(dp), parameter :: BBOX_ESCAPE_PAD = 4.0_dp
+  integer(i32), parameter :: MAX_STALL_STEPS = 5_i32
+
+  public :: trace_gradient_ascent_batch
 
 contains
-
-  subroutine eval_unit_grad(fld, r, fval, ugrad, gnorm, err)
-    type(field_t), intent(in)  :: fld
-    real(dp),      intent(in)  :: r(3)
-    real(dp),      intent(out) :: fval, ugrad(3), gnorm
-    type(error_t), intent(inout) :: err
-    real(dp) :: g(3)
-
-    call field_eval_point(fld, r, fval, grad=g, err=err)
-    if (.not. err%is_ok()) then
-      ugrad = 0.0_dp; gnorm = 0.0_dp; return
-    end if
-    gnorm = sqrt(g(1)**2 + g(2)**2 + g(3)**2)
-    if (gnorm > 1.0e-30_dp) then
-      ugrad = g / gnorm
-    else
-      ugrad = 0.0_dp
-    end if
-  end subroutine eval_unit_grad
 
   subroutine eval_unit_grad_batch(fld, pts, npts, fvals, ugrads, gnorms, err)
     type(field_t), intent(in)  :: fld
@@ -37,49 +23,28 @@ contains
     real(dp),      intent(in)  :: pts(3, npts)
     real(dp),      intent(out) :: fvals(npts), ugrads(3, npts), gnorms(npts)
     type(error_t), intent(inout) :: err
-    real(dp) :: g(3, npts), gn
+    real(dp), allocatable :: g(:,:)
+    real(dp) :: gn
     integer(i32) :: q
 
+    allocate(g(3, npts))
     call field_eval_batch(fld, pts, fvals, grad=g, err=err)
     if (.not. err%is_ok()) then
-      ugrads = 0.0_dp; gnorms = 0.0_dp; return
+      ugrads = 0.0_dp; gnorms = 0.0_dp
+      deallocate(g)
+      return
     end if
     do q = 1_i32, npts
       gn = sqrt(g(1, q)**2 + g(2, q)**2 + g(3, q)**2)
       gnorms(q) = gn
-      if (gn > 1.0e-30_dp) then
+      if (gn > GRAD_ZERO_EPS) then
         ugrads(:, q) = g(:, q) / gn
       else
         ugrads(:, q) = 0.0_dp
       end if
     end do
+    deallocate(g)
   end subroutine eval_unit_grad_batch
-
-  ! Single-point steepest-ascent wrapper delegating to the unified RK45 batch engine
-  subroutine trace_gradient_ascent(part, r0, basin_id, confidence, status, err, nsteps_out)
-    type(partition_t), intent(in)  :: part
-    real(dp),          intent(in)  :: r0(3)
-    integer(i64),      intent(out) :: basin_id
-    real(dp),          intent(out) :: confidence
-    integer(i32),      intent(out) :: status
-    type(error_t),     intent(inout) :: err
-    integer(i32),      intent(out), optional :: nsteps_out
-
-    real(dp)     :: pts(3, 1), confs(1)
-    integer(i64) :: bids(1)
-    integer(i32) :: sts(1), nsteps(1)
-
-    pts(:, 1) = r0
-    if (present(nsteps_out)) then
-      call trace_gradient_ascent_batch(part, pts, 1_i32, bids, confs, sts, err, nsteps_out=nsteps)
-      nsteps_out = nsteps(1)
-    else
-      call trace_gradient_ascent_batch(part, pts, 1_i32, bids, confs, sts, err)
-    end if
-    basin_id   = bids(1)
-    confidence = confs(1)
-    status     = sts(1)
-  end subroutine trace_gradient_ascent
 
   ! Vectorized batch Dormand-Prince RK45 steepest-ascent integrator for a spatially compact
   ! batch of points (e.g. a cell 27-point stencil or p^3 quadrature nodes).
@@ -107,12 +72,13 @@ contains
     real(dp), parameter :: E4  = 71.0_dp / 1920.0_dp,    E5  = -17253.0_dp / 339200.0_dp
     real(dp), parameter :: E6  = 22.0_dp / 525.0_dp,     E7  = -1.0_dp / 40.0_dp
 
-    real(dp) :: r(3, npts), k1(3, npts), f0(npts), gn(npts), h(npts)
-    real(dp) :: bmin_pad(3, npts), bmax_pad(3, npts)
-    integer(i32) :: stall_cnt(npts), act(npts), next_act(npts), n_act, n_next, ia, q, step, best_k
-    real(dp) :: rcap, cap2, tol_rk, dmin, dot_to_attr, err_rk, gnm, f_eu, gn_eu, k_eu(3)
-    real(dp), allocatable :: p_stage(:,:), v_stage(:), g_stage(:,:)
-    real(dp), allocatable :: k2(:,:), k3(:,:), k4(:,:), k5(:,:), k6(:,:), k7(:,:), r_next(:,:), f_try(:), gn_try(:)
+    integer(i32) :: n_act, n_next, ia, q, step, best_k, istat
+    real(dp) :: rcap, cap2, dmin, dot_to_attr, err_rk, gnm
+    real(dp) :: p_eu(3, 1), f_eu(1), k_eu(3, 1), gn_eu(1)
+    real(dp),     allocatable :: r(:,:), k1(:,:), f0(:), gn(:), h(:), bmin_pad(:,:), bmax_pad(:,:)
+    integer(i32), allocatable :: stall_cnt(:), act(:), next_act(:)
+    real(dp),     allocatable :: p_stage(:,:), v_stage(:), g_stage(:,:)
+    real(dp),     allocatable :: k2(:,:), k3(:,:), k4(:,:), k5(:,:), k6(:,:), k7(:,:), r_next(:,:), f_try(:), gn_try(:)
 
     basin_ids   = BASIN_AMBIGUOUS
     confidences = 0.0_dp
@@ -126,29 +92,36 @@ contains
       call err%clear(); return
     end if
 
-    rcap   = part%capture_radius
-    cap2   = rcap * rcap
-    tol_rk = 1.0e-4_dp
-    r      = pts
-    stall_cnt = 0_i32
+    rcap = part%capture_radius
+    cap2 = rcap * rcap
 
-    allocate(p_stage(3, npts), v_stage(npts), g_stage(3, npts), &
+    allocate(r(3, npts), k1(3, npts), f0(npts), gn(npts), h(npts), &
+             bmin_pad(3, npts), bmax_pad(3, npts), &
+             stall_cnt(npts), act(npts), next_act(npts), &
+             p_stage(3, npts), v_stage(npts), g_stage(3, npts), &
              k2(3, npts), k3(3, npts), k4(3, npts), k5(3, npts), k6(3, npts), k7(3, npts), &
-             r_next(3, npts), f_try(npts), gn_try(npts))
+             r_next(3, npts), f_try(npts), gn_try(npts), stat=istat)
+    if (istat /= 0) then
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate RK45 gradient flow workspace")
+      return
+    end if
+    r         = pts
+    stall_cnt = 0_i32
 
     call field_eval_batch(part%field, r, f0, grad=g_stage, err=err)
     if (.not. err%is_ok()) then
-      deallocate(p_stage, v_stage, g_stage, k2, k3, k4, k5, k6, k7, r_next, f_try, gn_try)
+      deallocate(r, k1, f0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, &
+                 p_stage, v_stage, g_stage, k2, k3, k4, k5, k6, k7, r_next, f_try, gn_try)
       return
     end if
 
     n_act = 0_i32
     do q = 1_i32, npts
-      bmin_pad(:, q) = min(part%bbox_min, pts(:, q)) - 4.0_dp
-      bmax_pad(:, q) = max(part%bbox_max, pts(:, q)) + 4.0_dp
+      bmin_pad(:, q) = min(part%bbox_min, pts(:, q)) - BBOX_ESCAPE_PAD
+      bmax_pad(:, q) = max(part%bbox_max, pts(:, q)) + BBOX_ESCAPE_PAD
       gnm = sqrt(g_stage(1, q)**2 + g_stage(2, q)**2 + g_stage(3, q)**2)
       gn(q) = gnm
-      if (gnm > 1.0e-30_dp) then
+      if (gnm > GRAD_ZERO_EPS) then
         k1(:, q) = g_stage(:, q) / gnm
       else
         k1(:, q) = 0.0_dp
@@ -262,18 +235,19 @@ contains
         q = act(ia)
         err_rk = h(q) * sqrt(sum((E1 * k1(:, q) + E3 * k3(:, ia) + E4 * k4(:, ia) + &
                                   E5 * k5(:, ia) + E6 * k6(:, ia) + E7 * k7(:, ia))**2))
-        if ((err_rk <= tol_rk .and. f_try(ia) >= f0(q) - 1.0e-12_dp * max(1.0_dp, abs(f0(q)))) .or. &
+        if ((err_rk <= RK45_TOL .and. f_try(ia) >= f0(q) - 1.0e-12_dp * max(1.0_dp, abs(f0(q)))) .or. &
             h(q) <= part%step_min) then
           if (f_try(ia) < f0(q) - 1.0e-10_dp * max(1.0_dp, abs(f0(q)))) then
-            r_next(:, ia) = r(:, q) + part%step_min * k1(:, q)
-            call eval_unit_grad(part%field, r_next(:, ia), f_eu, k_eu, gn_eu, err)
+            p_eu(:, 1) = r(:, q) + part%step_min * k1(:, q)
+            r_next(:, ia) = p_eu(:, 1)
+            call eval_unit_grad_batch(part%field, p_eu, 1_i32, f_eu, k_eu, gn_eu, err)
             if (.not. err%is_ok()) exit
-            f_try(ia)  = f_eu
-            k7(:, ia)  = k_eu
-            gn_try(ia) = gn_eu
+            f_try(ia)  = f_eu(1)
+            k7(:, ia)  = k_eu(:, 1)
+            gn_try(ia) = gn_eu(1)
             if (f_try(ia) <= f0(q)) then
               stall_cnt(q) = stall_cnt(q) + 1_i32
-              if (stall_cnt(q) >= 5_i32) then
+              if (stall_cnt(q) >= MAX_STALL_STEPS) then
                 call nearest_attractor(part, r(:, q), best_k, dmin)
                 if (dmin <= 1.5_dp * rcap) then
                   basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 0.8_dp
@@ -294,15 +268,15 @@ contains
           k1(:, q) = k7(:, ia)
           gn(q)    = gn_try(ia)
 
-          if (err_rk < 0.1_dp * tol_rk) then
+          if (err_rk < 0.1_dp * RK45_TOL) then
             h(q) = min(part%step_max, h(q) * 1.5_dp)
           else
             h(q) = min(part%step_max, h(q) * max(0.5_dp, min(1.5_dp, &
-                       0.9_dp * (tol_rk / max(err_rk, 1.0e-30_dp))**0.2_dp)))
+                       0.9_dp * (RK45_TOL / max(err_rk, GRAD_ZERO_EPS))**0.2_dp)))
           end if
         else
           h(q) = max(part%step_min, h(q) * max(0.2_dp, min(0.5_dp, &
-                     0.9_dp * (tol_rk / max(err_rk, 1.0e-30_dp))**0.25_dp)))
+                     0.9_dp * (RK45_TOL / max(err_rk, GRAD_ZERO_EPS))**0.25_dp)))
         end if
 
         n_next = n_next + 1_i32
@@ -313,7 +287,8 @@ contains
       act(1:n_act) = next_act(1:n_act)
     end do
 
-    deallocate(p_stage, v_stage, g_stage, k2, k3, k4, k5, k6, k7, r_next, f_try, gn_try)
+    deallocate(r, k1, f0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, &
+               p_stage, v_stage, g_stage, k2, k3, k4, k5, k6, k7, r_next, f_try, gn_try)
     if (err%is_ok()) call err%clear()
   end subroutine trace_gradient_ascent_batch
 

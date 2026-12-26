@@ -2,7 +2,6 @@ module librsbint_pendas_2016
   use librsbint_kinds,     only: dp, i32
   use librsbint_errors,    only: error_t, LIBRSBINT_ERR_UNSUPPORTED, LIBRSBINT_ERR_INVALID_ARG
   use librsbint_partition, only: PART_KIND_QTAIM
-  use librsbint_hybrid_xc, only: combine_hybrid_atomic_xc
   implicit none
   private
 
@@ -15,12 +14,12 @@ module librsbint_pendas_2016
     character(len=32) :: partition_method = "Francisco2016"
     character(len=32) :: domain_status    = "validated_qtaim"
 
-    real(dp), allocatable :: exc_semi_basin(:) ! (nb) Libxc semilocal integral per basin
-    real(dp), allocatable :: ex_ks_add(:)      ! (nb) additive KS HF-like exchange 0.5*sum_B X_AB
-    real(dp), allocatable :: exc_dft_add(:)    ! (nb) a_x * ex_ks_add + exc_semi_basin
-    real(dp), allocatable :: lambda_scale(:)   ! (nb) atomic scaling factor lambda_A
-    real(dp), allocatable :: vxc_intra(:)      ! (nb) scaled intra-basin V_xc(A,A) (includes 1/2!)
-    real(dp), allocatable :: vxc_inter(:,:)    ! (nb, nb) symmetric unordered pair V_xc(A,B), 0 diag
+    real(dp), allocatable :: exc_semi_basin(:)
+    real(dp), allocatable :: ex_ks_add(:)
+    real(dp), allocatable :: exc_dft_add(:)
+    real(dp), allocatable :: lambda_scale(:)
+    real(dp), allocatable :: vxc_intra(:)
+    real(dp), allocatable :: vxc_inter(:,:)
 
     real(dp) :: total_exc_semi      = 0.0_dp
     real(dp) :: total_ex_ks         = 0.0_dp
@@ -34,11 +33,6 @@ module librsbint_pendas_2016
 contains
 
   ! Francisco, Casals-Sainz, Rocha-Rinza, Martin Pendas, Theor. Chem. Acc. 135, 170 (2016)
-  ! Exact equations documented in docs/pendas_equations.md Sec 4.2 - 4.4:
-  !   lambda_A      = E_{xc,A}^{DFT} / E_{x,A}^{KS,add}
-  !   V_xc(A, A)    = lambda_A * (0.5 * X_{AA}^{KS})
-  !   V_xc(A, B)    = 0.5 * (lambda_A + lambda_B) * X_{AB}^{KS}   (A /= B)
-  ! Near-zero denominator guard (|E_{x,A}^{KS,add}| < denom_tol) preserves exact total additivity.
   subroutine compute_pendas_2016_partition(nb, part_kind, x_ks, exc_semi_basin, hyb_exx_frac, &
                                            out_xc, err, allow_experimental_non_atomic, denom_tol)
     integer(i32), intent(in)  :: nb, part_kind
@@ -86,12 +80,13 @@ contains
     x_sym = 0.5_dp * (x_ks + transpose(x_ks))
     out_xc%exc_semi_basin = exc_semi_basin
 
-    call combine_hybrid_atomic_xc(nb, x_sym, exc_semi_basin, hyb_exx_frac, &
-                                  out_xc%ex_ks_add, out_xc%exc_dft_add)
-
-    ! Compute atomic scaling factors lambda_A with near-zero denominator guard
+    ! Explicit global-hybrid XC combination without double counting:
+    !   E_{x,A}^{KS,add} = 0.5 * sum_B X_{AB}^{KS}
+    !   E_{xc,A}^{DFT}   = a_x * E_{x,A}^{KS,add} + E_{xc,A}^{semi}
     is_guarded = .false.
     do a = 1_i32, nb
+      out_xc%ex_ks_add(a)   = 0.5_dp * sum(x_sym(a, :))
+      out_xc%exc_dft_add(a) = hyb_exx_frac * out_xc%ex_ks_add(a) + exc_semi_basin(a)
       if (abs(out_xc%ex_ks_add(a)) >= dtol) then
         out_xc%lambda_scale(a) = out_xc%exc_dft_add(a) / out_xc%ex_ks_add(a)
       else
@@ -101,7 +96,6 @@ contains
       end if
     end do
 
-    ! Intra-basin V_xc(A, A) and unordered inter-basin V_xc(A, B)
     out_xc%vxc_intra = 0.0_dp
     out_xc%vxc_inter = 0.0_dp
     do a = 1_i32, nb
@@ -116,10 +110,10 @@ contains
       end do
     end do
 
-    out_xc%total_exc_semi = sum(out_xc%exc_semi_basin)
-    out_xc%total_ex_ks    = 0.5_dp * sum(x_sym)
-    out_xc%total_exc_dft  = sum(out_xc%exc_dft_add)
-    out_xc%total_vxc_sum  = sum(out_xc%vxc_intra) + 0.5_dp * sum(out_xc%vxc_inter)
+    out_xc%total_exc_semi      = sum(out_xc%exc_semi_basin)
+    out_xc%total_ex_ks         = 0.5_dp * sum(x_sym)
+    out_xc%total_exc_dft       = sum(out_xc%exc_dft_add)
+    out_xc%total_vxc_sum       = sum(out_xc%vxc_intra) + 0.5_dp * sum(out_xc%vxc_inter)
     out_xc%additivity_residual = abs(out_xc%total_vxc_sum - out_xc%total_exc_dft)
 
     deallocate(is_guarded)

@@ -1,6 +1,6 @@
 module librsbint_basis
   use librsbint_kinds,     only: dp, i32, i64
-  use librsbint_constants, only: PI, FOUR_PI
+  use librsbint_constants, only: PI, FOUR_PI, DEFAULT_NUC_H_TARGET
   use librsbint_errors,    only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
   implicit none
   private
@@ -35,7 +35,7 @@ module librsbint_basis
     type(shell_t), allocatable :: shells(:)
   end type gaussian_basis_t
 
-  public :: ncart_for_l, nsph_for_l, gto_radial_norm, double_factorial
+  public :: ncart_for_l, nsph_for_l, gto_radial_norm
   public :: get_cart_exponents, get_cart_to_sph_matrix, get_libcint_cart_angular_norm
   public :: basis_build, basis_compute_screening_radius, basis_atom_nuclear_h_targets
 
@@ -50,18 +50,6 @@ contains
     integer(i32), intent(in) :: l
     nsph_for_l = 2_i32 * l + 1_i32
   end function nsph_for_l
-
-  pure real(dp) function double_factorial(n) result(res)
-    integer(i32), intent(in) :: n
-    integer(i32) :: k
-    res = 1.0_dp
-    if (n <= 1_i32) return
-    k = n
-    do while (k > 1_i32)
-      res = res * real(k, dp)
-      k = k - 2_i32
-    end do
-  end function double_factorial
 
   ! Matches PySCF gto.gto_norm(l, alpha) = sqrt(2 * (2*alpha)^(l + 3/2) / Gamma(l + 3/2))
   pure real(dp) function gto_radial_norm(l, alpha) result(nrm)
@@ -264,7 +252,7 @@ contains
     type(error_t), intent(inout) :: err
 
     integer(i32) :: s, p0, p1, nprim, l, nao_cur, p, q, istat
-    real(dp) :: s_norm, a_pq, ov_pq
+    real(dp) :: s_norm, a_pq, ov_pq, half_gam, l_pow
 
     if (natom <= 0_i32 .or. nshell <= 0_i32) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "natom and nshell must be positive")
@@ -345,10 +333,12 @@ contains
           basis%shells(s)%rad_coeffs(p) = prim_coeffs(p0 + p - 1_i32) * gto_radial_norm(l, basis%shells(s)%exps(p))
         end do
         s_norm = 0.0_dp
+        l_pow = real(l, dp) + 1.5_dp
+        half_gam = 0.5_dp * gamma(l_pow)
         do p = 1_i32, nprim
           do q = 1_i32, nprim
             a_pq = basis%shells(s)%exps(p) + basis%shells(s)%exps(q)
-            ov_pq = 0.5_dp * gamma(real(l, dp) + 1.5_dp) / (a_pq**(real(l, dp) + 1.5_dp))
+            ov_pq = half_gam / (a_pq**l_pow)
             s_norm = s_norm + basis%shells(s)%rad_coeffs(p) * basis%shells(s)%rad_coeffs(q) * ov_pq
           end do
         end do
@@ -368,11 +358,12 @@ contains
   end subroutine basis_build
 
   ! Compute basis-exponent-aware target octree cell side h_target(K) per nucleus.
-  ! Uses 2.5 / sqrt(alpha_max(K)) clamped to [0.20, 1.0] bohr so light/ECP atoms avoid
+  ! Uses 2.2 / sqrt(alpha_max(K)) clamped to [0.04, 1.0] bohr so light/ECP atoms avoid
   ! wasted refinement while tight 1s Gaussian cores (C, N, O, ...) are uniformly resolved.
   pure subroutine basis_atom_nuclear_h_targets(basis, h_targets)
     type(gaussian_basis_t), intent(in)  :: basis
     real(dp),               intent(out) :: h_targets(basis%natom)
+    real(dp), parameter :: NUC_H_MIN = 0.04_dp, NUC_H_MAX = 1.0_dp, NUC_H_COEF = 2.2_dp
     real(dp) :: alpha_max(basis%natom)
     integer(i32) :: ishl, iat
 
@@ -388,10 +379,9 @@ contains
 
     do iat = 1_i32, basis%natom
       if (alpha_max(iat) > 0.0_dp) then
-        ! Allow tighter local core refinement down to 0.04 bohr for heavy all-electron atoms
-        h_targets(iat) = max(0.04_dp, min(1.0_dp, 2.2_dp / sqrt(alpha_max(iat))))
+        h_targets(iat) = max(NUC_H_MIN, min(NUC_H_MAX, NUC_H_COEF / sqrt(alpha_max(iat))))
       else
-        h_targets(iat) = 0.35_dp
+        h_targets(iat) = DEFAULT_NUC_H_TARGET
       end if
     end do
   end subroutine basis_atom_nuclear_h_targets

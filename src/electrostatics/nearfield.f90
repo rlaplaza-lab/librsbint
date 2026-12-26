@@ -1,7 +1,7 @@
 module librsbint_nearfield
   use librsbint_kinds,       only: dp, i32, i64
   use librsbint_errors,      only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
-  use librsbint_labels,      only: CLASS_OK
+  use librsbint_utils,       only: dgemm
   use librsbint_cell,        only: octree_cell_t, CELL_STATE_INTERIOR, OCTREE_MAX_LEVEL
   use librsbint_gauss_rules, only: gauss_legendre_01, box_duffy_point_rule
   use librsbint_adaptive,    only: quadrature_t
@@ -11,52 +11,32 @@ module librsbint_nearfield
 
   ! Exact unit-cube self-Coulomb constant: int_{[0,1]^3 x [0,1]^3} 1/|u1 - u2| du1 du2
   real(dp), parameter, public :: UNIT_CUBE_COULOMB_CONST = 1.8823126443896598_dp
+  real(dp), parameter         :: CELL_NEAR_REL_TOL       = 1.0e-5_dp
+  real(dp), parameter         :: DIST_ZERO_TOL           = 1.0e-15_dp
+  integer(i32), parameter     :: SELF_DUFFY_ORDER        = 5_i32
 
   type, public :: nearfield_kernel_t
     integer(i32) :: order = 0_i32
-    integer(i32) :: npts  = 0_i32    ! order^3
+    integer(i32) :: npts  = 0_i32
     logical      :: ready = .false.
-    ! Precomputed canonical continuous Coulomb interaction matrices on [0,1]^3:
-    !   I = h^5 * sum_{i,j} f_i * M(i, j) * g_j
-    real(dp), allocatable :: m_self(:,:) ! offset (0, 0, 0)
-    real(dp), allocatable :: m_face(:,:) ! offset (1, 0, 0)
-    real(dp), allocatable :: m_edge(:,:) ! offset (1, 1, 0)
-    real(dp), allocatable :: m_vert(:,:) ! offset (1, 1, 1)
-    ! Precomputed fused (continuous - discrete) difference matrices for FMM near-field correction:
-    real(dp), allocatable :: m_self_diff(:,:)
-    real(dp), allocatable :: m_face_diff(:,:)
-    real(dp), allocatable :: m_edge_diff(:,:)
-    real(dp), allocatable :: m_vert_diff(:,:)
-    ! Precomputed gather permutation maps for all 27 neighbor offsets oid in 1..27:
-    !   fa_p(d) = f_a(perm_src(d, oid))
+    real(dp), allocatable :: m_self(:,:), m_face(:,:), m_edge(:,:), m_vert(:,:)
+    real(dp), allocatable :: m_self_diff(:,:), m_face_diff(:,:), m_edge_diff(:,:), m_vert_diff(:,:)
     integer(i32), allocatable :: perm_src(:,:)  ! (npts, 27)
-    integer(i32) :: kind_of_oid(27) = 0_i32     ! 0=self, 1=face, 2=edge, 3=vert
-    integer(i32) :: neg_oid(27)     = 14_i32    ! oid for (-dx, -dy, -dz)
+    integer(i32) :: kind_of_oid(27) = 0_i32
+    integer(i32) :: neg_oid(27)     = 14_i32
   end type nearfield_kernel_t
 
-  ! Precomputed O(ncells) touching-cell adjacency graph (replaces O(ncells^2) nested loops)
   type, public :: nearfield_graph_t
-    integer(i32) :: ncells      = 0_i32
-    integer(i32) :: n_same_int  = 0_i32 ! same-level INTERIOR touching pairs (ic <= jc)
-    integer(i32) :: n_gen_pairs = 0_i32 ! all other touching pairs (boundary or mixed level, ic <= jc)
-    integer(i32) :: n_nonint_self = 0_i32 ! non-interior cells (for FMM self-subcube diagonal diff)
-    logical      :: ready       = .false.
+    integer(i32) :: ncells        = 0_i32
+    integer(i32) :: n_same_int    = 0_i32
+    integer(i32) :: n_gen_pairs   = 0_i32
+    integer(i32) :: n_nonint_self = 0_i32
+    logical      :: ready         = .false.
 
     integer(i32), allocatable :: int_ic(:), int_jc(:), int_oid(:)
     integer(i32), allocatable :: gen_ic(:), gen_jc(:)
     integer(i32), allocatable :: nonint_cells(:)
   end type nearfield_graph_t
-
-  interface
-    subroutine dgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
-      import :: dp
-      character(len=1), intent(in) :: transa, transb
-      integer, intent(in) :: m, n, k, lda, ldb, ldc
-      real(dp), intent(in) :: alpha, beta
-      real(dp), intent(in) :: a(lda, *), b(ldb, *)
-      real(dp), intent(inout) :: c(ldc, *)
-    end subroutine dgemm
-  end interface
 
   public :: nearfield_kernel_init, nearfield_graph_build, cells_are_near, offset_to_oid
   public :: eval_canonical_cube_pair, eval_nearfield_pair, eval_nearfield_discrete_pair
@@ -69,14 +49,12 @@ contains
     oid = (dx + 1_i32) + 3_i32 * (dy + 1_i32) + 9_i32 * (dz + 1_i32) + 1_i32
   end function offset_to_oid
 
-  ! Evaluate 1D Lagrange basis polynomials L_k(x) at point x given nodes x_nodes(1:p)
   pure subroutine lagrange_1d(p, x_nodes, x, vals)
     integer(i32), intent(in)  :: p
     real(dp),     intent(in)  :: x_nodes(p), x
     real(dp),     intent(out) :: vals(p)
     integer(i32) :: k, m
     real(dp) :: prod
-
     do k = 1_i32, p
       prod = 1.0_dp
       do m = 1_i32, p
@@ -86,14 +64,12 @@ contains
     end do
   end subroutine lagrange_1d
 
-  ! Evaluate 3D tensor-product Lagrange basis L_{ix,iy,iz}(u) for all p^3 nodes on [0,1]^3
   pure subroutine lagrange_3d(p, x_nodes, u, lvals)
     integer(i32), intent(in)  :: p
     real(dp),     intent(in)  :: x_nodes(p), u(3)
     real(dp),     intent(out) :: lvals(p*p*p)
     real(dp) :: lx(p), ly(p), lz(p)
     integer(i32) :: ix, iy, iz, idx
-
     call lagrange_1d(p, x_nodes, u(1), lx)
     call lagrange_1d(p, x_nodes, u(2), ly)
     call lagrange_1d(p, x_nodes, u(3), lz)
@@ -115,49 +91,44 @@ contains
     type(nearfield_kernel_t), intent(out) :: kern
     type(error_t), intent(inout) :: err
 
-    integer(i32) :: n, n_out_1d, n_duffy_1d, n_nbr_1d, istat
+    integer(i32) :: n, n_out_1d, n_duffy_1d, n_out_tot, istat
     integer(i32) :: ix, iy, iz, q, n_dpts, a_idx, b_idx, dx, dy, dz, oid, k
     integer(i32) :: dvec(3), n_nz, perm(3), sgn(3), p_nz, p_z, old_c(3), new_c(3), src_idx, dst_idx
-    real(dp), allocatable :: xp(:), wp(:), xo(:), wo(:), xn(:), wn(:)
-    real(dp), allocatable :: l_a(:), l_b(:), phi_j(:), dpts(:,:), dwts(:)
-    real(dp), allocatable :: u_out(:,:), w_out(:), lag_out(:,:), u_p(:,:), w_p(:)
-    real(dp), allocatable :: ms(:,:), mf(:,:), me(:,:), mv(:,:)
+    real(dp), allocatable :: xp(:), wp(:), xo(:), wo(:)
+    real(dp), allocatable :: l_b(:), phi_j(:), dpts(:,:), dwts(:)
+    real(dp), allocatable :: u_out(:,:), w_out(:), lag_out(:,:), lag_w(:,:), u_p(:,:), w_p(:)
+    real(dp), allocatable :: ms(:,:), gf(:,:), ge(:,:), gv(:,:), tmp_m(:,:)
     real(dp), allocatable :: ds(:,:), df(:,:), de(:,:), dv(:,:)
-    real(dp) :: u1(3), u2(3), d1, d2, d3, inv_r, w1, w2, dist
-    real(dp) :: shift_f(3), shift_e(3), shift_v(3)
-    integer(i32) :: n_out_tot
+    real(dp) :: u1(3), d1, d2, d3, inv_r, w1, dist
 
     if (order < 2_i32 .or. order > 6_i32) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "nearfield kernel supports order in [2, 6]")
       return
     end if
 
-    n = order * order * order
+    n          = order * order * order
+    n_out_1d   = max(order + 2_i32, 6_i32)
+    n_duffy_1d = max(SELF_DUFFY_ORDER, order)
+    n_out_tot  = n_out_1d * n_out_1d * n_out_1d
+
     kern%order = order
     kern%npts  = n
     allocate(kern%m_self(n, n), kern%m_face(n, n), kern%m_edge(n, n), kern%m_vert(n, n), &
              kern%m_self_diff(n, n), kern%m_face_diff(n, n), kern%m_edge_diff(n, n), kern%m_vert_diff(n, n), &
              kern%perm_src(n, 27), &
-             ms(n, n), mf(n, n), me(n, n), mv(n, n), &
-             ds(n, n), df(n, n), de(n, n), dv(n, n), stat=istat)
+             ms(n, n), ds(n, n), df(n, n), de(n, n), dv(n, n), &
+             xp(order), wp(order), xo(n_out_1d), wo(n_out_1d), &
+             u_out(3, n_out_tot), w_out(n_out_tot), lag_out(n, n_out_tot), lag_w(n, n_out_tot), &
+             u_p(3, n), w_p(n), gf(n_out_tot, n_out_tot), ge(n_out_tot, n_out_tot), &
+             gv(n_out_tot, n_out_tot), tmp_m(n, n_out_tot), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate nearfield kernel matrices")
       return
     end if
-    ms = 0.0_dp; mf = 0.0_dp; me = 0.0_dp; mv = 0.0_dp
-    ds = 0.0_dp; df = 0.0_dp; de = 0.0_dp; dv = 0.0_dp
+    ms = 0.0_dp; ds = 0.0_dp; df = 0.0_dp; de = 0.0_dp; dv = 0.0_dp
 
-    n_out_1d   = max(order + 2_i32, 6_i32)
-    n_duffy_1d = 5_i32
-    n_nbr_1d   = max(order + 2_i32, 6_i32)
-
-    allocate(xp(order), wp(order), xo(n_out_1d), wo(n_out_1d), xn(n_nbr_1d), wn(n_nbr_1d))
     call gauss_legendre_01(order,    xp, wp)
     call gauss_legendre_01(n_out_1d, xo, wo)
-    call gauss_legendre_01(n_nbr_1d, xn, wn)
-
-    n_out_tot = n_out_1d * n_out_1d * n_out_1d
-    allocate(u_out(3, n_out_tot), w_out(n_out_tot), lag_out(n, n_out_tot), u_p(3, n), w_p(n))
 
     a_idx = 0_i32
     do iz = 1_i32, order
@@ -178,6 +149,7 @@ contains
           u_out(:, a_idx) = [xo(ix), xo(iy), xo(iz)]
           w_out(a_idx)    = wo(ix) * wo(iy) * wo(iz)
           call lagrange_3d(order, xp, u_out(:, a_idx), lag_out(:, a_idx))
+          lag_w(:, a_idx) = w_out(a_idx) * lag_out(:, a_idx)
         end do
       end do
     end do
@@ -210,7 +182,6 @@ contains
           end do
         end do
       end do
-
       do b_idx = 1_i32, n
         ms(:, b_idx) = ms(:, b_idx) + (w1 * phi_j(b_idx)) * lag_out(:, a_idx)
       end do
@@ -218,114 +189,51 @@ contains
     !$omp end do
     deallocate(phi_j, l_b)
     !$omp end parallel
-
     kern%m_self = 0.5_dp * (ms + transpose(ms))
 
-    ! 2. Face (1,0,0), Edge (1,1,0), and Vertex (1,1,1) canonical neighbor matrices
-    shift_f = [1.0_dp, 0.0_dp, 0.0_dp]
-    shift_e = [1.0_dp, 1.0_dp, 0.0_dp]
-    shift_v = [1.0_dp, 1.0_dp, 1.0_dp]
-
-    !$omp parallel default(none) &
-    !$omp shared(mf, me, mv, u_out, w_out, lag_out, n_out_tot, order, xp, n, n_nbr_1d, xn, wn, shift_f, shift_e, shift_v) &
-    !$omp private(a_idx, u1, w1, ix, iy, iz, u2, w2, l_b, d1, d2, d3, inv_r, b_idx, phi_j, l_a)
-    allocate(l_b(n), phi_j(n), l_a(n))
-    !$omp do schedule(dynamic, 4) reduction(+:mf, me, mv)
-    do a_idx = 1_i32, n_out_tot
-      u1 = u_out(:, a_idx)
-      w1 = w_out(a_idx)
-      l_a = lag_out(:, a_idx)
-
-      phi_j = 0.0_dp
-      do iz = 1_i32, n_nbr_1d
-        do iy = 1_i32, n_nbr_1d
-          do ix = 1_i32, n_nbr_1d
-            u2 = [xn(ix), xn(iy), xn(iz)]
-            w2 = wn(ix) * wn(iy) * wn(iz)
-            call lagrange_3d(order, xp, u2, l_b)
-            d1 = (u2(1) + shift_f(1)) - u1(1)
-            d2 = (u2(2) + shift_f(2)) - u1(2)
-            d3 = (u2(3) + shift_f(3)) - u1(3)
-            inv_r = w2 / sqrt(d1*d1 + d2*d2 + d3*d3)
-            phi_j = phi_j + inv_r * l_b
-          end do
-        end do
-      end do
-      do b_idx = 1_i32, n
-        mf(:, b_idx) = mf(:, b_idx) + (w1 * phi_j(b_idx)) * l_a
-      end do
-
-      phi_j = 0.0_dp
-      do iz = 1_i32, n_nbr_1d
-        do iy = 1_i32, n_nbr_1d
-          do ix = 1_i32, n_nbr_1d
-            u2 = [xn(ix), xn(iy), xn(iz)]
-            w2 = wn(ix) * wn(iy) * wn(iz)
-            call lagrange_3d(order, xp, u2, l_b)
-            d1 = (u2(1) + shift_e(1)) - u1(1)
-            d2 = (u2(2) + shift_e(2)) - u1(2)
-            d3 = (u2(3) + shift_e(3)) - u1(3)
-            inv_r = w2 / sqrt(d1*d1 + d2*d2 + d3*d3)
-            phi_j = phi_j + inv_r * l_b
-          end do
-        end do
-      end do
-      do b_idx = 1_i32, n
-        me(:, b_idx) = me(:, b_idx) + (w1 * phi_j(b_idx)) * l_a
-      end do
-
-      phi_j = 0.0_dp
-      do iz = 1_i32, n_nbr_1d
-        do iy = 1_i32, n_nbr_1d
-          do ix = 1_i32, n_nbr_1d
-            u2 = [xn(ix), xn(iy), xn(iz)]
-            w2 = wn(ix) * wn(iy) * wn(iz)
-            call lagrange_3d(order, xp, u2, l_b)
-            d1 = (u2(1) + shift_v(1)) - u1(1)
-            d2 = (u2(2) + shift_v(2)) - u1(2)
-            d3 = (u2(3) + shift_v(3)) - u1(3)
-            inv_r = w2 / sqrt(d1*d1 + d2*d2 + d3*d3)
-            phi_j = phi_j + inv_r * l_b
-          end do
-        end do
-      end do
-      do b_idx = 1_i32, n
-        mv(:, b_idx) = mv(:, b_idx) + (w1 * phi_j(b_idx)) * l_a
+    ! 2. Face (1,0,0), Edge (1,1,0), and Vertex (1,1,1) neighbor matrices via precomputed lag_w + DGEMM
+    !$omp parallel do default(none) shared(n_out_tot, u_out, gf, ge, gv) &
+    !$omp private(a_idx, b_idx, d1, d2, d3) schedule(static)
+    do b_idx = 1_i32, n_out_tot
+      do a_idx = 1_i32, n_out_tot
+        d1 = u_out(1, b_idx) - u_out(1, a_idx)
+        d2 = u_out(2, b_idx) - u_out(2, a_idx)
+        d3 = u_out(3, b_idx) - u_out(3, a_idx)
+        gf(a_idx, b_idx) = 1.0_dp / sqrt((d1 + 1.0_dp)**2 + d2*d2 + d3*d3)
+        ge(a_idx, b_idx) = 1.0_dp / sqrt((d1 + 1.0_dp)**2 + (d2 + 1.0_dp)**2 + d3*d3)
+        gv(a_idx, b_idx) = 1.0_dp / sqrt((d1 + 1.0_dp)**2 + (d2 + 1.0_dp)**2 + (d3 + 1.0_dp)**2)
       end do
     end do
-    !$omp end do
-    deallocate(l_b, phi_j, l_a)
-    !$omp end parallel
+    !$omp end parallel do
 
-    kern%m_face = mf
-    kern%m_edge = me
-    kern%m_vert = mv
+    call dgemm('N', 'N', int(n), int(n_out_tot), int(n_out_tot), 1.0_dp, &
+               lag_w, int(n), gf, int(n_out_tot), 0.0_dp, tmp_m, int(n))
+    call dgemm('N', 'T', int(n), int(n), int(n_out_tot), 1.0_dp, &
+               tmp_m, int(n), lag_w, int(n), 0.0_dp, kern%m_face, int(n))
+
+    call dgemm('N', 'N', int(n), int(n_out_tot), int(n_out_tot), 1.0_dp, &
+               lag_w, int(n), ge, int(n_out_tot), 0.0_dp, tmp_m, int(n))
+    call dgemm('N', 'T', int(n), int(n), int(n_out_tot), 1.0_dp, &
+               tmp_m, int(n), lag_w, int(n), 0.0_dp, kern%m_edge, int(n))
+
+    call dgemm('N', 'N', int(n), int(n_out_tot), int(n_out_tot), 1.0_dp, &
+               lag_w, int(n), gv, int(n_out_tot), 0.0_dp, tmp_m, int(n))
+    call dgemm('N', 'T', int(n), int(n), int(n_out_tot), 1.0_dp, &
+               tmp_m, int(n), lag_w, int(n), 0.0_dp, kern%m_vert, int(n))
 
     ! 3. Exact discrete point-pair matrices on [0,1]^3 and fused diff = cont - disc
     do b_idx = 1_i32, n
       do a_idx = 1_i32, n
+        d1 = u_p(1, a_idx) - u_p(1, b_idx)
+        d2 = u_p(2, a_idx) - u_p(2, b_idx)
+        d3 = u_p(3, a_idx) - u_p(3, b_idx)
         if (a_idx /= b_idx) then
-          d1 = u_p(1, a_idx) - u_p(1, b_idx)
-          d2 = u_p(2, a_idx) - u_p(2, b_idx)
-          d3 = u_p(3, a_idx) - u_p(3, b_idx)
           dist = sqrt(d1*d1 + d2*d2 + d3*d3)
           ds(a_idx, b_idx) = w_p(a_idx) * w_p(b_idx) / dist
         end if
-
-        d1 = u_p(1, a_idx) - (u_p(1, b_idx) + shift_f(1))
-        d2 = u_p(2, a_idx) - (u_p(2, b_idx) + shift_f(2))
-        d3 = u_p(3, a_idx) - (u_p(3, b_idx) + shift_f(3))
-        df(a_idx, b_idx) = w_p(a_idx) * w_p(b_idx) / sqrt(d1*d1 + d2*d2 + d3*d3)
-
-        d1 = u_p(1, a_idx) - (u_p(1, b_idx) + shift_e(1))
-        d2 = u_p(2, a_idx) - (u_p(2, b_idx) + shift_e(2))
-        d3 = u_p(3, a_idx) - (u_p(3, b_idx) + shift_e(3))
-        de(a_idx, b_idx) = w_p(a_idx) * w_p(b_idx) / sqrt(d1*d1 + d2*d2 + d3*d3)
-
-        d1 = u_p(1, a_idx) - (u_p(1, b_idx) + shift_v(1))
-        d2 = u_p(2, a_idx) - (u_p(2, b_idx) + shift_v(2))
-        d3 = u_p(3, a_idx) - (u_p(3, b_idx) + shift_v(3))
-        dv(a_idx, b_idx) = w_p(a_idx) * w_p(b_idx) / sqrt(d1*d1 + d2*d2 + d3*d3)
+        df(a_idx, b_idx) = w_p(a_idx) * w_p(b_idx) / sqrt((d1 - 1.0_dp)**2 + d2*d2 + d3*d3)
+        de(a_idx, b_idx) = w_p(a_idx) * w_p(b_idx) / sqrt((d1 - 1.0_dp)**2 + (d2 - 1.0_dp)**2 + d3*d3)
+        dv(a_idx, b_idx) = w_p(a_idx) * w_p(b_idx) / sqrt((d1 - 1.0_dp)**2 + (d2 - 1.0_dp)**2 + (d3 - 1.0_dp)**2)
       end do
     end do
 
@@ -386,22 +294,20 @@ contains
       end do
     end do
 
-    deallocate(xp, wp, xo, wo, xn, wn, u_out, w_out, lag_out, u_p, w_p, ms, mf, me, mv, ds, df, de, dv)
+    deallocate(xp, wp, xo, wo, u_out, w_out, lag_out, lag_w, u_p, w_p, ms, gf, ge, gv, tmp_m, ds, df, de, dv)
     kern%ready = .true.
     call err%clear()
   end subroutine nearfield_kernel_init
 
-  ! True when two octree leaves are the same cell or share a face, edge, or vertex
   pure logical function cells_are_near(ca, cb) result(is_near)
     type(octree_cell_t), intent(in) :: ca, cb
     real(dp) :: tol
-    tol = 1.0e-5_dp * max(ca%side, cb%side)
+    tol = CELL_NEAR_REL_TOL * max(ca%side, cb%side)
     is_near = (ca%xmin(1) <= cb%xmax(1) + tol .and. cb%xmin(1) <= ca%xmax(1) + tol) .and. &
               (ca%xmin(2) <= cb%xmax(2) + tol .and. cb%xmin(2) <= ca%xmax(2) + tol) .and. &
               (ca%xmin(3) <= cb%xmax(3) + tol .and. cb%xmin(3) <= ca%xmax(3) + tol)
   end function cells_are_near
 
-  ! Pack (ix, iy, iz) into a unique 60-bit key (each coordinate < 2^20)
   pure integer(i64) function pack_ijk(ix, iy, iz) result(key)
     integer(i32), intent(in) :: ix, iy, iz
     key = int(ix, i64) + ishft(int(iy, i64), 20) + ishft(int(iz, i64), 40)
@@ -413,7 +319,6 @@ contains
     integer(i32), intent(inout) :: vals(n)
     integer(i32) :: i, tv
     integer(i64) :: tk
-
     if (n <= 1_i32) return
     do i = n / 2_i32, 1_i32, -1_i32
       call sift_key(keys, vals, i, n)
@@ -431,7 +336,6 @@ contains
     integer(i32), intent(in)    :: s, e
     integer(i32) :: root, child, sw, tv
     integer(i64) :: tk
-
     root = s
     do while (2_i32 * root <= e)
       child = 2_i32 * root
@@ -451,8 +355,7 @@ contains
     integer(i32), intent(in) :: n
     integer(i64), intent(in) :: keys(n), target_key
     integer(i32) :: lo, hi, mid
-    pos = 0_i32
-    lo = 1_i32; hi = n
+    pos = 0_i32; lo = 1_i32; hi = n
     do while (lo <= hi)
       mid = (lo + hi) / 2_i32
       if (keys(mid) == target_key) then
@@ -465,8 +368,6 @@ contains
     end do
   end function find_key_i64
 
-  ! Build exact touching-cell adjacency graph in O(ncells * max_level * log(ncells)).
-  ! Separates same-level INTERIOR pairs (eligible for fused canonical kernels) from general pairs.
   subroutine nearfield_graph_build(quad, graph, err)
     type(quadrature_t),      intent(in)    :: quad
     type(nearfield_graph_t), intent(out)   :: graph
@@ -499,9 +400,7 @@ contains
 
     npts_rule = quad%rule_order * quad%rule_order * quad%rule_order
 
-    ! 1. Group cells by octree level and sort each level by packed (ix, iy, iz)
-    lvl_cnt = 0_i32
-    max_lvl = 0_i32
+    lvl_cnt = 0_i32; max_lvl = 0_i32
     do ic = 1_i32, nc
       lvl = quad%cells(ic)%level
       if (lvl < 0_i32 .or. lvl > OCTREE_MAX_LEVEL) then
@@ -539,7 +438,6 @@ contains
       end if
     end do
 
-    ! 2. Collect touching pairs via exact O(1) neighbor coordinate probes per level
     cap_int = max(32_i32, 16_i32 * nc)
     cap_gen = max(32_i32, 8_i32 * nc)
     allocate(tmp_ic(cap_int), tmp_jc(cap_int), tmp_oid(cap_int), &
@@ -549,14 +447,11 @@ contains
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate nearfield graph buffers")
       return
     end if
-    n_int    = 0_i32
-    n_gen    = 0_i32
-    n_nonint = 0_i32
+    n_int = 0_i32; n_gen = 0_i32; n_nonint = 0_i32
 
     do ic = 1_i32, nc
       lvl = quad%cells(ic)%level
-      p0  = quad%cell_offsets(ic)
-      p1  = quad%cell_offsets(ic + 1_i32) - 1_i64
+      p0  = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       is_int_i = (quad%cells(ic)%state == CELL_STATE_INTERIOR .and. &
                   int(p1 - p0 + 1_i64, i32) == npts_rule)
       if (.not. is_int_i) then
@@ -564,7 +459,6 @@ contains
         graph%nonint_cells(n_nonint) = ic
       end if
 
-      ! 2a. Same-level 27-neighbor probes (keep jc >= ic)
       lim = ishft(1_i32, lvl)
       do dz = -1_i32, 1_i32
         nz = quad%cells(ic)%iz + dz
@@ -581,8 +475,7 @@ contains
             jc = lvl_cells(lvl_off(lvl) + pos - 1_i32)
             if (jc < ic) cycle
 
-            q0 = quad%cell_offsets(jc)
-            q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
+            q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
             is_int_j = (quad%cells(jc)%state == CELL_STATE_INTERIOR .and. &
                         int(q1 - q0 + 1_i64, i32) == npts_rule)
 
@@ -594,9 +487,7 @@ contains
                 cap_int = 2_i32 * cap_int
               end if
               n_int = n_int + 1_i32
-              tmp_ic(n_int)  = ic
-              tmp_jc(n_int)  = jc
-              tmp_oid(n_int) = offset_to_oid(dx, dy, dz)
+              tmp_ic(n_int) = ic; tmp_jc(n_int) = jc; tmp_oid(n_int) = offset_to_oid(dx, dy, dz)
             else
               if (n_gen == cap_gen) then
                 call grow_i32(g_ic, cap_gen, 2_i32 * cap_gen)
@@ -604,14 +495,12 @@ contains
                 cap_gen = 2_i32 * cap_gen
               end if
               n_gen = n_gen + 1_i32
-              g_ic(n_gen) = ic
-              g_jc(n_gen) = jc
+              g_ic(n_gen) = ic; g_jc(n_gen) = jc
             end if
           end do
         end do
       end do
 
-      ! 2b. Cross-level probes from strictly finer ic -> strictly coarser lc
       do lc = 0_i32, lvl - 1_i32
         if (lvl_cnt(lc) == 0_i32) cycle
         shift = lvl - lc
@@ -634,16 +523,14 @@ contains
               jc = lvl_cells(lvl_off(lc) + pos - 1_i32)
               if (.not. cells_are_near(quad%cells(ic), quad%cells(jc))) cycle
 
-              i_lo = min(ic, jc)
-              i_hi = max(ic, jc)
+              i_lo = min(ic, jc); i_hi = max(ic, jc)
               if (n_gen == cap_gen) then
                 call grow_i32(g_ic, cap_gen, 2_i32 * cap_gen)
                 call grow_i32(g_jc, cap_gen, 2_i32 * cap_gen)
                 cap_gen = 2_i32 * cap_gen
               end if
               n_gen = n_gen + 1_i32
-              g_ic(n_gen) = i_lo
-              g_jc(n_gen) = i_hi
+              g_ic(n_gen) = i_lo; g_jc(n_gen) = i_hi
             end do
           end do
         end do
@@ -691,18 +578,15 @@ contains
     call move_alloc(tmp, arr)
   end subroutine grow_i32
 
-  ! Permute/reflect a p^3 cell value array to map any integer neighbor offset (dx,dy,dz) in {-1,0,1}^3
-  ! onto one of the 4 canonical offsets using precomputed perm_src table.
   pure real(dp) function eval_canonical_cube_pair(kern, dx, dy, dz, f_a, g_b, h) result(val)
     type(nearfield_kernel_t), intent(in) :: kern
     integer(i32), intent(in) :: dx, dy, dz
     real(dp),     intent(in) :: f_a(:), g_b(:), h
-
     integer(i32) :: n, oid, kind_id, d
     real(dp) :: fa_p(kern%npts), gb_p(kern%npts), h5
 
-    n  = kern%npts
-    h5 = (h * h) * (h * h) * h
+    n       = kern%npts
+    h5      = (h * h) * (h * h) * h
     oid     = offset_to_oid(dx, dy, dz)
     kind_id = kern%kind_of_oid(oid)
 
@@ -710,24 +594,17 @@ contains
       val = h5 * dot_product(f_a(1:n), matmul(kern%m_self, g_b(1:n)))
       return
     end if
-
     do d = 1_i32, n
       fa_p(d) = f_a(kern%perm_src(d, oid))
       gb_p(d) = g_b(kern%perm_src(d, oid))
     end do
-
     select case (kind_id)
-    case (1_i32)
-      val = h5 * dot_product(fa_p, matmul(kern%m_face, gb_p))
-    case (2_i32)
-      val = h5 * dot_product(fa_p, matmul(kern%m_edge, gb_p))
-    case default
-      val = h5 * dot_product(fa_p, matmul(kern%m_vert, gb_p))
+    case (1_i32); val = h5 * dot_product(fa_p, matmul(kern%m_face, gb_p))
+    case (2_i32); val = h5 * dot_product(fa_p, matmul(kern%m_edge, gb_p))
+    case default; val = h5 * dot_product(fa_p, matmul(kern%m_vert, gb_p))
     end select
   end function eval_canonical_cube_pair
 
-  ! Fused (continuous - discrete) near-field correction for a single density pair (f_vals, g_vals)
-  ! using the precomputed CSR graph (O(ncells) total work!). Supports optional MPI rank striding.
   subroutine eval_nearfield_diff_single(kern, graph, quad, f_vals, g_vals, slot_of_pt, &
                                         cell_active, nb, j_diff, rank_in, nprocs_in)
     type(nearfield_kernel_t), intent(in)    :: kern
@@ -752,7 +629,6 @@ contains
     allocate(j_tl(nb, nb, nt))
     j_tl = 0.0_dp
 
-    ! 1. Same-level interior touching pairs: fused m_*_diff matrices
     !$omp parallel default(none) &
     !$omp shared(kern, graph, quad, f_vals, g_vals, slot_of_pt, cell_active, j_tl, n, rank, nprocs) &
     !$omp private(tid, ip, ic, jc, oid, neg_o, kind_id, p0, p1, q0, q1, sa, sb, h, h5, d, val, &
@@ -761,8 +637,7 @@ contains
     allocate(fa_p(n), gb_p(n), fb_p(n), ga_p(n))
     !$omp do schedule(dynamic, 32)
     do ip = rank + 1_i32, graph%n_same_int, nprocs
-      ic = graph%int_ic(ip)
-      jc = graph%int_jc(ip)
+      ic = graph%int_ic(ip); jc = graph%int_jc(ip)
       if (.not. cell_active(ic) .or. .not. cell_active(jc)) cycle
 
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
@@ -770,21 +645,17 @@ contains
       sa = slot_of_pt(p0); sb = slot_of_pt(q0)
       if (sa <= 0_i32 .or. sb <= 0_i32) cycle
 
-      h  = quad%cells(ic)%side
-      h5 = (h * h) * (h * h) * h
-      oid     = graph%int_oid(ip)
-      kind_id = kern%kind_of_oid(oid)
+      h  = quad%cells(ic)%side; h5 = (h * h) * (h * h) * h
+      oid = graph%int_oid(ip); kind_id = kern%kind_of_oid(oid)
 
       if (kind_id == 0_i32) then
         val = h5 * dot_product(f_vals(p0:p1), matmul(kern%m_self_diff, g_vals(q0:q1)))
         j_tl(sa, sb, tid) = j_tl(sa, sb, tid) + val
       else
+        neg_o = kern%neg_oid(oid)
         do d = 1_i32, n
           fa_p(d) = f_vals(p0 + int(kern%perm_src(d, oid) - 1_i32, i64))
           gb_p(d) = g_vals(q0 + int(kern%perm_src(d, oid) - 1_i32, i64))
-        end do
-        neg_o = kern%neg_oid(oid)
-        do d = 1_i32, n
           fb_p(d) = f_vals(q0 + int(kern%perm_src(d, neg_o) - 1_i32, i64))
           ga_p(d) = g_vals(p0 + int(kern%perm_src(d, neg_o) - 1_i32, i64))
         end do
@@ -805,8 +676,6 @@ contains
     deallocate(fa_p, gb_p, fb_p, ga_p)
     !$omp end parallel
 
-    ! 2. Non-interior cells: all off-diagonal/cross-cell discrete sums cancel identically,
-    !    leaving ONLY the O(npts) continuous self-subcube diagonal!
     !$omp parallel default(none) &
     !$omp shared(graph, quad, f_vals, g_vals, slot_of_pt, cell_active, j_tl, rank, nprocs) &
     !$omp private(tid, ip, ic, p0, p1, i, sa, wi)
@@ -834,8 +703,7 @@ contains
   end subroutine eval_nearfield_diff_single
 
   ! Batched fused (continuous - discrete) near-field correction for K symmetric pair densities:
-  !   out_mat(A, B) += sum_{k=1}^{K} pair_w(k) * (J_near_cont(p_k, p_k) - J_near_disc(p_k, p_k))
-  ! Contracts active pairs per touching cell pair simultaneously via BLAS DGEMM!
+  ! Exploits symmetry I(ic, jc; p_k, p_k) == I(jc, ic; p_k, p_k) to halve DGEMM work!
   subroutine eval_nearfield_diff_batch(kern, graph, quad, n_pairs, pair_vals, pair_w, &
                                        cell_active_mask, slot_of_pt, nb, out_mat)
     type(nearfield_kernel_t), intent(in)    :: kern
@@ -847,9 +715,9 @@ contains
     integer(i32),             intent(in)    :: slot_of_pt(:)
     real(dp),                 intent(inout) :: out_mat(nb, nb)
 
-    integer(i32) :: nt, tid, ip, ic, jc, oid, neg_o, kind_id, sa, sb, n, d, k, k_act
+    integer(i32) :: nt, tid, ip, ic, jc, oid, kind_id, sa, sb, n, d, k, k_act
     integer(i64) :: p0, p1, q0, q1, i
-    real(dp) :: h, h5, acc, acc_t, wi, term
+    real(dp) :: h, h5, acc, wi, term
     real(dp), allocatable :: j_tl(:,:,:), f_mat(:,:), g_mat(:,:), h_mat(:,:), w_act(:)
     integer(i32), allocatable :: k_list(:)
 
@@ -859,18 +727,16 @@ contains
     allocate(j_tl(nb, nb, nt))
     j_tl = 0.0_dp
 
-    ! 1. Same-level interior touching pairs with batched DGEMM over active pairs
     !$omp parallel default(none) &
     !$omp shared(kern, graph, quad, n_pairs, pair_vals, pair_w, cell_active_mask, slot_of_pt, j_tl, n) &
-    !$omp private(tid, ip, ic, jc, oid, neg_o, kind_id, p0, p1, q0, q1, sa, sb, h, h5, d, k, k_act, &
-    !$omp         acc, acc_t, f_mat, g_mat, h_mat, w_act, k_list)
+    !$omp private(tid, ip, ic, jc, oid, kind_id, p0, p1, q0, q1, sa, sb, h, h5, d, k, k_act, &
+    !$omp         acc, f_mat, g_mat, h_mat, w_act, k_list)
     tid = omp_thread_num_safe() + 1_i32
     allocate(f_mat(n, n_pairs), g_mat(n, n_pairs), h_mat(n, n_pairs), w_act(n_pairs), k_list(n_pairs))
 
     !$omp do schedule(dynamic, 32)
     do ip = 1_i32, graph%n_same_int
-      ic = graph%int_ic(ip)
-      jc = graph%int_jc(ip)
+      ic = graph%int_ic(ip); jc = graph%int_jc(ip)
       k_act = 0_i32
       do k = 1_i32, n_pairs
         if (cell_active_mask(ic, k) .and. cell_active_mask(jc, k)) then
@@ -886,10 +752,8 @@ contains
       sa = slot_of_pt(p0); sb = slot_of_pt(q0)
       if (sa <= 0_i32 .or. sb <= 0_i32) cycle
 
-      h  = quad%cells(ic)%side
-      h5 = (h * h) * (h * h) * h
-      oid     = graph%int_oid(ip)
-      kind_id = kern%kind_of_oid(oid)
+      h  = quad%cells(ic)%side; h5 = (h * h) * (h * h) * h
+      oid = graph%int_oid(ip); kind_id = kern%kind_of_oid(oid)
 
       if (kind_id == 0_i32) then
         do k = 1_i32, k_act
@@ -903,7 +767,6 @@ contains
         end do
         j_tl(sa, sb, tid) = j_tl(sa, sb, tid) + h5 * acc
       else
-        ! Forward (ic, jc)
         do k = 1_i32, k_act
           do d = 1_i32, n
             f_mat(d, k) = pair_vals(p0 + int(kern%perm_src(d, oid) - 1_i32, i64), k_list(k))
@@ -925,40 +788,14 @@ contains
         do k = 1_i32, k_act
           acc = acc + w_act(k) * dot_product(f_mat(1:n, k), h_mat(1:n, k))
         end do
-
-        ! Symmetric transpose pair (jc, ic) for symmetric f == g
-        neg_o = kern%neg_oid(oid)
-        do k = 1_i32, k_act
-          do d = 1_i32, n
-            f_mat(d, k) = pair_vals(q0 + int(kern%perm_src(d, neg_o) - 1_i32, i64), k_list(k))
-            g_mat(d, k) = pair_vals(p0 + int(kern%perm_src(d, neg_o) - 1_i32, i64), k_list(k))
-          end do
-        end do
-        select case (kind_id)
-        case (1_i32)
-          call dgemm('N', 'N', int(n), int(k_act), int(n), 1.0_dp, &
-                     kern%m_face_diff, int(n), g_mat, int(n), 0.0_dp, h_mat, int(n))
-        case (2_i32)
-          call dgemm('N', 'N', int(n), int(k_act), int(n), 1.0_dp, &
-                     kern%m_edge_diff, int(n), g_mat, int(n), 0.0_dp, h_mat, int(n))
-        case default
-          call dgemm('N', 'N', int(n), int(k_act), int(n), 1.0_dp, &
-                     kern%m_vert_diff, int(n), g_mat, int(n), 0.0_dp, h_mat, int(n))
-        end select
-        acc_t = 0.0_dp
-        do k = 1_i32, k_act
-          acc_t = acc_t + w_act(k) * dot_product(f_mat(1:n, k), h_mat(1:n, k))
-        end do
-
         j_tl(sa, sb, tid) = j_tl(sa, sb, tid) + h5 * acc
-        j_tl(sb, sa, tid) = j_tl(sb, sa, tid) + h5 * acc_t
+        j_tl(sb, sa, tid) = j_tl(sb, sa, tid) + h5 * acc
       end if
     end do
     !$omp end do
     deallocate(f_mat, g_mat, h_mat, w_act, k_list)
     !$omp end parallel
 
-    ! 2. Non-interior self-subcube diagonal (only surviving diff term on boundary/mixed cells)
     !$omp parallel default(none) &
     !$omp shared(graph, quad, n_pairs, pair_vals, pair_w, cell_active_mask, slot_of_pt, j_tl) &
     !$omp private(tid, ip, ic, p0, p1, i, sa, wi, k, term)
@@ -990,8 +827,45 @@ contains
     deallocate(j_tl)
   end subroutine eval_nearfield_diff_batch
 
-  ! Evaluate continuous near-field Coulomb contribution for cell pair (ic, jc) with ic <= jc
-  ! Accumulates into symmetric raw ordered matrix j_mat(nb, nb).
+  subroutine eval_discrete_pair_impl(quad, ic, jc, f_vals, g_vals, slot_of_pt, add_self_diag, j_mat)
+    type(quadrature_t), intent(in) :: quad
+    integer(i32),       intent(in) :: ic, jc
+    real(dp),           intent(in) :: f_vals(:), g_vals(:)
+    integer(i32),       intent(in) :: slot_of_pt(:)
+    logical,            intent(in) :: add_self_diag
+    real(dp),           intent(inout) :: j_mat(:,:)
+
+    integer(i64) :: p0, p1, q0, q1, i, j, j_start
+    integer(i32) :: sa, sb
+    real(dp) :: dx, dy, dz, r, wi, wj
+
+    p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
+    q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
+
+    do i = p0, p1
+      sa = slot_of_pt(i)
+      if (sa <= 0_i32) cycle
+      wi = quad%w(i)
+      if (ic == jc .and. add_self_diag) then
+        j_mat(sa, sa) = j_mat(sa, sa) + &
+          UNIT_CUBE_COULOMB_CONST * (wi**(5.0_dp / 3.0_dp)) * f_vals(i) * g_vals(i)
+      end if
+      j_start = merge(i + 1_i64, q0, ic == jc)
+      do j = j_start, q1
+        sb = slot_of_pt(j)
+        if (sb <= 0_i32) cycle
+        dx = quad%x(1, i) - quad%x(1, j)
+        dy = quad%x(2, i) - quad%x(2, j)
+        dz = quad%x(3, i) - quad%x(3, j)
+        r  = sqrt(dx*dx + dy*dy + dz*dz)
+        if (r <= DIST_ZERO_TOL) cycle
+        wj = quad%w(j)
+        j_mat(sa, sb) = j_mat(sa, sb) + (wi * f_vals(i)) * (wj * g_vals(j)) / r
+        j_mat(sb, sa) = j_mat(sb, sa) + (wj * f_vals(j)) * (wi * g_vals(i)) / r
+      end do
+    end do
+  end subroutine eval_discrete_pair_impl
+
   subroutine eval_nearfield_pair(kern, quad, ic, jc, f_vals, g_vals, slot_of_pt, j_mat)
     type(nearfield_kernel_t), intent(in) :: kern
     type(quadrature_t),       intent(in) :: quad
@@ -1000,14 +874,12 @@ contains
     integer(i32),             intent(in) :: slot_of_pt(:)
     real(dp),                 intent(inout) :: j_mat(:,:)
 
-    integer(i64) :: p0, p1, q0, q1, i, j
+    integer(i64) :: p0, p1, q0, q1
     integer(i32) :: sa, sb, dx, dy, dz
-    real(dp) :: val, dx_r, dy_r, dz_r, r, wi, wj, term
+    real(dp) :: val
 
-    p0 = quad%cell_offsets(ic)
-    p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
-    q0 = quad%cell_offsets(jc)
-    q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
+    p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
+    q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
 
     if (kern%ready .and. &
         quad%cells(ic)%state == CELL_STATE_INTERIOR .and. &
@@ -1015,124 +887,31 @@ contains
         quad%cells(ic)%level == quad%cells(jc)%level .and. &
         int(p1 - p0 + 1_i64, i32) == kern%npts .and. &
         int(q1 - q0 + 1_i64, i32) == kern%npts) then
-
-      sa = slot_of_pt(p0)
-      sb = slot_of_pt(q0)
+      sa = slot_of_pt(p0); sb = slot_of_pt(q0)
       if (sa <= 0_i32 .or. sb <= 0_i32) return
-
       dx = quad%cells(jc)%ix - quad%cells(ic)%ix
       dy = quad%cells(jc)%iy - quad%cells(ic)%iy
       dz = quad%cells(jc)%iz - quad%cells(ic)%iz
-
       if (abs(dx) <= 1_i32 .and. abs(dy) <= 1_i32 .and. abs(dz) <= 1_i32) then
         val = eval_canonical_cube_pair(kern, dx, dy, dz, f_vals(p0:p1), g_vals(q0:q1), quad%cells(ic)%side)
-        if (ic == jc) then
-          j_mat(sa, sb) = j_mat(sa, sb) + val
-        else
-          j_mat(sa, sb) = j_mat(sa, sb) + val
+        j_mat(sa, sb) = j_mat(sa, sb) + val
+        if (ic /= jc) then
           val = eval_canonical_cube_pair(kern, -dx, -dy, -dz, f_vals(q0:q1), g_vals(p0:p1), quad%cells(ic)%side)
           j_mat(sb, sa) = j_mat(sb, sa) + val
         end if
         return
       end if
     end if
-
-    if (ic == jc) then
-      do i = p0, p1
-        sa = slot_of_pt(i)
-        if (sa <= 0_i32) cycle
-        wi = quad%w(i)
-        j_mat(sa, sa) = j_mat(sa, sa) + UNIT_CUBE_COULOMB_CONST * (wi**(5.0_dp / 3.0_dp)) * f_vals(i) * g_vals(i)
-        do j = i + 1_i64, p1
-          sb = slot_of_pt(j)
-          if (sb <= 0_i32) cycle
-          dx_r = quad%x(1, i) - quad%x(1, j)
-          dy_r = quad%x(2, i) - quad%x(2, j)
-          dz_r = quad%x(3, i) - quad%x(3, j)
-          r = sqrt(dx_r*dx_r + dy_r*dy_r + dz_r*dz_r)
-          if (r <= 1.0e-15_dp) cycle
-          wj = quad%w(j)
-          j_mat(sa, sb) = j_mat(sa, sb) + (wi * f_vals(i)) * (wj * g_vals(j)) / r
-          j_mat(sb, sa) = j_mat(sb, sa) + (wj * f_vals(j)) * (wi * g_vals(i)) / r
-        end do
-      end do
-    else
-      do i = p0, p1
-        sa = slot_of_pt(i)
-        if (sa <= 0_i32) cycle
-        wi = quad%w(i)
-        do j = q0, q1
-          sb = slot_of_pt(j)
-          if (sb <= 0_i32) cycle
-          dx_r = quad%x(1, i) - quad%x(1, j)
-          dy_r = quad%x(2, i) - quad%x(2, j)
-          dz_r = quad%x(3, i) - quad%x(3, j)
-          r = sqrt(dx_r*dx_r + dy_r*dy_r + dz_r*dz_r)
-          if (r <= 1.0e-15_dp) cycle
-          wj = quad%w(j)
-          term = (wi * f_vals(i)) * (wj * g_vals(j)) / r
-          j_mat(sa, sb) = j_mat(sa, sb) + term
-          term = (wj * f_vals(j)) * (wi * g_vals(i)) / r
-          j_mat(sb, sa) = j_mat(sb, sa) + term
-        end do
-      end do
-    end if
+    call eval_discrete_pair_impl(quad, ic, jc, f_vals, g_vals, slot_of_pt, .true., j_mat)
   end subroutine eval_nearfield_pair
 
-  ! Exact discrete point-pair sum (omitting i == j) on a near-field pair (ic, jc) with ic <= jc.
   subroutine eval_nearfield_discrete_pair(quad, ic, jc, f_vals, g_vals, slot_of_pt, j_disc)
     type(quadrature_t), intent(in) :: quad
     integer(i32),       intent(in) :: ic, jc
     real(dp),           intent(in) :: f_vals(:), g_vals(:)
     integer(i32),       intent(in) :: slot_of_pt(:)
     real(dp),           intent(inout) :: j_disc(:,:)
-
-    integer(i64) :: p0, p1, q0, q1, i, j
-    integer(i32) :: sa, sb
-    real(dp) :: dx, dy, dz, r, wi, wj
-
-    p0 = quad%cell_offsets(ic)
-    p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
-    q0 = quad%cell_offsets(jc)
-    q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
-
-    if (ic == jc) then
-      do i = p0, p1
-        sa = slot_of_pt(i)
-        if (sa <= 0_i32) cycle
-        wi = quad%w(i)
-        do j = i + 1_i64, p1
-          sb = slot_of_pt(j)
-          if (sb <= 0_i32) cycle
-          dx = quad%x(1, i) - quad%x(1, j)
-          dy = quad%x(2, i) - quad%x(2, j)
-          dz = quad%x(3, i) - quad%x(3, j)
-          r = sqrt(dx*dx + dy*dy + dz*dz)
-          if (r <= 1.0e-15_dp) cycle
-          wj = quad%w(j)
-          j_disc(sa, sb) = j_disc(sa, sb) + (wi * f_vals(i)) * (wj * g_vals(j)) / r
-          j_disc(sb, sa) = j_disc(sb, sa) + (wj * f_vals(j)) * (wi * g_vals(i)) / r
-        end do
-      end do
-    else
-      do i = p0, p1
-        sa = slot_of_pt(i)
-        if (sa <= 0_i32) cycle
-        wi = quad%w(i)
-        do j = q0, q1
-          sb = slot_of_pt(j)
-          if (sb <= 0_i32) cycle
-          dx = quad%x(1, i) - quad%x(1, j)
-          dy = quad%x(2, i) - quad%x(2, j)
-          dz = quad%x(3, i) - quad%x(3, j)
-          r = sqrt(dx*dx + dy*dy + dz*dz)
-          if (r <= 1.0e-15_dp) cycle
-          wj = quad%w(j)
-          j_disc(sa, sb) = j_disc(sa, sb) + (wi * f_vals(i)) * (wj * g_vals(j)) / r
-          j_disc(sb, sa) = j_disc(sb, sa) + (wj * f_vals(j)) * (wi * g_vals(i)) / r
-        end do
-      end do
-    end if
+    call eval_discrete_pair_impl(quad, ic, jc, f_vals, g_vals, slot_of_pt, .false., j_disc)
   end subroutine eval_nearfield_discrete_pair
 
 end module librsbint_nearfield

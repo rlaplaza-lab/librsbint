@@ -1,6 +1,6 @@
 module librsbint_mpi_context
-  use librsbint_kinds, only: dp, i32, i64
-  use librsbint_errors, only: error_t, LIBRSBINT_OK, LIBRSBINT_ERR_INTERNAL
+  use librsbint_kinds,  only: dp, i32, i64
+  use librsbint_errors, only: error_t, LIBRSBINT_ERR_ALLOC, LIBRSBINT_ERR_INTERNAL
 #ifdef HAVE_MPI
   use mpi
 #endif
@@ -15,9 +15,9 @@ module librsbint_mpi_context
     integer(i32) :: nprocs        = 1_i32
   end type mpi_context_t
 
-  public :: mpi_ctx_init, mpi_ctx_finalize, mpi_ctx_barrier
+  public :: mpi_ctx_init, mpi_ctx_finalize
   public :: mpi_allreduce_sum_scalar_dp, mpi_allreduce_sum_1d_dp, mpi_allreduce_sum_2d_dp
-  public :: mpi_allreduce_sum_scalar_i64
+  public :: mpi_allreduce_max_i32
 
 contains
 
@@ -47,9 +47,13 @@ contains
 
     ctx%comm = int(MPI_COMM_WORLD, i32)
     call MPI_Comm_rank(MPI_COMM_WORLD, r, ierr)
+    if (ierr /= MPI_SUCCESS) then
+      call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Comm_rank failed")
+      return
+    end if
     call MPI_Comm_size(MPI_COMM_WORLD, np, ierr)
     if (ierr /= MPI_SUCCESS) then
-      call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Comm_rank/size failed")
+      call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Comm_size failed")
       return
     end if
     ctx%rank   = int(r, i32)
@@ -72,6 +76,10 @@ contains
     integer :: ierr
     if (ctx%enabled .and. ctx%owns_mpi_init) then
       call MPI_Finalized(is_fin, ierr)
+      if (ierr /= MPI_SUCCESS) then
+        call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Finalized failed")
+        return
+      end if
       if (.not. is_fin) then
         call MPI_Finalize(ierr)
         if (ierr /= MPI_SUCCESS) then
@@ -88,21 +96,29 @@ contains
     call err%clear()
   end subroutine mpi_ctx_finalize
 
-  subroutine mpi_ctx_barrier(ctx, err)
+  subroutine mpi_allreduce_max_i32(ctx, local_val, global_val, err)
     type(mpi_context_t), intent(in) :: ctx
+    integer(i32), intent(in)  :: local_val
+    integer(i32), intent(out) :: global_val
     type(error_t), intent(inout) :: err
 #ifdef HAVE_MPI
-    integer :: ierr
+    integer :: ierr, lv, gv
     if (ctx%enabled .and. ctx%nprocs > 1_i32) then
-      call MPI_Barrier(int(ctx%comm), ierr)
+      lv = int(local_val)
+      call MPI_Allreduce(lv, gv, 1, MPI_INTEGER, MPI_MAX, int(ctx%comm), ierr)
       if (ierr /= MPI_SUCCESS) then
-        call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Barrier failed")
+        call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Allreduce(max i32) failed")
         return
       end if
+      global_val = int(gv, i32)
+    else
+      global_val = local_val
     end if
+#else
+    global_val = local_val
 #endif
     call err%clear()
-  end subroutine mpi_ctx_barrier
+  end subroutine mpi_allreduce_max_i32
 
   subroutine mpi_allreduce_sum_scalar_dp(ctx, local_val, global_val, err)
     type(mpi_context_t), intent(in) :: ctx
@@ -126,41 +142,23 @@ contains
     call err%clear()
   end subroutine mpi_allreduce_sum_scalar_dp
 
-  subroutine mpi_allreduce_sum_scalar_i64(ctx, local_val, global_val, err)
-    type(mpi_context_t), intent(in) :: ctx
-    integer(i64), intent(in)  :: local_val
-    integer(i64), intent(out) :: global_val
-    type(error_t), intent(inout) :: err
-#ifdef HAVE_MPI
-    integer :: ierr
-    if (ctx%enabled .and. ctx%nprocs > 1_i32) then
-      call MPI_Allreduce(local_val, global_val, 1, MPI_INTEGER8, MPI_SUM, int(ctx%comm), ierr)
-      if (ierr /= MPI_SUCCESS) then
-        call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Allreduce(scalar i64) failed")
-        return
-      end if
-    else
-      global_val = local_val
-    end if
-#else
-    global_val = local_val
-#endif
-    call err%clear()
-  end subroutine mpi_allreduce_sum_scalar_i64
-
   subroutine mpi_allreduce_sum_1d_dp(ctx, buf, err)
     type(mpi_context_t), intent(in) :: ctx
     real(dp), intent(inout) :: buf(:)
     type(error_t), intent(inout) :: err
 #ifdef HAVE_MPI
-    integer :: ierr, nchunk
+    integer :: ierr, nchunk, istat
     integer(i64) :: n, offset, chunk_end
     integer(i64), parameter :: MAX_CHUNK = 16777216_i64 ! 128 MB chunk guard
     real(dp), allocatable :: recv_chunk(:)
 
     n = size(buf, kind=i64)
     if (ctx%enabled .and. ctx%nprocs > 1_i32 .and. n > 0_i64) then
-      allocate(recv_chunk(min(n, MAX_CHUNK)))
+      allocate(recv_chunk(min(n, MAX_CHUNK)), stat=istat)
+      if (istat /= 0) then
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate MPI allreduce receive buffer")
+        return
+      end if
       offset = 1_i64
       do while (offset <= n)
         chunk_end = min(n, offset + MAX_CHUNK - 1_i64)
@@ -183,24 +181,54 @@ contains
 
   subroutine mpi_allreduce_sum_2d_dp(ctx, mat, err)
     type(mpi_context_t), intent(in) :: ctx
-    real(dp), intent(inout), target :: mat(:,:)
+    real(dp), intent(inout) :: mat(:,:)
     type(error_t), intent(inout) :: err
 #ifdef HAVE_MPI
-    integer :: ierr
-    integer(i64) :: n
+    integer :: ierr, istat
+    integer(i64) :: n, nrows, ncols, j, cols_per_chunk, j1
+    integer(i64), parameter :: MAX_CHUNK = 16777216_i64
     real(dp), allocatable :: recv(:,:)
 
     n = size(mat, kind=i64)
     if (ctx%enabled .and. ctx%nprocs > 1_i32 .and. n > 0_i64) then
-      allocate(recv(size(mat, 1), size(mat, 2)))
-      call MPI_Allreduce(mat, recv, int(n), MPI_DOUBLE_PRECISION, MPI_SUM, int(ctx%comm), ierr)
-      if (ierr /= MPI_SUCCESS) then
+      nrows = size(mat, 1, kind=i64)
+      ncols = size(mat, 2, kind=i64)
+      if (n <= MAX_CHUNK) then
+        allocate(recv(nrows, ncols), stat=istat)
+        if (istat /= 0) then
+          call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate MPI allreduce 2D buffer")
+          return
+        end if
+        call MPI_Allreduce(mat, recv, int(n), MPI_DOUBLE_PRECISION, MPI_SUM, int(ctx%comm), ierr)
+        if (ierr /= MPI_SUCCESS) then
+          deallocate(recv)
+          call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Allreduce(2d dp) failed")
+          return
+        end if
+        mat = recv
         deallocate(recv)
-        call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Allreduce(2d dp) failed")
-        return
+      else
+        cols_per_chunk = max(1_i64, MAX_CHUNK / max(1_i64, nrows))
+        j = 1_i64
+        do while (j <= ncols)
+          j1 = min(ncols, j + cols_per_chunk - 1_i64)
+          allocate(recv(nrows, j1 - j + 1_i64), stat=istat)
+          if (istat /= 0) then
+            call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate MPI allreduce 2D chunk")
+            return
+          end if
+          call MPI_Allreduce(mat(:, j:j1), recv, int(nrows * (j1 - j + 1_i64)), &
+                             MPI_DOUBLE_PRECISION, MPI_SUM, int(ctx%comm), ierr)
+          if (ierr /= MPI_SUCCESS) then
+            deallocate(recv)
+            call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Allreduce(2d dp chunk) failed")
+            return
+          end if
+          mat(:, j:j1) = recv
+          deallocate(recv)
+          j = j1 + 1_i64
+        end do
       end if
-      mat = recv
-      deallocate(recv)
     end if
 #endif
     call err%clear()
