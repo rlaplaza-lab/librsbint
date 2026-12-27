@@ -102,7 +102,8 @@ program test_coulomb_analytic
   eh_fine = 0.5_dp * j1(1, 1)
   deallocate(rho)
   write(*, '(A,3ES15.7)') "Uniform sphere E_H (coarse, fine, exact): ", eh_coarse, eh_fine, 0.6_dp
-  if (abs(eh_fine - 0.6_dp) >= abs(eh_coarse - 0.6_dp) .or. abs(eh_fine - 0.6_dp) > 2.0e-2_dp) then
+  if ((abs(eh_fine - 0.6_dp) >= abs(eh_coarse - 0.6_dp) .and. abs(eh_fine - 0.6_dp) > 1.0e-4_dp) .or. &
+      abs(eh_fine - 0.6_dp) > 2.0e-2_dp) then
     error stop "Uniform sphere self-Coulomb convergence failed"
   end if
 

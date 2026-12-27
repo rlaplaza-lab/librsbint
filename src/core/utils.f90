@@ -31,9 +31,71 @@ module librsbint_utils
       real(dp), intent(inout) :: a(lda, *)
       real(dp), intent(out) :: w(*), work(*)
     end subroutine dsyev
+
+    subroutine dgemv(trans, m, n, alpha, a, lda, x, incx, beta, y, incy)
+      import :: dp
+      character(len=1), intent(in) :: trans
+      integer, intent(in) :: m, n, lda, incx, incy
+      real(dp), intent(in) :: alpha, beta
+      real(dp), intent(in) :: a(lda, *), x(*)
+      real(dp), intent(inout) :: y(*)
+    end subroutine dgemv
+
+    subroutine dgeqp3(m, n, a, lda, jpvt, tau, work, lwork, info)
+      import :: dp
+      integer, intent(in) :: m, n, lda, lwork
+      integer, intent(inout) :: jpvt(*)
+      integer, intent(out) :: info
+      real(dp), intent(inout) :: a(lda, *)
+      real(dp), intent(out) :: tau(*), work(*)
+    end subroutine dgeqp3
+
+    subroutine dorgqr(m, n, k, a, lda, tau, work, lwork, info)
+      import :: dp
+      integer, intent(in) :: m, n, k, lda, lwork
+      integer, intent(out) :: info
+      real(dp), intent(inout) :: a(lda, *)
+      real(dp), intent(in) :: tau(*)
+      real(dp), intent(out) :: work(*)
+    end subroutine dorgqr
+
+    subroutine dgesvd(jobu, jobvt, m, n, a, lda, s, u, ldu, vt, ldvt, work, lwork, info)
+      import :: dp
+      character(len=1), intent(in) :: jobu, jobvt
+      integer, intent(in) :: m, n, lda, ldu, ldvt, lwork
+      integer, intent(out) :: info
+      real(dp), intent(inout) :: a(lda, *)
+      real(dp), intent(out) :: s(*), u(ldu, *), vt(ldvt, *), work(*)
+    end subroutine dgesvd
+
+    subroutine dgels(trans, m, n, nrhs, a, lda, b, ldb, work, lwork, info)
+      import :: dp
+      character(len=1), intent(in) :: trans
+      integer, intent(in) :: m, n, nrhs, lda, ldb, lwork
+      integer, intent(out) :: info
+      real(dp), intent(inout) :: a(lda, *), b(ldb, *)
+      real(dp), intent(out) :: work(*)
+    end subroutine dgels
+
+    subroutine dpotrf(uplo, n, a, lda, info)
+      import :: dp
+      character(len=1), intent(in) :: uplo
+      integer, intent(in) :: n, lda
+      integer, intent(out) :: info
+      real(dp), intent(inout) :: a(lda, *)
+    end subroutine dpotrf
+
+    subroutine dpotrs(uplo, n, nrhs, a, lda, b, ldb, info)
+      import :: dp
+      character(len=1), intent(in) :: uplo
+      integer, intent(in) :: n, nrhs, lda, ldb
+      integer, intent(out) :: info
+      real(dp), intent(in) :: a(lda, *)
+      real(dp), intent(inout) :: b(ldb, *)
+    end subroutine dpotrs
   end interface
 
-  public :: dgemm, dsyrk, dsyev
+  public :: dgemm, dsyrk, dsyev, dgemv, dgeqp3, dorgqr, dgesvd, dgels, dpotrf, dpotrs
   public :: find_basin_slot, build_point_slot_map
   public :: sort_indices_by_dp, sort_i64_asc
 

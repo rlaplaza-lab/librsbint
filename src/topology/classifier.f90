@@ -7,6 +7,7 @@ module librsbint_classifier
                                      PART_KIND_GRADIENT_FIELD, PART_KIND_IMPLICIT, PART_KIND_BOOLEAN, &
                                      BOOL_INTERSECTION, BOOL_UNION, BOOL_DIFFERENCE, &
                                      BOOL_COMMON_REFINEMENT, implicit_signed_distance
+  use librsbint_cell,          only: octree_lookup_t
   use librsbint_gradient_flow, only: trace_gradient_ascent_batch
   implicit none
   private
@@ -35,13 +36,14 @@ contains
   end subroutine classify_point
 
   ! Single-thread vectorized point-batch classifier (safe to call from inside OpenMP cell loops).
-  recursive subroutine classify_points_cell_batch(part, pts, basin_ids, confidences, statuses, err)
-    type(partition_t), intent(in)  :: part
-    real(dp),          intent(in)  :: pts(:,:)
-    integer(i64),      intent(out) :: basin_ids(:)
-    real(dp),          intent(out) :: confidences(:)
-    integer(i32),      intent(out) :: statuses(:)
-    type(error_t),     intent(inout) :: err
+  recursive subroutine classify_points_cell_batch(part, pts, basin_ids, confidences, statuses, err, lut)
+    type(partition_t),     intent(in)    :: part
+    real(dp),              intent(in)    :: pts(:,:)
+    integer(i64),          intent(out)   :: basin_ids(:)
+    real(dp),              intent(out)   :: confidences(:)
+    integer(i32),          intent(out)   :: statuses(:)
+    type(error_t),         intent(inout) :: err
+    type(octree_lookup_t), intent(in), optional :: lut
 
     integer(i32) :: npts, q
     real(dp) :: sdf
@@ -70,7 +72,7 @@ contains
       call err%clear()
 
     case (PART_KIND_QTAIM, PART_KIND_ELF, PART_KIND_GRADIENT_FIELD)
-      call trace_gradient_ascent_batch(part, pts, npts, basin_ids, confidences, statuses, err)
+      call trace_gradient_ascent_batch(part, pts, npts, basin_ids, confidences, statuses, err, lut=lut)
 
     case (PART_KIND_BOOLEAN)
       if (.not. associated(part%parent1) .or. .not. associated(part%parent2)) then
@@ -130,35 +132,43 @@ contains
     end select
   end subroutine classify_points_cell_batch
 
-  subroutine classify_points_batch(part, pts, basin_ids, confidences, statuses, err)
-    type(partition_t), intent(in)  :: part
-    real(dp),          intent(in)  :: pts(:,:)
-    integer(i64),      intent(out) :: basin_ids(:)
-    real(dp),          intent(out) :: confidences(:)
-    integer(i32),      intent(out) :: statuses(:)
-    type(error_t),     intent(inout) :: err
+  subroutine classify_points_batch(part, pts, basin_ids, confidences, statuses, err, lut)
+    type(partition_t),     intent(in)    :: part
+    real(dp),              intent(in)    :: pts(:,:)
+    integer(i64),          intent(out)   :: basin_ids(:)
+    real(dp),              intent(out)   :: confidences(:)
+    integer(i32),          intent(out)   :: statuses(:)
+    type(error_t),         intent(inout) :: err
+    type(octree_lookup_t), intent(in), optional :: lut
 
     integer(i32), parameter :: CHUNK = 32_i32
     integer(i32) :: npts, nchunks, ic, q0, q1
     type(error_t) :: local_err
-    logical :: any_err
+    logical :: any_err, has_lut
 
     npts = size(pts, 2, kind=i32)
     any_err = .false.
+    has_lut = present(lut)
     call err%clear()
     if (npts <= 0_i32) return
 
     nchunks = (npts + CHUNK - 1_i32) / CHUNK
 
-    !$omp parallel default(none) shared(part, pts, basin_ids, confidences, statuses, npts, nchunks, any_err) &
+    !$omp parallel default(none) &
+    !$omp shared(part, pts, basin_ids, confidences, statuses, npts, nchunks, any_err, lut, has_lut) &
     !$omp private(ic, q0, q1, local_err)
     call local_err%clear()
     !$omp do schedule(dynamic, 1)
     do ic = 1_i32, nchunks
       q0 = (ic - 1_i32) * CHUNK + 1_i32
       q1 = min(npts, q0 + CHUNK - 1_i32)
-      call classify_points_cell_batch(part, pts(:, q0:q1), basin_ids(q0:q1), &
-                                      confidences(q0:q1), statuses(q0:q1), local_err)
+      if (has_lut) then
+        call classify_points_cell_batch(part, pts(:, q0:q1), basin_ids(q0:q1), &
+                                        confidences(q0:q1), statuses(q0:q1), local_err, lut=lut)
+      else
+        call classify_points_cell_batch(part, pts(:, q0:q1), basin_ids(q0:q1), &
+                                        confidences(q0:q1), statuses(q0:q1), local_err)
+      end if
       if (.not. local_err%is_ok()) then
         !$omp atomic write
         any_err = .true.

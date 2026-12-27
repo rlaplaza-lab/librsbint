@@ -4,7 +4,8 @@ module librsbint_field_api
   use librsbint_basis,   only: gaussian_basis_t
   use librsbint_orbitals,only: electronic_state_t
   use librsbint_density, only: eval_density_batch
-  use librsbint_elf,     only: eval_elf_batch, ELF_DEFAULT_RHO_MIN, ELF_DEFAULT_REG_EPS
+  use librsbint_elf,     only: eval_elf_batch, eval_elf_flow_batch, &
+                               ELF_DEFAULT_RHO_MIN, ELF_DEFAULT_REG_EPS
   implicit none
   private
 
@@ -17,9 +18,12 @@ module librsbint_field_api
   integer(i32), parameter, public :: FIELD_ELF              = 6_i32
   integer(i32), parameter, public :: FIELD_ANALYTIC_GAUSS   = 7_i32  ! sum_k w_k exp(-a_k |r - c_k|^2)
   integer(i32), parameter, public :: FIELD_NEG_LAP_RHO      = 8_i32  ! -lap(rho): Bader VSCC maxima
+  integer(i32), parameter, public :: FIELD_ENERGY_PROXY     = 9_i32  ! rho + 0.25*tau for energy-aware grids
 
-  real(dp), parameter :: FD_GRAD_STEP = 1.0e-4_dp
   real(dp), parameter :: FD_HESS_STEP = 5.0e-4_dp
+  real(dp), parameter :: LOG_RHO_FLOOR = 1.0e-30_dp
+  integer(i32), parameter :: H_I(6) = [1, 1, 1, 2, 2, 3]
+  integer(i32), parameter :: H_J(6) = [1, 2, 3, 2, 3, 3]
 
   type, public :: field_t
     integer(i32) :: kind = FIELD_NONE
@@ -31,27 +35,43 @@ module librsbint_field_api
     real(dp), allocatable :: g_centers(:,:) ! (3, ngauss)
     real(dp), allocatable :: g_alphas(:)    ! (ngauss)
     real(dp), allocatable :: g_amps(:)      ! (ngauss)
+    integer(i32) :: proxy_natom = 0_i32
+    real(dp), allocatable :: proxy_nuc_coords(:,:)
+    real(dp), allocatable :: proxy_nuc_charges(:)
   end type field_t
 
   public :: field_make_electronic, field_make_analytic_gauss
   public :: field_eval_batch, field_eval_point
+  public :: field_eval_flow_batch, field_eval_flow_point
 
 contains
 
-  subroutine field_make_electronic(kind_id, basis, state, fld, err)
+  subroutine field_make_electronic(kind_id, basis, state, fld, err, nuc_coords, nuc_charges)
     integer(i32), intent(in) :: kind_id
     type(gaussian_basis_t),   target, intent(in) :: basis
     type(electronic_state_t), target, intent(in) :: state
     type(field_t), intent(out) :: fld
     type(error_t), intent(inout) :: err
+    real(dp), intent(in), optional :: nuc_coords(:,:), nuc_charges(:)
+    integer(i32) :: na
 
-    if ((kind_id < FIELD_RHO .or. kind_id > FIELD_ELF) .and. kind_id /= FIELD_NEG_LAP_RHO) then
+    if ((kind_id < FIELD_RHO .or. kind_id > FIELD_ELF) .and. &
+        kind_id /= FIELD_NEG_LAP_RHO .and. kind_id /= FIELD_ENERGY_PROXY) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid electronic field kind")
       return
     end if
     fld%kind  = kind_id
     fld%basis => basis
     fld%state => state
+    if (present(nuc_coords) .and. present(nuc_charges)) then
+      na = min(size(nuc_coords, 2, kind=i32), size(nuc_charges, kind=i32))
+      if (na > 0_i32) then
+        fld%proxy_natom = na
+        allocate(fld%proxy_nuc_coords(3, na), fld%proxy_nuc_charges(na))
+        fld%proxy_nuc_coords  = nuc_coords(:, 1:na)
+        fld%proxy_nuc_charges = nuc_charges(1:na)
+      end if
+    end if
     call err%clear()
   end subroutine field_make_electronic
 
@@ -85,6 +105,7 @@ contains
 
     integer(i32) :: npts, q, k
     real(dp), allocatable :: ra(:), rb(:), ga(:,:), gb(:,:), ta(:), tb(:), gta(:,:), gtb(:,:)
+    real(dp), allocatable :: hta(:,:), htb(:,:), la(:), lb(:), gla(:,:), glb(:,:)
     real(dp) :: dx, dy, dz, r2, a, gval, f2a, f4a2
 
     npts = size(pts, 2, kind=i32)
@@ -121,23 +142,74 @@ contains
 
     case (FIELD_TAU)
       allocate(ra(npts), rb(npts), ta(npts), tb(npts))
-      if (present(grad)) then
+      if (present(grad) .and. present(hess)) then
+        allocate(gta(3, npts), gtb(3, npts), hta(6, npts), htb(6, npts))
+        call eval_density_batch(fld%basis, fld%state, pts, ra, rb, &
+                                tau_a=ta, tau_b=tb, grad_tau_a=gta, grad_tau_b=gtb, &
+                                hess_tau_a=hta, hess_tau_b=htb)
+        grad = gta + gtb
+        hess = hta + htb
+        deallocate(gta, gtb, hta, htb)
+      else if (present(grad)) then
         allocate(gta(3, npts), gtb(3, npts))
         call eval_density_batch(fld%basis, fld%state, pts, ra, rb, &
                                 tau_a=ta, tau_b=tb, grad_tau_a=gta, grad_tau_b=gtb)
         grad = gta + gtb
         deallocate(gta, gtb)
+      else if (present(hess)) then
+        allocate(hta(6, npts), htb(6, npts))
+        call eval_density_batch(fld%basis, fld%state, pts, ra, rb, &
+                                tau_a=ta, tau_b=tb, hess_tau_a=hta, hess_tau_b=htb)
+        hess = hta + htb
+        deallocate(hta, htb)
       else
         call eval_density_batch(fld%basis, fld%state, pts, ra, rb, tau_a=ta, tau_b=tb)
       end if
       val = ta + tb
       deallocate(ra, rb, ta, tb)
-      if (present(hess)) call fd_hess_from_grad(fld, pts, hess)
+
+    case (FIELD_ENERGY_PROXY)
+      allocate(ra(npts), rb(npts), ta(npts), tb(npts))
+      call eval_density_batch(fld%basis, fld%state, pts, ra, rb, tau_a=ta, tau_b=tb)
+      val = (ra + rb) + (ta + tb)
+      if (fld%proxy_natom > 0_i32) then
+        do q = 1_i32, npts
+          gval = 0.0_dp
+          do k = 1_i32, fld%proxy_natom
+            dx = pts(1, q) - fld%proxy_nuc_coords(1, k)
+            dy = pts(2, q) - fld%proxy_nuc_coords(2, k)
+            dz = pts(3, q) - fld%proxy_nuc_coords(3, k)
+            gval = gval + fld%proxy_nuc_charges(k) / sqrt(dx*dx + dy*dy + dz*dz + 0.04_dp)
+          end do
+          val(q) = val(q) + 0.50_dp * (ra(q) + rb(q)) * gval
+        end do
+      end if
+      deallocate(ra, rb, ta, tb)
 
     case (FIELD_LAP_RHO, FIELD_NEG_LAP_RHO)
-      call eval_lap_scalar(fld, pts, val)
-      if (present(grad)) call fd_grad_lap(fld, pts, grad)
-      if (present(hess)) call fd_hess_from_grad(fld, pts, hess)
+      allocate(ra(npts), rb(npts), la(npts), lb(npts))
+      if (present(grad)) then
+        allocate(gla(3, npts), glb(3, npts))
+        call eval_density_batch(fld%basis, fld%state, pts, ra, rb, &
+                                lap_a=la, lap_b=lb, grad_lap_a=gla, grad_lap_b=glb)
+        if (fld%kind == FIELD_LAP_RHO) then
+          val  = la + lb
+          grad = gla + glb
+        else
+          val  = -(la + lb)
+          grad = -(gla + glb)
+        end if
+        deallocate(gla, glb)
+      else
+        call eval_density_batch(fld%basis, fld%state, pts, ra, rb, lap_a=la, lap_b=lb)
+        if (fld%kind == FIELD_LAP_RHO) then
+          val = la + lb
+        else
+          val = -(la + lb)
+        end if
+      end if
+      deallocate(ra, rb, la, lb)
+      if (present(hess)) call fd_hess_from_analytic_grad_lap(fld, pts, hess)
 
     case (FIELD_ELF)
       call eval_elf_batch(fld%basis, fld%state, pts, val, elf_grad=grad, elf_hess=hess, &
@@ -183,79 +255,108 @@ contains
     call err%clear()
   end subroutine field_eval_batch
 
-  subroutine eval_lap_scalar(fld, pts, val)
+  ! Monotone-conditioned flow potential for gradient ascent and critical-point optimization:
+  !   - Positive density/Gaussian fields: F_tilde = ln(F), grad = grad(F)/F
+  !   - ELF: F_tilde = -asinh(chi), removing the flat-plateau singularity near eta = 1
+  !   - Other fields (lap_rho, tau, signed Gaussians): identity F_tilde = F
+  ! Optionally returns raw physical scalar value in phys_val.
+  subroutine field_eval_flow_batch(fld, pts, flow_val, flow_grad, flow_hess, phys_val, err)
     type(field_t), intent(in)  :: fld
     real(dp),      intent(in)  :: pts(:,:)
-    real(dp),      intent(out) :: val(:)
-    integer(i32) :: npts
-    real(dp), allocatable :: ra(:), rb(:), la(:), lb(:)
+    real(dp),      intent(out) :: flow_val(:)
+    real(dp),      intent(out), optional :: flow_grad(:,:)
+    real(dp),      intent(out), optional :: flow_hess(:,:)
+    real(dp),      intent(out), optional :: phys_val(:)
+    type(error_t), intent(inout) :: err
+
+    integer(i32) :: npts, q, c
+    logical :: use_log
+    real(dp), allocatable :: pv(:), pg(:,:), ph(:,:)
+    real(dp) :: inv_v
 
     npts = size(pts, 2, kind=i32)
-    allocate(ra(npts), rb(npts), la(npts), lb(npts))
-    call eval_density_batch(fld%basis, fld%state, pts, ra, rb, lap_a=la, lap_b=lb)
-    if (fld%kind == FIELD_LAP_RHO) then
-      val = la + lb
-    else
-      val = -(la + lb)
+    if (npts <= 0_i32) then
+      call err%clear(); return
     end if
-    deallocate(ra, rb, la, lb)
-  end subroutine eval_lap_scalar
 
-  subroutine fd_grad_lap(fld, pts, grad)
-    type(field_t), intent(in)  :: fld
-    real(dp),      intent(in)  :: pts(:,:)
-    real(dp),      intent(out) :: grad(:,:)
-    integer(i32) :: npts, d
-    real(dp), allocatable :: p_shift(:,:), vp(:), vm(:)
+    if (fld%kind == FIELD_ELF) then
+      call eval_elf_flow_batch(fld%basis, fld%state, pts, flow_val, &
+                               flow_grad=flow_grad, flow_hess=flow_hess, &
+                               eta_val=phys_val, rho_min=fld%elf_rho_min, reg_eps=fld%elf_reg_eps)
+      call err%clear(); return
+    end if
 
-    npts = size(pts, 2, kind=i32)
-    allocate(p_shift(3, npts), vp(npts), vm(npts))
-    do d = 1_i32, 3_i32
-      p_shift = pts
-      p_shift(d, :) = pts(d, :) + FD_GRAD_STEP
-      call eval_lap_scalar(fld, p_shift, vp)
-      p_shift(d, :) = pts(d, :) - FD_GRAD_STEP
-      call eval_lap_scalar(fld, p_shift, vm)
-      grad(d, :) = (vp - vm) / (2.0_dp * FD_GRAD_STEP)
+    use_log = (fld%kind == FIELD_RHO .or. fld%kind == FIELD_RHO_ALPHA .or. fld%kind == FIELD_RHO_BETA)
+    if (fld%kind == FIELD_ANALYTIC_GAUSS .and. allocated(fld%g_amps)) then
+      use_log = all(fld%g_amps > 0.0_dp)
+    end if
+
+    if (.not. use_log) then
+      call field_eval_batch(fld, pts, flow_val, grad=flow_grad, hess=flow_hess, err=err)
+      if (present(phys_val) .and. err%is_ok()) phys_val(1:npts) = flow_val(1:npts)
+      return
+    end if
+
+    allocate(pv(npts))
+    if (present(flow_grad) .or. present(flow_hess)) then
+      allocate(pg(3, npts))
+    else
+      allocate(pg(1, 1))
+    end if
+    if (present(flow_hess)) then
+      allocate(ph(6, npts))
+      call field_eval_batch(fld, pts, pv, grad=pg, hess=ph, err=err)
+    else if (present(flow_grad)) then
+      allocate(ph(1, 1))
+      call field_eval_batch(fld, pts, pv, grad=pg, err=err)
+    else
+      allocate(ph(1, 1))
+      call field_eval_batch(fld, pts, pv, err=err)
+    end if
+    if (.not. err%is_ok()) then
+      deallocate(pv, pg, ph); return
+    end if
+
+    do q = 1_i32, npts
+      if (present(phys_val)) phys_val(q) = pv(q)
+      if (pv(q) > LOG_RHO_FLOOR) then
+        inv_v = 1.0_dp / pv(q)
+        flow_val(q) = log(pv(q))
+        if (present(flow_grad)) flow_grad(:, q) = inv_v * pg(:, q)
+        if (present(flow_hess)) then
+          do c = 1_i32, 6_i32
+            flow_hess(c, q) = inv_v * ph(c, q) - (inv_v * inv_v) * pg(H_I(c), q) * pg(H_J(c), q)
+          end do
+        end if
+      else
+        flow_val(q) = log(LOG_RHO_FLOOR)
+        if (present(flow_grad)) flow_grad(:, q) = 0.0_dp
+        if (present(flow_hess)) flow_hess(:, q) = 0.0_dp
+      end if
     end do
-    deallocate(p_shift, vp, vm)
-  end subroutine fd_grad_lap
 
-  subroutine eval_grad_for_hess(fld, pts, grad)
-    type(field_t), intent(in)  :: fld
-    real(dp),      intent(in)  :: pts(:,:)
-    real(dp),      intent(out) :: grad(:,:)
-    integer(i32) :: npts
-    real(dp), allocatable :: ra(:), rb(:), gta(:,:), gtb(:,:)
+    deallocate(pv, pg, ph)
+    call err%clear()
+  end subroutine field_eval_flow_batch
 
-    if (fld%kind == FIELD_TAU) then
-      npts = size(pts, 2, kind=i32)
-      allocate(ra(npts), rb(npts), gta(3, npts), gtb(3, npts))
-      call eval_density_batch(fld%basis, fld%state, pts, ra, rb, grad_tau_a=gta, grad_tau_b=gtb)
-      grad = gta + gtb
-      deallocate(ra, rb, gta, gtb)
-    else
-      call fd_grad_lap(fld, pts, grad)
-    end if
-  end subroutine eval_grad_for_hess
-
-  subroutine fd_hess_from_grad(fld, pts, hess)
+  subroutine fd_hess_from_analytic_grad_lap(fld, pts, hess)
     type(field_t), intent(in)  :: fld
     real(dp),      intent(in)  :: pts(:,:)
     real(dp),      intent(out) :: hess(:,:)
     integer(i32) :: npts, d
     real(dp) :: inv2h
-    real(dp), allocatable :: p_shift(:,:), gp(:,:), gm(:,:)
+    real(dp), allocatable :: p_shift(:,:), vp(:), vm(:), gp(:,:), gm(:,:)
+    type(error_t) :: loc_err
 
     npts  = size(pts, 2, kind=i32)
     inv2h = 0.5_dp / FD_HESS_STEP
-    allocate(p_shift(3, npts), gp(3, npts), gm(3, npts))
+    allocate(p_shift(3, npts), vp(npts), vm(npts), gp(3, npts), gm(3, npts))
     do d = 1_i32, 3_i32
       p_shift = pts
       p_shift(d, :) = pts(d, :) + FD_HESS_STEP
-      call eval_grad_for_hess(fld, p_shift, gp)
+      call field_eval_batch(fld, p_shift, vp, grad=gp, err=loc_err)
       p_shift(d, :) = pts(d, :) - FD_HESS_STEP
-      call eval_grad_for_hess(fld, p_shift, gm)
+      call field_eval_batch(fld, p_shift, vm, grad=gm, err=loc_err)
       if (d == 1_i32) then
         hess(1, :) = (gp(1, :) - gm(1, :)) * inv2h
         hess(2, :) = (gp(2, :) - gm(2, :)) * inv2h
@@ -270,8 +371,8 @@ contains
         hess(6, :) = (gp(3, :) - gm(3, :)) * inv2h
       end if
     end do
-    deallocate(p_shift, gp, gm)
-  end subroutine fd_hess_from_grad
+    deallocate(p_shift, vp, vm, gp, gm)
+  end subroutine fd_hess_from_analytic_grad_lap
 
   subroutine field_eval_point(fld, r, val, grad, hess, err)
     type(field_t), intent(in) :: fld
@@ -296,5 +397,30 @@ contains
     end if
     val = v(1)
   end subroutine field_eval_point
+
+  subroutine field_eval_flow_point(fld, r, flow_val, flow_grad, flow_hess, phys_val, err)
+    type(field_t), intent(in) :: fld
+    real(dp),      intent(in) :: r(3)
+    real(dp),      intent(out) :: flow_val
+    real(dp),      intent(out), optional :: flow_grad(3), flow_hess(6), phys_val
+    type(error_t), intent(inout) :: err
+    real(dp) :: pts(3, 1), fv(1), fg(3, 1), fh(6, 1), pv(1)
+
+    pts(:, 1) = r
+    if (present(flow_grad) .and. present(flow_hess)) then
+      call field_eval_flow_batch(fld, pts, fv, flow_grad=fg, flow_hess=fh, phys_val=pv, err=err)
+      flow_grad = fg(:, 1); flow_hess = fh(:, 1)
+    else if (present(flow_grad)) then
+      call field_eval_flow_batch(fld, pts, fv, flow_grad=fg, phys_val=pv, err=err)
+      flow_grad = fg(:, 1)
+    else if (present(flow_hess)) then
+      call field_eval_flow_batch(fld, pts, fv, flow_hess=fh, phys_val=pv, err=err)
+      flow_hess = fh(:, 1)
+    else
+      call field_eval_flow_batch(fld, pts, fv, phys_val=pv, err=err)
+    end if
+    flow_val = fv(1)
+    if (present(phys_val)) phys_val = pv(1)
+  end subroutine field_eval_flow_point
 
 end module librsbint_field_api

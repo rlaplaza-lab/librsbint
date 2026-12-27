@@ -34,6 +34,8 @@ module librsbint_partition
     real(dp)     :: hess_eigs(3)     = 0.0_dp
     real(dp)     :: bbox_min(3)      = 0.0_dp
     real(dp)     :: bbox_max(3)      = 0.0_dp
+    real(dp)     :: trap_radius      = 0.0_dp   ! Certified positively-invariant trapping ball radius
+    real(dp)     :: beta_radius      = 0.0_dp   ! Optional certified nuclear beta-sphere radius
     logical      :: is_nuclear       = .false.
     integer(i32) :: nucleus_idx      = 0_i32
   end type basin_t

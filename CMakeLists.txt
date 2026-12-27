@@ -143,6 +143,9 @@ set(LIBRSBINT_SOURCES
   src/geometry/cell.f90
   src/geometry/partition.f90
   src/topology/critical_points.f90
+  src/topology/topo_degree.f90
+  src/topology/discrete_morse.f90
+  src/topology/saddle_dynamics.f90
   src/topology/attractors.f90
   src/topology/gradient_flow.f90
   src/topology/classifier.f90
@@ -150,14 +153,21 @@ set(LIBRSBINT_SOURCES
   src/geometry/octree.f90
   src/geometry/connectivity.f90
   src/quadrature/gauss_rules.f90
+  src/quadrature/cutcell_algoim.f90
+  src/quadrature/beta_sphere.f90
+  src/quadrature/tail_frusta.f90
   src/quadrature/cell_rules.f90
   src/quadrature/adaptive.f90
+  src/electrostatics/exp_sum_coulomb.f90
+  src/electrostatics/multipole_basins.f90
+  src/electrostatics/analytic_potential.f90
   src/electrostatics/nearfield.f90
   src/electrostatics/direct_coulomb.f90
   src/electrostatics/fmm_adapter.f90
   src/pairdensity/orbital_products.f90
   src/pairdensity/localization.f90
   src/pairdensity/screening.f90
+  src/pairdensity/isdf.f90
   src/pairdensity/hf_exchange.f90
   src/pairdensity/rdm.f90
   src/dft/libxc_adapter.f90

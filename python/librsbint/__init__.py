@@ -41,6 +41,8 @@ from .basins import (
     IMPLICIT_TWO_SPHERES,
     BasinGroups,
     BasinInfo,
+    CriticalPointInfo,
+    CriticalPointReport,
     Partition,
     PartitionReport,
 )
@@ -105,6 +107,8 @@ __all__ = [
     "BasinGroups",
     "BasinInfo",
     "BasinResults",
+    "CriticalPointInfo",
+    "CriticalPointReport",
     "ELFResults",
     "ElectronicState",
     "GaussianBasis",

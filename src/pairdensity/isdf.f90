@@ -1,0 +1,388 @@
+module librsbint_isdf
+  use librsbint_kinds,       only: dp, i32, i64
+  use librsbint_errors,      only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC, &
+                                   LIBRSBINT_ERR_INTERNAL
+  use librsbint_utils,       only: dgemm, dgeqp3, dpotrf, dpotrs, dgesvd, dsyev
+  use librsbint_adaptive,    only: quadrature_t
+  use librsbint_nearfield,   only: nearfield_kernel_t, nearfield_graph_t
+  use librsbint_coulomb_direct, only: compute_direct_coulomb_matrix
+  use librsbint_fmm_adapter,    only: compute_fmm_coulomb_matrix
+  implicit none
+  private
+
+  integer(i32), parameter :: ISDF_BACKEND_DIRECT = 0_i32
+  integer(i32), parameter :: ISDF_BACKEND_FMM    = 1_i32
+
+  public :: isdf_build_from_mos, compute_hf_exchange_isdf, compute_rdm2_isdf
+
+contains
+
+  ! Deterministic SplitMix64 -> Box-Muller standard normal generator for reproducible randomized QRCP
+  subroutine fill_random_gaussian(nrow, ncol, seed_in, mat)
+    integer(i32), intent(in)  :: nrow, ncol
+    integer(i64), intent(in)  :: seed_in
+    real(dp),     intent(out) :: mat(nrow, ncol)
+    integer(i64) :: s, z
+    integer(i32) :: i, j
+    real(dp) :: u1, u2, r, theta
+    real(dp), parameter :: TWO_PI = 6.28318530717958647692_dp
+    real(dp), parameter :: INV_2P53 = 1.0_dp / 9007199254740992.0_dp
+
+    s = seed_in
+    do j = 1_i32, ncol
+      i = 1_i32
+      do while (i <= nrow)
+        s = s + int(z'9E3779B97F4A7C15', i64)
+        z = s
+        z = ieor(z, ishft(z, -30)) * int(z'BF58476D1CE4E5B9', i64)
+        z = ieor(z, ishft(z, -27)) * int(z'94D049BB133111EB', i64)
+        z = ieor(z, ishft(z, -31))
+        u1 = max(1.0e-12_dp, real(ishft(z, -11), dp) * INV_2P53)
+
+        s = s + int(z'9E3779B97F4A7C15', i64)
+        z = s
+        z = ieor(z, ishft(z, -30)) * int(z'BF58476D1CE4E5B9', i64)
+        z = ieor(z, ishft(z, -27)) * int(z'94D049BB133111EB', i64)
+        z = ieor(z, ishft(z, -31))
+        u2 = real(ishft(z, -11), dp) * INV_2P53
+
+        r     = sqrt(-2.0_dp * log(u1))
+        theta = TWO_PI * u2
+        mat(i, j) = r * cos(theta)
+        if (i + 1_i32 <= nrow) mat(i + 1_i32, j) = r * sin(theta)
+        i = i + 2_i32
+      end do
+    end do
+  end subroutine fill_random_gaussian
+
+  ! Lu & Ying (2015) Randomized Interpolative Separable Density Fitting (ISDF / THC):
+  !   phi_i(r_q) * phi_j(r_q) ~= sum_{mu=1}^{r} zeta(q, mu) * phi_i(r_{idx(mu)}) * phi_j(r_{idx(mu)})
+  ! Uses rank-1 separable Gaussian Khatri-Rao sketching + DGEQP3 pivoting (O(nq * n_mo * r)) and
+  ! Hadamard-product normal equations (P_sub^o2) * zeta^T = (P_grid,sub^o2)^T (O(nq * r * n_mo + r^3)).
+  subroutine isdf_build_from_mos(nq, w, n_mo, mo_vals, rank_req, rank_out, interp_idx, zeta, err)
+    integer(i64), intent(in)  :: nq
+    integer(i32), intent(in)  :: n_mo, rank_req
+    real(dp),     intent(in)  :: w(nq), mo_vals(nq, n_mo)
+    integer(i32), intent(out) :: rank_out
+    integer(i64), allocatable, intent(out) :: interp_idx(:)
+    real(dp),     allocatable, intent(out) :: zeta(:,:) ! (nq, rank_out)
+    type(error_t), intent(inout) :: err
+
+    integer(i32) :: r, r_ov, nq32, lwork, info, istat, mu
+    integer(i64) :: q
+    integer,  allocatable :: jpvt(:)
+    real(dp), allocatable :: g1(:,:), g2(:,:), m1(:,:), m2(:,:), sketch_t(:,:), tau(:), work(:)
+    real(dp), allocatable :: mo_sub(:,:), p_sub(:,:), p_gs(:,:), gram(:,:), rhs(:,:)
+    real(dp), allocatable :: s_svd(:), u_svd(:,:), vt_svd(:,:), tmp(:,:)
+    real(dp) :: sw, reg, s_cut, work_q(1)
+
+    rank_out = 0_i32
+    if (nq <= 0_i64 .or. n_mo <= 0_i32 .or. rank_req <= 0_i32) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid arguments to isdf_build_from_mos")
+      return
+    end if
+    if (nq > int(huge(1_i32), i64)) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "ISDF requires nq <= 2^31 - 1")
+      return
+    end if
+
+    nq32 = int(nq, i32)
+    r    = min(rank_req, nq32)
+    r_ov = min(nq32, r + 8_i32)
+
+    ! 1. Separable randomized sketch of weighted Khatri-Rao matrix Z(q, (ij)) = sqrt(w_q) phi_i(q) phi_j(q):
+    !    Sketch(q, s) = sqrt(w_q) * (mo_vals * g1)(q, s) * (mo_vals * g2)(q, s), transposed to (r_ov, nq)
+    allocate(g1(n_mo, r_ov), g2(n_mo, r_ov), m1(nq32, r_ov), m2(nq32, r_ov), &
+             sketch_t(r_ov, nq32), jpvt(nq32), tau(r_ov), stat=istat)
+    if (istat /= 0) then
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF sketch workspace")
+      return
+    end if
+
+    call fill_random_gaussian(n_mo, r_ov, 123456789_i64, g1)
+    call fill_random_gaussian(n_mo, r_ov, 987654321_i64, g2)
+    call dgemm('N', 'N', int(nq32), int(r_ov), int(n_mo), 1.0_dp, &
+               mo_vals, int(nq32), g1, int(n_mo), 0.0_dp, m1, int(nq32))
+    call dgemm('N', 'N', int(nq32), int(r_ov), int(n_mo), 1.0_dp, &
+               mo_vals, int(nq32), g2, int(n_mo), 0.0_dp, m2, int(nq32))
+    deallocate(g1, g2)
+
+    !$omp parallel do default(none) shared(nq32, r_ov, w, m1, m2, sketch_t) private(q, mu, sw) schedule(static)
+    do q = 1_i64, int(nq32, i64)
+      sw = sqrt(max(0.0_dp, w(q)))
+      do mu = 1_i32, r_ov
+        sketch_t(mu, q) = sw * m1(q, mu) * m2(q, mu)
+      end do
+    end do
+    !$omp end parallel do
+    deallocate(m1, m2)
+
+    ! 2. Column-pivoted QR (DGEQP3) on sketch_t(r_ov, nq) selects the r best interpolation points!
+    jpvt  = 0
+    lwork = -1_i32; info = 0
+    call dgeqp3(int(r_ov), int(nq32), sketch_t, int(r_ov), jpvt, tau, work_q, int(lwork), info)
+    lwork = max(1_i32, int(work_q(1), i32))
+    allocate(work(lwork), stat=istat)
+    if (istat /= 0) then
+      deallocate(sketch_t, jpvt, tau)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate DGEQP3 workspace in ISDF")
+      return
+    end if
+    call dgeqp3(int(r_ov), int(nq32), sketch_t, int(r_ov), jpvt, tau, work, int(lwork), info)
+    deallocate(sketch_t, tau, work)
+    if (info /= 0) then
+      deallocate(jpvt)
+      call err%set(LIBRSBINT_ERR_INTERNAL, "LAPACK DGEQP3 failed in ISDF point selection")
+      return
+    end if
+
+    rank_out = r
+    allocate(interp_idx(r), mo_sub(r, n_mo), p_sub(r, r), p_gs(nq32, r), &
+             gram(r, r), rhs(r, nq32), zeta(nq32, r), stat=istat)
+    if (istat /= 0) then
+      deallocate(jpvt)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF normal equation workspace")
+      return
+    end if
+
+    do mu = 1_i32, r
+      interp_idx(mu) = int(jpvt(mu), i64)
+      mo_sub(mu, :)  = mo_vals(interp_idx(mu), :)
+    end do
+    deallocate(jpvt)
+
+    ! 3. Exact Hadamard-product normal equations:
+    !    P_sub = mo_sub * mo_sub^T  (r x r),  P_gs = mo_vals * mo_sub^T  (nq x r)
+    !    (P_sub o P_sub) * zeta^T = (P_gs o P_gs)^T
+    call dgemm('N', 'T', int(r), int(r), int(n_mo), 1.0_dp, &
+               mo_sub, int(r), mo_sub, int(r), 0.0_dp, p_sub, int(r))
+    call dgemm('N', 'T', int(nq32), int(r), int(n_mo), 1.0_dp, &
+               mo_vals, int(nq32), mo_sub, int(r), 0.0_dp, p_gs, int(nq32))
+
+    gram = p_sub * p_sub
+    reg  = 1.0e-12_dp * max(1.0_dp, maxval(abs(gram)))
+    do mu = 1_i32, r
+      gram(mu, mu) = gram(mu, mu) + reg
+    end do
+
+    !$omp parallel do default(none) shared(nq32, r, p_gs, rhs) private(q, mu) schedule(static)
+    do q = 1_i64, int(nq32, i64)
+      do mu = 1_i32, r
+        rhs(mu, q) = p_gs(q, mu) * p_gs(q, mu)
+      end do
+    end do
+    !$omp end parallel do
+
+    call dpotrf('U', int(r), gram, int(r), info)
+    if (info == 0) then
+      call dpotrs('U', int(r), int(nq32), gram, int(r), rhs, int(r), info)
+    end if
+
+    ! SVD pseudoinverse fallback if Gram matrix is numerically rank-deficient
+    if (info /= 0) then
+      gram = p_sub * p_sub
+      allocate(s_svd(r), u_svd(r, r), vt_svd(r, r), tmp(r, nq32))
+      lwork = -1_i32
+      call dgesvd('A', 'A', int(r), int(r), gram, int(r), s_svd, u_svd, int(r), vt_svd, int(r), work_q, int(lwork), info)
+      lwork = max(1_i32, int(work_q(1), i32))
+      allocate(work(lwork))
+      call dgesvd('A', 'A', int(r), int(r), gram, int(r), s_svd, u_svd, int(r), vt_svd, int(r), work, int(lwork), info)
+      deallocate(work)
+      if (info /= 0) then
+        deallocate(mo_sub, p_sub, p_gs, gram, rhs, s_svd, u_svd, vt_svd, tmp)
+        call err%set(LIBRSBINT_ERR_INTERNAL, "ISDF SVD fallback failed")
+        return
+      end if
+      call dgemm('T', 'N', int(r), int(nq32), int(r), 1.0_dp, &
+                 u_svd, int(r), rhs, int(r), 0.0_dp, tmp, int(r))
+      s_cut = 1.0e-11_dp * max(1.0_dp, s_svd(1))
+      do mu = 1_i32, r
+        if (s_svd(mu) > s_cut) then
+          tmp(mu, :) = tmp(mu, :) / s_svd(mu)
+        else
+          tmp(mu, :) = 0.0_dp
+        end if
+      end do
+      call dgemm('T', 'N', int(r), int(nq32), int(r), 1.0_dp, &
+                 vt_svd, int(r), tmp, int(r), 0.0_dp, rhs, int(r))
+      deallocate(s_svd, u_svd, vt_svd, tmp)
+    end if
+
+    !$omp parallel do default(none) shared(nq32, r, rhs, zeta) private(q, mu) schedule(static)
+    do mu = 1_i32, r
+      do q = 1_i64, int(nq32, i64)
+        zeta(q, mu) = rhs(mu, q)
+      end do
+    end do
+    !$omp end parallel do
+
+    deallocate(mo_sub, p_sub, p_gs, gram, rhs)
+    call err%clear()
+  end subroutine isdf_build_from_mos
+
+  ! Evaluate symmetric auxiliary Coulomb tensor V_{AB, mu, nu} = int_A dr1 int_B dr2 zeta_mu(1) zeta_nu(2) / r12
+  ! and immediately contract with any symmetric (r x r) coefficient matrix T(mu, nu):
+  !   out_mat(A, B) += scale * sum_{mu, nu} T(mu, nu) * V_{AB, mu, nu}
+  ! Exploits eigendecomposition T = sum_k eig_k v_k v_k^T so ONLY r_eff <= r single-density
+  ! Coulomb solves (for f_k = zeta * v_k) are needed!
+  subroutine contract_isdf_coulomb(quad, r, zeta, t_mat, scale, basin_ids, nb, out_mat, err, &
+                                   backend, eps_fmm, kern_in, graph_in, slot_of_pt_in)
+    type(quadrature_t),       intent(in)    :: quad
+    integer(i32),             intent(in)    :: r, nb
+    real(dp),                 intent(in)    :: zeta(quad%nq, r), t_mat(r, r), scale
+    integer(i64),             intent(in)    :: basin_ids(:)
+    real(dp),                 intent(inout) :: out_mat(nb, nb)
+    type(error_t),            intent(inout) :: err
+    integer(i32),             intent(in),    optional :: backend
+    real(dp),                 intent(in),    optional :: eps_fmm
+    type(nearfield_kernel_t), target, intent(in), optional :: kern_in
+    type(nearfield_graph_t),  target, intent(in), optional :: graph_in
+    integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
+
+    integer(i32) :: bk, lwork, info, k, istat
+    real(dp) :: eps, work_q(1), max_e
+    real(dp), allocatable :: t_sym(:,:), eigs(:), work(:), f_vec(:), j_tmp(:,:)
+
+    bk  = ISDF_BACKEND_FMM; if (present(backend)) bk  = backend
+    eps = 1.0e-7_dp;        if (present(eps_fmm)) eps = eps_fmm
+
+    allocate(t_sym(r, r), eigs(r), f_vec(quad%nq), j_tmp(nb, nb), stat=istat)
+    if (istat /= 0) then
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF contraction workspace")
+      return
+    end if
+    t_sym = 0.5_dp * (t_mat + transpose(t_mat))
+
+    lwork = -1_i32; info = 0
+    call dsyev('V', 'U', int(r), t_sym, int(r), eigs, work_q, int(lwork), info)
+    lwork = max(1_i32, int(work_q(1), i32))
+    allocate(work(lwork))
+    call dsyev('V', 'U', int(r), t_sym, int(r), eigs, work, int(lwork), info)
+    deallocate(work)
+    if (info /= 0) then
+      deallocate(t_sym, eigs, f_vec, j_tmp)
+      call err%set(LIBRSBINT_ERR_INTERNAL, "DSYEV failed on ISDF coefficient matrix T")
+      return
+    end if
+
+    max_e = maxval(abs(eigs))
+    do k = 1_i32, r
+      if (abs(eigs(k)) <= 1.0e-12_dp * max(1.0_dp, max_e)) cycle
+      call dgemm('N', 'N', int(quad%nq), 1, int(r), 1.0_dp, &
+                 zeta, int(quad%nq), t_sym(:, k), int(r), 0.0_dp, f_vec, int(quad%nq))
+      if (bk == ISDF_BACKEND_DIRECT) then
+        call compute_direct_coulomb_matrix(quad, f_vec, f_vec, basin_ids, nb, j_tmp, err, &
+                                           kern_in=kern_in, slot_of_pt_in=slot_of_pt_in)
+      else
+        call compute_fmm_coulomb_matrix(quad, f_vec, f_vec, basin_ids, nb, j_tmp, err, &
+                                        eps_fmm=eps, kern_in=kern_in, graph_in=graph_in, &
+                                        slot_of_pt_in=slot_of_pt_in)
+      end if
+      if (.not. err%is_ok()) exit
+      out_mat = out_mat + (scale * eigs(k)) * j_tmp
+    end do
+
+    deallocate(t_sym, eigs, f_vec, j_tmp)
+  end subroutine contract_isdf_coulomb
+
+  ! O(N_occ) ISDF/THC Hartree-Fock / KS exchange matrix X_AB from spin-orbitals mo_vals(nq, n_occ).
+  subroutine compute_hf_exchange_isdf(quad, n_occ, mo_vals, occ_vals, spin_fac, &
+                                      rank_factor, basin_ids, nb, x_matrix, err, &
+                                      backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, &
+                                      rank_used_out)
+    type(quadrature_t),       intent(in)    :: quad
+    integer(i32),             intent(in)    :: n_occ, nb
+    real(dp),                 intent(in)    :: mo_vals(quad%nq, n_occ), occ_vals(n_occ), spin_fac, rank_factor
+    integer(i64),             intent(in)    :: basin_ids(:)
+    real(dp),                 intent(inout) :: x_matrix(nb, nb)
+    type(error_t),            intent(inout) :: err
+    integer(i32),             intent(in),    optional :: backend
+    real(dp),                 intent(in),    optional :: eps_fmm
+    type(nearfield_kernel_t), target, intent(in), optional :: kern_in
+    type(nearfield_graph_t),  target, intent(in), optional :: graph_in
+    integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
+    integer(i32),             intent(out),   optional :: rank_used_out
+
+    integer(i32) :: r_req, r_out, i, mu
+    integer(i64), allocatable :: idx(:)
+    real(dp),     allocatable :: zeta(:,:), mo_sub(:,:), p_mat(:,:), t_mat(:,:)
+
+    r_req = max(n_occ, min(int(quad%nq, i32), nint(rank_factor * real(n_occ, dp), i32)))
+    call isdf_build_from_mos(quad%nq, quad%w, n_occ, mo_vals, r_req, r_out, idx, zeta, err)
+    if (.not. err%is_ok()) return
+    if (present(rank_used_out)) rank_used_out = r_out
+
+    allocate(mo_sub(r_out, n_occ), p_mat(r_out, r_out), t_mat(r_out, r_out))
+    do i = 1_i32, n_occ
+      do mu = 1_i32, r_out
+        mo_sub(mu, i) = sqrt(max(0.0_dp, occ_vals(i))) * mo_vals(idx(mu), i)
+      end do
+    end do
+    call dgemm('N', 'T', int(r_out), int(r_out), int(n_occ), 1.0_dp, &
+               mo_sub, int(r_out), mo_sub, int(r_out), 0.0_dp, p_mat, int(r_out))
+    t_mat = p_mat * p_mat
+
+    call contract_isdf_coulomb(quad, r_out, zeta, t_mat, -spin_fac, basin_ids, nb, x_matrix, err, &
+                               backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
+                               graph_in=graph_in, slot_of_pt_in=slot_of_pt_in)
+    deallocate(idx, zeta, mo_sub, p_mat, t_mat)
+  end subroutine compute_hf_exchange_isdf
+
+  ! ISDF/THC correlated 2-RDM basin matrix W_xc(A, B) bypassing O(n_mo^6) DSYEV completely!
+  !   T(mu, nu) = sum_{p,q,r,s} D2_xc(p,q,r,s) phi_p(r_mu) phi_q(r_mu) phi_r(r_nu) phi_s(r_nu)
+  subroutine compute_rdm2_isdf(quad, nmo, mo_grid, d2_xc_chem, rank_factor, basin_ids, nb, w_mat, err, &
+                               backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, rank_used_out)
+    type(quadrature_t),       intent(in)    :: quad
+    integer(i32),             intent(in)    :: nmo, nb
+    real(dp),                 intent(in)    :: mo_grid(quad%nq, nmo), d2_xc_chem(nmo, nmo, nmo, nmo), rank_factor
+    integer(i64),             intent(in)    :: basin_ids(:)
+    real(dp),                 intent(inout) :: w_mat(nb, nb)
+    type(error_t),            intent(inout) :: err
+    integer(i32),             intent(in),    optional :: backend
+    real(dp),                 intent(in),    optional :: eps_fmm
+    type(nearfield_kernel_t), target, intent(in), optional :: kern_in
+    type(nearfield_graph_t),  target, intent(in), optional :: graph_in
+    integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
+    integer(i32),             intent(out),   optional :: rank_used_out
+
+    integer(i32) :: r_req, r_out, p, q, r, s, mu, n2
+    integer(i64), allocatable :: idx(:)
+    real(dp),     allocatable :: zeta(:,:), phi_pair(:,:), d2_mat(:,:), tmp(:,:), t_mat(:,:)
+
+    r_req = max(nmo, min(int(quad%nq, i32), nint(rank_factor * real(nmo, dp), i32)))
+    call isdf_build_from_mos(quad%nq, quad%w, nmo, mo_grid, r_req, r_out, idx, zeta, err)
+    if (.not. err%is_ok()) return
+    if (present(rank_used_out)) rank_used_out = r_out
+
+    n2 = nmo * nmo
+    allocate(phi_pair(n2, r_out), d2_mat(n2, n2), tmp(n2, r_out), t_mat(r_out, r_out))
+    do mu = 1_i32, r_out
+      do q = 1_i32, nmo
+        do p = 1_i32, nmo
+          phi_pair(p + (q - 1_i32) * nmo, mu) = mo_grid(idx(mu), p) * mo_grid(idx(mu), q)
+        end do
+      end do
+    end do
+    do s = 1_i32, nmo
+      do r = 1_i32, nmo
+        do q = 1_i32, nmo
+          do p = 1_i32, nmo
+            d2_mat(p + (q - 1_i32) * nmo, r + (s - 1_i32) * nmo) = d2_xc_chem(p, q, r, s)
+          end do
+        end do
+      end do
+    end do
+
+    call dgemm('N', 'N', int(n2), int(r_out), int(n2), 1.0_dp, &
+               d2_mat, int(n2), phi_pair, int(n2), 0.0_dp, tmp, int(n2))
+    call dgemm('T', 'N', int(r_out), int(r_out), int(n2), 1.0_dp, &
+               phi_pair, int(n2), tmp, int(n2), 0.0_dp, t_mat, int(r_out))
+    deallocate(phi_pair, d2_mat, tmp)
+
+    call contract_isdf_coulomb(quad, r_out, zeta, t_mat, 1.0_dp, basin_ids, nb, w_mat, err, &
+                               backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
+                               graph_in=graph_in, slot_of_pt_in=slot_of_pt_in)
+    deallocate(idx, zeta, t_mat)
+  end subroutine compute_rdm2_isdf
+
+end module librsbint_isdf

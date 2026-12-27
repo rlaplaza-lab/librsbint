@@ -137,7 +137,7 @@ def test_h2o_hf_iqa_exact_recovery_qtaim_elf_and_intersection(h2o_sto3g_rhf, pys
             ("qtaim_elf", qelf, "by_basin"),
         ]:
             with wf.grid(
-                part, atol=4e-4, init_level=2, max_depth=7, max_points=22000, rule_order=4
+                part, atol=4e-4, init_level=2, max_depth=8, max_points=26000, rule_order=4
             ) as grid:
                 res = wf.run_iqa(
                     part,

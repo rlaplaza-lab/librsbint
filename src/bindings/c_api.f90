@@ -27,11 +27,12 @@ module librsbint_c_api
                                   ELF_DEFAULT_RHO_MIN, ELF_DEFAULT_REG_EPS
   use librsbint_field_api,  only: field_t, FIELD_RHO, FIELD_RHO_ALPHA, FIELD_RHO_BETA, &
                                   FIELD_TAU, FIELD_LAP_RHO, FIELD_ELF, FIELD_NEG_LAP_RHO, &
-                                  field_make_electronic
+                                  FIELD_ENERGY_PROXY, field_make_electronic
   use librsbint_partition,  only: partition_t, PART_KIND_QTAIM, PART_KIND_ELF, &
                                   PART_KIND_GRADIENT_FIELD, &
                                   partition_make_implicit, partition_make_boolean
   use librsbint_attractors, only: partition_from_field
+  use librsbint_saddle_dynamics, only: cp_network_t, discover_all_critical_points
   use librsbint_classifier, only: classify_points_batch
   use librsbint_adaptive,   only: quadrature_t, build_adaptive_quadrature
   use librsbint_one_electron, only: one_electron_results_t, select_molecular_domain, &
@@ -93,7 +94,8 @@ module librsbint_c_api
             librsbint_build_quadrature_electronic, librsbint_quadrature_info, &
             librsbint_integrate_1e, c_direct_coulomb, c_coulomb_matrix, c_state_set_mos, &
             c_hf_exchange, c_run_hf_iqa, c_libxc_version, c_run_dft_iqa, c_run_rdm2_iqa, &
-            c_basin_overlaps, c_set_iqa_options, c_get_last_perf, c_set_basin_groups, &
+            c_basin_overlaps, c_set_iqa_options, c_set_advanced_options, &
+            c_find_critical_points, c_get_last_perf, c_set_basin_groups, &
             c_run_cas_rdm2_iqa
 
 contains
@@ -1163,7 +1165,10 @@ contains
     call c_f_pointer(st_p,  st)
     call c_f_pointer(pt_p,  part)
 
-    call field_make_electronic(FIELD_RHO, bas, st, rho_fld, err)
+    call field_make_electronic(merge(FIELD_ENERGY_PROXY, FIELD_RHO, &
+                                     part%kind == PART_KIND_QTAIM .or. part%kind == PART_KIND_ELF), &
+                               bas, st, rho_fld, err, &
+                               nuc_coords=sys%coords, nuc_charges=sys%nuclear_charges)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     call select_molecular_domain(sys%coords, bas%alpha_min, &
@@ -1182,7 +1187,11 @@ contains
                                    nuc_h_targets=nuc_h(1:bas%natom), &
                                    atol=real(atol, dp), rtol=real(rtol, dp), &
                                    init_level=int(init_level, i32), max_depth=int(max_depth, i32), &
-                                   max_points=int(max_points, i64), rule_order=int(rule_order, i32))
+                                   max_points=int(max_points, i64), rule_order=int(rule_order, i32), &
+                                   rule_family=global_cfg%rule_family, &
+                                   cutcell_mode=global_cfg%cutcell_mode, &
+                                   use_beta_spheres=global_cfg%use_beta_spheres, &
+                                   use_tail_frusta=global_cfg%use_tail_frusta)
     deallocate(nuc_h)
     if (.not. err%is_ok()) then
       deallocate(quad); rc = fail_rc(err); return
@@ -1336,7 +1345,8 @@ contains
                                       eps_fmm=real(eps_fmm, dp), &
                                       max_batch_nd=global_cfg%fmm_batch_cap, &
                                       max_mem_mb=global_cfg%max_memory_mb, &
-                                      mpi_ctx=global_mpi_ctx)
+                                      mpi_ctx=global_mpi_ctx, &
+                                      use_multipoles=global_cfg%use_multipole_farfield)
     else
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown Coulomb backend (expected 0=direct or 1=fmm)")
     end if
@@ -1401,7 +1411,9 @@ contains
                                     localize_mos=global_cfg%localize_mos, &
                                     max_mem_mb=global_cfg%max_memory_mb, &
                                     mpi_ctx=global_mpi_ctx, &
-                                    loc_idx_out=loc_loc, deloc_mat_out=deloc_loc)
+                                    loc_idx_out=loc_loc, deloc_mat_out=deloc_loc, &
+                                    isdf_mode=global_cfg%isdf_mode, &
+                                    isdf_rank_factor=global_cfg%isdf_rank_factor)
     if (.not. err%is_ok()) then
       deallocate(uniq_ids, x_loc, loc_loc, deloc_loc); rc = fail_rc(err); return
     end if
@@ -1623,7 +1635,11 @@ contains
                                  eps_screen=global_cfg%eps_screen, &
                                  max_mem_mb=global_cfg%max_memory_mb, &
                                  fmm_batch_cap=global_cfg%fmm_batch_cap, &
-                                 slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx)
+                                 slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, &
+                                 use_multipoles=global_cfg%use_multipole_farfield, &
+                                 use_analytic_rowsum=global_cfg%use_analytic_rowsum, &
+                                 isdf_mode=global_cfg%isdf_mode, &
+                                 isdf_rank_factor=global_cfg%isdf_rank_factor)
     deallocate(slot_map)
     if (.not. err%is_ok()) then
       deallocate(j_loc, x_loc, loc_loc, deloc_loc); rc = fail_rc(err); return
@@ -1777,7 +1793,11 @@ contains
                                  eps_screen=global_cfg%eps_screen, &
                                  max_mem_mb=global_cfg%max_memory_mb, &
                                  fmm_batch_cap=global_cfg%fmm_batch_cap, &
-                                 slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx)
+                                 slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, &
+                                 use_multipoles=global_cfg%use_multipole_farfield, &
+                                 use_analytic_rowsum=global_cfg%use_analytic_rowsum, &
+                                 isdf_mode=global_cfg%isdf_mode, &
+                                 isdf_rank_factor=global_cfg%isdf_rank_factor)
     if (.not. err%is_ok()) then
       call xc_functional_destroy(xc)
       deallocate(slot_map, j_loc, x_loc, loc_loc, deloc_loc, exc_loc)
@@ -1962,7 +1982,8 @@ contains
                                       eps_fmm=real(eps_fmm, dp), kern_in=kern, graph_in=graph, &
                                       max_batch_nd=global_cfg%fmm_batch_cap, &
                                       max_mem_mb=global_cfg%max_memory_mb, perf=perf, &
-                                      slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx)
+                                      slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, &
+                                      use_multipoles=global_cfg%use_multipole_farfield)
     end if
     perf%t_coulomb = wall_time_sec() - tc0
     deallocate(rho_tot)
@@ -1981,7 +2002,9 @@ contains
                                         localize_core=global_cfg%localize_mos, &
                                         max_mem_mb=global_cfg%max_memory_mb, &
                                         fmm_batch_cap=global_cfg%fmm_batch_cap, &
-                                        slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf)
+                                        slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
+                                        isdf_mode=global_cfg%isdf_mode, &
+                                        isdf_rank_factor=global_cfg%isdf_rank_factor)
       else
         call compute_cas_rdm2_xc_matrix(q, bas, st, int(n_core, i32), n, dm1_f, dm2_f, &
                                         int(ordering, i32), real(eig_tol, dp), real(tol_invariant, dp), &
@@ -1991,7 +2014,9 @@ contains
                                         localize_core=global_cfg%localize_mos, &
                                         max_mem_mb=global_cfg%max_memory_mb, &
                                         fmm_batch_cap=global_cfg%fmm_batch_cap, &
-                                        slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf)
+                                        slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
+                                        isdf_mode=global_cfg%isdf_mode, &
+                                        isdf_rank_factor=global_cfg%isdf_rank_factor)
       end if
       deallocate(dm1_f, dm2_f)
       out_factor_rank = int(rank_out, c_int32_t)
@@ -2254,6 +2279,103 @@ contains
     if (fmm_batch_cap > 0_c_int32_t) global_cfg%fmm_batch_cap = int(fmm_batch_cap, i32)
     rc = LIBRSBINT_OK
   end function c_set_iqa_options
+
+  integer(c_int32_t) function c_set_advanced_options(cutcell_mode, rule_family, &
+      use_beta_spheres, use_tail_frusta, use_multipole_farfield, use_analytic_rowsum, &
+      isdf_mode, isdf_rank_factor) bind(C, name="librsbint_set_advanced_options") result(rc)
+    integer(c_int32_t), value, intent(in) :: cutcell_mode, rule_family
+    integer(c_int32_t), value, intent(in) :: use_beta_spheres, use_tail_frusta
+    integer(c_int32_t), value, intent(in) :: use_multipole_farfield, use_analytic_rowsum, isdf_mode
+    real(c_double),     value, intent(in) :: isdf_rank_factor
+
+    call clear_last_error()
+    if (cutcell_mode >= 0_c_int32_t .and. cutcell_mode <= 2_c_int32_t) then
+      global_cfg%cutcell_mode = int(cutcell_mode, i32)
+    end if
+    if (rule_family >= 0_c_int32_t .and. rule_family <= 1_c_int32_t) then
+      global_cfg%rule_family = int(rule_family, i32)
+    end if
+    if (use_beta_spheres >= 0_c_int32_t)       global_cfg%use_beta_spheres       = (use_beta_spheres /= 0_c_int32_t)
+    if (use_tail_frusta >= 0_c_int32_t)        global_cfg%use_tail_frusta        = (use_tail_frusta /= 0_c_int32_t)
+    if (use_multipole_farfield >= 0_c_int32_t) global_cfg%use_multipole_farfield = (use_multipole_farfield /= 0_c_int32_t)
+    if (use_analytic_rowsum >= 0_c_int32_t)    global_cfg%use_analytic_rowsum    = (use_analytic_rowsum /= 0_c_int32_t)
+    if (isdf_mode >= 0_c_int32_t .and. isdf_mode <= 2_c_int32_t) then
+      global_cfg%isdf_mode = int(isdf_mode, i32)
+    end if
+    if (real(isdf_rank_factor, dp) > 0.0_dp) global_cfg%isdf_rank_factor = real(isdf_rank_factor, dp)
+    rc = LIBRSBINT_OK
+  end function c_set_advanced_options
+
+  integer(c_int32_t) function c_find_critical_points(part_handle, use_degree_audit, max_cps, &
+      out_ncps, counts_out, cp_types, cp_coords, cp_vals, cp_hess_eigs, cp_bond_attrs) &
+      bind(C, name="librsbint_find_critical_points") result(rc)
+    integer(c_int64_t), value, intent(in) :: part_handle
+    integer(c_int32_t), value, intent(in) :: use_degree_audit, max_cps
+    integer(c_int32_t), intent(out) :: out_ncps, counts_out(5), cp_types(*), cp_bond_attrs(*)
+    real(c_double),     intent(out) :: cp_coords(*), cp_vals(*), cp_hess_eigs(*)
+
+    type(c_ptr) :: pt_p
+    type(partition_t), pointer :: part
+    type(cp_network_t) :: net
+    type(error_t) :: err
+    real(dp), allocatable :: attr_pos(:,:), attr_val(:), attr_eigs(:,:)
+    integer(i32) :: na, i, ncopy, deg_depth
+
+    call clear_last_error()
+    out_ncps = 0_c_int32_t
+    counts_out = 0_c_int32_t
+    if (max_cps <= 0_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "max_cps must be positive")
+      rc = fail_rc(err); return
+    end if
+
+    call handle_lookup(int(part_handle, i64), HANDLE_KIND_PARTITION, pt_p, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(pt_p, part)
+
+    if (.not. associated(part%field) .or. part%nbasins <= 0_i32) then
+      call err%set(LIBRSBINT_ERR_UNSUPPORTED, &
+        "Critical-point discovery requires a gradient-field partition (QTAIM, ELF, or scalar field)")
+      rc = fail_rc(err); return
+    end if
+
+    na = part%nbasins
+    allocate(attr_pos(3, na), attr_val(na), attr_eigs(3, na))
+    do i = 1_i32, na
+      attr_pos(:, i)  = part%basins(i)%attractor_pos
+      attr_val(i)     = part%basins(i)%attractor_val
+      attr_eigs(:, i) = part%basins(i)%hess_eigs
+    end do
+
+    deg_depth = merge(3_i32, 0_i32, use_degree_audit /= 0_c_int32_t)
+    call discover_all_critical_points(part%field, na, attr_pos, attr_val, attr_eigs, &
+                                      part%bbox_min, part%bbox_max, net, err, &
+                                      degree_fallback_depth=deg_depth)
+    deallocate(attr_pos, attr_val, attr_eigs)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+
+    out_ncps      = int(net%n_cps, c_int32_t)
+    counts_out(1) = int(net%n_attractors, c_int32_t)
+    counts_out(2) = int(net%n_bonds,      c_int32_t)
+    counts_out(3) = int(net%n_rings,      c_int32_t)
+    counts_out(4) = int(net%n_cages,      c_int32_t)
+    counts_out(5) = int(net%poincare_hopf_residual, c_int32_t)
+
+    ncopy = min(net%n_cps, int(max_cps, i32))
+    do i = 1_i32, ncopy
+      cp_types(i)              = int(net%cps(i)%cp_type, c_int32_t)
+      cp_vals(i)               = real(net%cps(i)%val, c_double)
+      cp_coords(3*(i-1) + 1)   = real(net%cps(i)%pos(1), c_double)
+      cp_coords(3*(i-1) + 2)   = real(net%cps(i)%pos(2), c_double)
+      cp_coords(3*(i-1) + 3)   = real(net%cps(i)%pos(3), c_double)
+      cp_hess_eigs(3*(i-1) + 1) = real(net%cps(i)%hess_eigs(1), c_double)
+      cp_hess_eigs(3*(i-1) + 2) = real(net%cps(i)%hess_eigs(2), c_double)
+      cp_hess_eigs(3*(i-1) + 3) = real(net%cps(i)%hess_eigs(3), c_double)
+      cp_bond_attrs(2*(i-1) + 1) = int(net%cps(i)%bond_attr(1), c_int32_t)
+      cp_bond_attrs(2*(i-1) + 2) = int(net%cps(i)%bond_attr(2), c_int32_t)
+    end do
+    rc = LIBRSBINT_OK
+  end function c_find_critical_points
 
   integer(c_int32_t) function c_get_last_perf(timings_out, counts_out) &
       bind(C, name="librsbint_get_last_perf") result(rc)

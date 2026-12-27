@@ -1,5 +1,6 @@
 module librsbint_rdm
   use librsbint_kinds,            only: dp, i32, i64
+  use librsbint_config,           only: ISDF_MODE_OFF, ISDF_MODE_AUTO, ISDF_MODE_ON
   use librsbint_errors,           only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC, &
                                         LIBRSBINT_ERR_INVARIANT, LIBRSBINT_ERR_INTERNAL
   use librsbint_utils,            only: dgemm, dsyev, build_point_slot_map, sort_indices_by_dp
@@ -14,6 +15,7 @@ module librsbint_rdm
   use librsbint_localization,     only: localize_occupied_mos_pm
   use librsbint_exchange_hf,      only: compute_hf_exchange_from_orbitals, &
                                         COULOMB_BACKEND_DIRECT, COULOMB_BACKEND_FMM
+  use librsbint_isdf,             only: compute_rdm2_isdf
   use librsbint_mpi_context,      only: mpi_context_t, mpi_allreduce_sum_2d_dp, mpi_allreduce_max_i32
   use librsbint_timers,           only: perf_counters_t
   implicit none
@@ -497,7 +499,7 @@ contains
                                         w_xc, out_rank, diag_out, err, &
                                         backend, eps_fmm, kern_in, graph_in, eps_screen, &
                                         localize_core, max_mem_mb, fmm_batch_cap, slot_of_pt_in, &
-                                        mpi_ctx, perf)
+                                        mpi_ctx, perf, isdf_mode, isdf_rank_factor)
     type(quadrature_t),       intent(in)    :: quad
     type(gaussian_basis_t),   intent(in)    :: basis
     type(electronic_state_t), intent(in)    :: state
@@ -510,8 +512,8 @@ contains
     integer(i32),             intent(out)   :: out_rank
     type(rdm2_diagnostics_t), intent(out)   :: diag_out
     type(error_t),            intent(inout) :: err
-    integer(i32),             intent(in),    optional :: backend, fmm_batch_cap
-    real(dp),                 intent(in),    optional :: eps_fmm, eps_screen
+    integer(i32),             intent(in),    optional :: backend, fmm_batch_cap, isdf_mode
+    real(dp),                 intent(in),    optional :: eps_fmm, eps_screen, isdf_rank_factor
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
     logical,                  intent(in),    optional :: localize_core
@@ -525,14 +527,15 @@ contains
     type(nearfield_graph_t),  target  :: local_graph
     type(nearfield_graph_t),  pointer :: graph_ptr
     type(rdm2_factors_t) :: act_fac
-    real(dp), allocatable :: c_core(:,:), mo_core(:,:), mo_act(:,:), mo_nat(:,:)
+    real(dp), allocatable :: c_core(:,:), mo_core(:,:), mo_act(:,:), mo_nat(:,:), d2_xc(:,:,:,:)
     real(dp), allocatable :: occ_core(:), d1_sym(:,:), d1_eigs(:), work(:), p_buf(:), j_pair(:,:), w_ca(:,:)
     integer(i32), allocatable :: slot_of_pt(:)
     logical,  allocatable :: cell_act(:)
-    real(dp) :: n_elec_act, eps, escreen, work_query(1), c_tol, b_rel_tol, pmax_c, w_ca_fac
-    integer(i32) :: bk, b_cap, i, a, ic, lwork, info, rank, nprocs, pair_idx, istat, err_loc, err_glob
+    real(dp) :: n_elec_act, eps, escreen, work_query(1), c_tol, b_rel_tol, pmax_c, w_ca_fac, r_fac
+    integer(i32) :: bk, b_cap, i, a, p, q_i, r_i, s_i, ic, lwork, info, rank, nprocs, pair_idx, istat, err_loc, err_glob
+    integer(i32) :: imode, npair_act
     integer(i64) :: q, p0, p1, mem_mb
-    logical :: do_loc
+    logical :: do_loc, use_isdf
     type(error_t) :: sync_err
 
     w_xc = 0.0_dp; out_rank = 0_i32
@@ -548,12 +551,14 @@ contains
       return
     end if
 
-    bk      = COULOMB_BACKEND_FMM; if (present(backend))       bk      = backend
-    eps     = 1.0e-7_dp;           if (present(eps_fmm))       eps     = eps_fmm
-    escreen = 0.0_dp;              if (present(eps_screen))    escreen = max(0.0_dp, eps_screen)
-    do_loc  = .true.;              if (present(localize_core)) do_loc  = localize_core
-    b_cap   = 32_i32;              if (present(fmm_batch_cap)) b_cap   = max(1_i32, fmm_batch_cap)
-    mem_mb  = 4096_i64;            if (present(max_mem_mb))    mem_mb  = max(64_i64, max_mem_mb)
+    bk      = COULOMB_BACKEND_FMM; if (present(backend))          bk      = backend
+    eps     = 1.0e-7_dp;           if (present(eps_fmm))          eps     = eps_fmm
+    escreen = 0.0_dp;              if (present(eps_screen))       escreen = max(0.0_dp, eps_screen)
+    do_loc  = .true.;              if (present(localize_core))    do_loc  = localize_core
+    b_cap   = 32_i32;              if (present(fmm_batch_cap))    b_cap   = max(1_i32, fmm_batch_cap)
+    mem_mb  = 4096_i64;            if (present(max_mem_mb))       mem_mb  = max(64_i64, max_mem_mb)
+    imode   = ISDF_MODE_OFF;       if (present(isdf_mode))        imode   = isdf_mode
+    r_fac   = 6.0_dp;              if (present(isdf_rank_factor)) r_fac   = max(1.0_dp, isdf_rank_factor)
 
     if (bk /= COULOMB_BACKEND_DIRECT .and. bk /= COULOMB_BACKEND_FMM) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown Coulomb backend in compute_cas_rdm2_xc_matrix")
@@ -588,21 +593,49 @@ contains
       n_elec_act = n_elec_act + dm1_act(a, a)
     end do
 
-    call rdm2_validate_and_factorize(n_act, n_elec_act, dm1_act, dm2_act, ordering, &
-                                     .true., eig_tol, tol_invariant, act_fac, err)
-    if (.not. err%is_ok()) return
-    out_rank = act_fac%rank
-    diag_out = act_fac%diag
-
     call eval_mo_matrix_on_quad(quad, basis, n_act, &
                                 state%mo_coeff_alpha(:, n_core + 1_i32 : n_core + n_act), &
                                 mo_act, err)
     if (.not. err%is_ok()) return
 
-    call stream_factors_on_mo_grid(quad, mo_act, act_fac, basin_ids, nb, w_xc, err, &
-                                   backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
-                                   max_batch_factors=b_cap, max_mem_mb=mem_mb, &
-                                   slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf)
+    npair_act = n_act * (n_act + 1_i32) / 2_i32
+    use_isdf  = (imode == ISDF_MODE_ON) .or. (imode == ISDF_MODE_AUTO .and. npair_act > 250_i32)
+
+    if (use_isdf) then
+      allocate(d2_xc(n_act, n_act, n_act, n_act))
+      do s_i = 1_i32, n_act
+        do r_i = 1_i32, n_act
+          do q_i = 1_i32, n_act
+            do p = 1_i32, n_act
+              if (ordering == RDM_ORDER_CHEMIST) then
+                d2_xc(p, q_i, r_i, s_i) = dm2_act(p, q_i, r_i, s_i) - dm1_act(p, q_i) * dm1_act(r_i, s_i)
+              else
+                d2_xc(p, q_i, r_i, s_i) = dm2_act(p, r_i, q_i, s_i) - dm1_act(p, q_i) * dm1_act(r_i, s_i)
+              end if
+            end do
+          end do
+        end do
+      end do
+      call compute_rdm2_isdf(quad, n_act, mo_act, d2_xc, r_fac, basin_ids, nb, w_xc, err, &
+                             backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                             slot_of_pt_in=slot_of_pt_in, rank_used_out=out_rank)
+      deallocate(d2_xc)
+      diag_out%n_pairs_full = npair_act
+      diag_out%factor_rank  = out_rank
+    else
+      call rdm2_validate_and_factorize(n_act, n_elec_act, dm1_act, dm2_act, ordering, &
+                                       .true., eig_tol, tol_invariant, act_fac, err)
+      if (.not. err%is_ok()) then
+        deallocate(mo_act); return
+      end if
+      out_rank = act_fac%rank
+      diag_out = act_fac%diag
+
+      call stream_factors_on_mo_grid(quad, mo_act, act_fac, basin_ids, nb, w_xc, err, &
+                                     backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                                     max_batch_factors=b_cap, max_mem_mb=mem_mb, &
+                                     slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf)
+    end if
     if (.not. err%is_ok()) then
       deallocate(mo_act); return
     end if

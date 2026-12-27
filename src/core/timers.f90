@@ -78,8 +78,8 @@ contains
     mb = bytes / (1024.0_dp * 1024.0_dp)
   end function estimate_coulomb_memory_mb
 
-  ! Select safe FMM multi-density batch size nd respecting memory budget
-  ! Accounts for FMM3D internal multipole/local/plane-wave expansions (~1 KiB/pt/vec at eps~1e-7)
+  ! Select safe FMM multi-density batch size nd respecting memory budget.
+  ! Accounts for FMM3D internal multipole/local/plane-wave expansions (~4 KiB/pt/vec at eps~1e-7).
   pure integer(i32) function choose_fmm_batch_nd(nq, total_vecs, max_mem_mb, user_cap) result(nd)
     integer(i64), intent(in) :: nq
     integer(i32), intent(in) :: total_vecs
@@ -90,8 +90,8 @@ contains
 
     cap = 32_i32
     if (present(user_cap)) cap = max(1_i32, user_cap)
-    avail_bytes   = max(32.0_dp, real(max_mem_mb, dp) * 0.25_dp) * 1024.0_dp * 1024.0_dp
-    bytes_per_vec = max(1.0_dp, 768.0_dp * real(max(1_i64, nq), dp))
+    avail_bytes   = max(64.0_dp, real(max_mem_mb, dp) * 0.50_dp) * 1024.0_dp * 1024.0_dp
+    bytes_per_vec = max(1.0_dp, 4096.0_dp * real(max(1_i64, nq), dp))
     nd = int(min(real(cap, dp), max(1.0_dp, avail_bytes / bytes_per_vec)), i32)
     nd = max(1_i32, min(nd, max(1_i32, total_vecs)))
   end function choose_fmm_batch_nd

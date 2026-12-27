@@ -25,7 +25,33 @@ module librsbint_gauss_rules
                                      2.33956967286345519e-01_dp, 2.33956967286345519e-01_dp, &
                                      1.80380786524069359e-01_dp, 8.56622461895851367e-02_dp]
 
-  public :: gauss_legendre_01, box_tensor_rule, box_duffy_point_rule
+  ! Nested 1D Gauss-Kronrod (G2, K5) on [0, 1] (K5 exact to deg 7; embedded G2 at indices 2, 4 exact to deg 3)
+  real(dp), parameter :: GK5_X(5) = [ &
+    0.5_dp * (1.0_dp - sqrt(6.0_dp / 7.0_dp)), &
+    0.5_dp * (1.0_dp - sqrt(1.0_dp / 3.0_dp)), &
+    0.5_dp, &
+    0.5_dp * (1.0_dp + sqrt(1.0_dp / 3.0_dp)), &
+    0.5_dp * (1.0_dp + sqrt(6.0_dp / 7.0_dp)) ]
+  real(dp), parameter :: GK5_WK(5) = [ &
+    49.0_dp / 495.0_dp, 27.0_dp / 110.0_dp, 14.0_dp / 45.0_dp, 27.0_dp / 110.0_dp, 49.0_dp / 495.0_dp ]
+  real(dp), parameter :: GK5_WG(5) = [ 0.0_dp, 0.5_dp, 0.0_dp, 0.5_dp, 0.0_dp ]
+
+  ! Nested 1D Gauss-Kronrod (G3, K7) on [0, 1] (K7 exact to deg 11; embedded G3 at indices 2, 4, 6 exact to deg 5)
+  real(dp), parameter :: GK7_X(7) = [ &
+    1.97543656459898687e-02_dp, 1.12701665379258298e-01_dp, 2.82878125326598728e-01_dp, &
+    5.00000000000000000e-01_dp, 7.17121874673401272e-01_dp, 8.87298334620741702e-01_dp, &
+    9.80245634354010131e-01_dp ]
+  real(dp), parameter :: GK7_WK(7) = [ &
+    5.23281130132335556e-02_dp, 1.34244044934166973e-01_dp, 2.00698707387980596e-01_dp, &
+    2.25458269329237793e-01_dp, 2.00698707387980596e-01_dp, 1.34244044934166973e-01_dp, &
+    5.23281130132335556e-02_dp ]
+  real(dp), parameter :: GK7_WG(7) = [ &
+    0.0_dp, 2.77777777777777846e-01_dp, 0.0_dp, 4.44444444444444420e-01_dp, 0.0_dp, &
+    2.77777777777777846e-01_dp, 0.0_dp ]
+
+  public :: gauss_legendre_01, gk5_01, gk7_01
+  public :: box_tensor_rule, box_gk5_nested_rule, box_minimal_cube_rule, box_minimal_cube_npts
+  public :: box_duffy_point_rule
 
 contains
 
@@ -77,6 +103,20 @@ contains
     end select
   end subroutine gauss_legendre_01
 
+  pure subroutine gk5_01(x, wk, wg)
+    real(dp), intent(out) :: x(5), wk(5), wg(5)
+    x  = GK5_X
+    wk = GK5_WK
+    wg = GK5_WG
+  end subroutine gk5_01
+
+  pure subroutine gk7_01(x, wk, wg)
+    real(dp), intent(out) :: x(7), wk(7), wg(7)
+    x  = GK7_X
+    wk = GK7_WK
+    wg = GK7_WG
+  end subroutine gk7_01
+
   ! 3D tensor-product Gauss-Legendre rule on box [xmin, xmax]
   pure subroutine box_tensor_rule(xmin, xmax, order, pts, wts)
     real(dp),     intent(in)  :: xmin(3), xmax(3)
@@ -106,6 +146,170 @@ contains
       end do
     end do
   end subroutine box_tensor_rule
+
+  ! 3D nested Gauss-Kronrod (G2, K5) rule on box [xmin, xmax]:
+  ! Returns 125 points with BOTH Kronrod weights w_hi (exact deg 7) and embedded G2 weights w_lo (exact deg 3).
+  pure subroutine box_gk5_nested_rule(xmin, xmax, pts, w_hi, w_lo)
+    real(dp), intent(in)  :: xmin(3), xmax(3)
+    real(dp), intent(out) :: pts(3, 125), w_hi(125), w_lo(125)
+    real(dp) :: span(3), vol, xx, yy, zz, wk_yz, wg_yz
+    integer(i32) :: ix, iy, iz, idx
+
+    span = xmax - xmin
+    vol  = span(1) * span(2) * span(3)
+    idx  = 0_i32
+    do iz = 1_i32, 5_i32
+      zz = xmin(3) + GK5_X(iz) * span(3)
+      do iy = 1_i32, 5_i32
+        yy    = xmin(2) + GK5_X(iy) * span(2)
+        wk_yz = vol * GK5_WK(iy) * GK5_WK(iz)
+        wg_yz = vol * GK5_WG(iy) * GK5_WG(iz)
+        do ix = 1_i32, 5_i32
+          xx = xmin(1) + GK5_X(ix) * span(1)
+          idx = idx + 1_i32
+          pts(1, idx) = xx
+          pts(2, idx) = yy
+          pts(3, idx) = zz
+          w_hi(idx)   = wk_yz * GK5_WK(ix)
+          w_lo(idx)   = wg_yz * GK5_WG(ix)
+        end do
+      end do
+    end do
+  end subroutine box_gk5_nested_rule
+
+  ! Point count for minimal symmetric positive-weight 3D cube cubature rules:
+  !   order <= 2: 8 pts (GL2, deg 3)
+  !   order == 3: 14 pts (Hammer-Stroud, deg 5 — vs 27 for GL3)
+  !   order == 4: 34 pts (Symmetric positive deg 7 — vs 64 for GL4)
+  !   order >= 5: falls back to tensor GL (order^3)
+  pure integer(i32) function box_minimal_cube_npts(order) result(npts)
+    integer(i32), intent(in) :: order
+    if (order == 3_i32) then
+      npts = 14_i32
+    else if (order == 4_i32) then
+      npts = 34_i32
+    else
+      npts = order * order * order
+    end if
+  end function box_minimal_cube_npts
+
+  ! Minimal symmetric strictly-interior positive-weight 3D cube cubature on [xmin, xmax].
+  pure subroutine box_minimal_cube_rule(xmin, xmax, order, npts, pts, wts)
+    real(dp),     intent(in)  :: xmin(3), xmax(3)
+    integer(i32), intent(in)  :: order
+    integer(i32), intent(out) :: npts
+    real(dp),     intent(out) :: pts(:,:), wts(:)
+
+    ! Hammer-Stroud 14-pt exact degree-5 rule on [-1,1]^3 (normalized weights sum to 1)
+    real(dp), parameter :: HS5_A = sqrt(19.0_dp / 30.0_dp)
+    real(dp), parameter :: HS5_B = sqrt(19.0_dp / 33.0_dp)
+    real(dp), parameter :: HS5_WA = 40.0_dp / 361.0_dp
+    real(dp), parameter :: HS5_WB = 121.0_dp / 2888.0_dp
+
+    ! Verified 34-pt strictly-interior positive-weight exact degree-7 rule on [-1,1]^3
+    real(dp), parameter :: M7_A  = 9.78066174566865509e-01_dp
+    real(dp), parameter :: M7_B  = 8.58345274135830616e-01_dp
+    real(dp), parameter :: M7_C1 = 7.75358094566221734e-01_dp
+    real(dp), parameter :: M7_C2 = 4.09608757576857274e-01_dp
+    real(dp), parameter :: M7_W1 = 2.65938634904915976e-02_dp
+    real(dp), parameter :: M7_W2 = 1.85222656815350502e-02_dp
+    real(dp), parameter :: M7_W3 = 2.00639713243067827e-02_dp
+    real(dp), parameter :: M7_W4 = 5.72072325355219360e-02_dp
+
+    real(dp) :: ctr(3), half(3), vol, s1, s2, s3
+    integer(i32) :: idx, ax, i1, i2, i3
+
+    ctr  = 0.5_dp * (xmin + xmax)
+    half = 0.5_dp * (xmax - xmin)
+    vol  = (xmax(1) - xmin(1)) * (xmax(2) - xmin(2)) * (xmax(3) - xmin(3))
+
+    if (order == 3_i32) then
+      npts = 14_i32
+      idx  = 0_i32
+      do ax = 1_i32, 3_i32
+        do i1 = -1_i32, 1_i32, 2_i32
+          idx = idx + 1_i32
+          pts(:, idx) = ctr
+          pts(ax, idx) = ctr(ax) + real(i1, dp) * HS5_A * half(ax)
+          wts(idx) = vol * HS5_WA
+        end do
+      end do
+      do i3 = -1_i32, 1_i32, 2_i32
+        do i2 = -1_i32, 1_i32, 2_i32
+          do i1 = -1_i32, 1_i32, 2_i32
+            idx = idx + 1_i32
+            pts(1, idx) = ctr(1) + real(i1, dp) * HS5_B * half(1)
+            pts(2, idx) = ctr(2) + real(i2, dp) * HS5_B * half(2)
+            pts(3, idx) = ctr(3) + real(i3, dp) * HS5_B * half(3)
+            wts(idx)    = vol * HS5_WB
+          end do
+        end do
+      end do
+    else if (order == 4_i32) then
+      npts = 34_i32
+      idx  = 0_i32
+      ! 6 axis points
+      do ax = 1_i32, 3_i32
+        do i1 = -1_i32, 1_i32, 2_i32
+          idx = idx + 1_i32
+          pts(:, idx) = ctr
+          pts(ax, idx) = ctr(ax) + real(i1, dp) * M7_A * half(ax)
+          wts(idx) = vol * M7_W1
+        end do
+      end do
+      ! 12 edge-plane points (+-b, +-b, 0) and cyclic permutations
+      do ax = 1_i32, 3_i32
+        do i1 = -1_i32, 1_i32, 2_i32
+          do i2 = -1_i32, 1_i32, 2_i32
+            idx = idx + 1_i32
+            pts(:, idx) = ctr
+            s1 = real(i1, dp) * M7_B; s2 = real(i2, dp) * M7_B
+            if (ax == 1_i32) then
+              pts(2, idx) = ctr(2) + s1 * half(2); pts(3, idx) = ctr(3) + s2 * half(3)
+            else if (ax == 2_i32) then
+              pts(1, idx) = ctr(1) + s1 * half(1); pts(3, idx) = ctr(3) + s2 * half(3)
+            else
+              pts(1, idx) = ctr(1) + s1 * half(1); pts(2, idx) = ctr(2) + s2 * half(2)
+            end if
+            wts(idx) = vol * M7_W2
+          end do
+        end do
+      end do
+      ! 8 outer corner points
+      do i3 = -1_i32, 1_i32, 2_i32
+        s3 = real(i3, dp) * M7_C1
+        do i2 = -1_i32, 1_i32, 2_i32
+          s2 = real(i2, dp) * M7_C1
+          do i1 = -1_i32, 1_i32, 2_i32
+            s1 = real(i1, dp) * M7_C1
+            idx = idx + 1_i32
+            pts(1, idx) = ctr(1) + s1 * half(1)
+            pts(2, idx) = ctr(2) + s2 * half(2)
+            pts(3, idx) = ctr(3) + s3 * half(3)
+            wts(idx)    = vol * M7_W3
+          end do
+        end do
+      end do
+      ! 8 inner corner points
+      do i3 = -1_i32, 1_i32, 2_i32
+        s3 = real(i3, dp) * M7_C2
+        do i2 = -1_i32, 1_i32, 2_i32
+          s2 = real(i2, dp) * M7_C2
+          do i1 = -1_i32, 1_i32, 2_i32
+            s1 = real(i1, dp) * M7_C2
+            idx = idx + 1_i32
+            pts(1, idx) = ctr(1) + s1 * half(1)
+            pts(2, idx) = ctr(2) + s2 * half(2)
+            pts(3, idx) = ctr(3) + s3 * half(3)
+            wts(idx)    = vol * M7_W4
+          end do
+        end do
+      end do
+    else
+      npts = order * order * order
+      call box_tensor_rule(xmin, xmax, order, pts(:, 1:npts), wts(1:npts))
+    end if
+  end subroutine box_minimal_cube_rule
 
   ! 6-pyramid Duffy coordinate transformation on box [xmin, xmax] with singular apex r0 inside/on box.
   subroutine box_duffy_point_rule(xmin, xmax, r0, order, npts, pts, wts)

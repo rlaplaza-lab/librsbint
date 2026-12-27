@@ -1,9 +1,10 @@
 module librsbint_attractors
   use librsbint_kinds,           only: dp, i32, i64
   use librsbint_errors,          only: error_t, LIBRSBINT_ERR_ALLOC, LIBRSBINT_ERR_INTERNAL
-  use librsbint_field_api,       only: field_t, field_eval_batch
+  use librsbint_field_api,       only: field_t, FIELD_ELF, field_eval_batch, field_eval_flow_batch
   use librsbint_partition,       only: partition_t, basin_t, PART_KIND_ELF, partition_update_hash
   use librsbint_critical_points, only: find_critical_point, CP_MODE_MAXIMUM, CP_TYPE_ATTRACTOR
+  use librsbint_discrete_morse,  only: discrete_morse_3d_maxima_persistence
   implicit none
   private
 
@@ -34,11 +35,13 @@ contains
     integer(i32),  intent(in), optional :: ngrid_axis
     real(dp),      intent(in), optional :: merge_tol, min_val
 
-    integer(i32) :: ng, ix, iy, iz, i, j, k, natom, nseeds, max_seeds, idx, dx, dy, dz
-    real(dp) :: mtol, fmin, h(3), d2
+    integer(i32) :: ng, ix, iy, iz, i, j, k, natom, nseeds, max_seeds, idx, n_dm
+    real(dp) :: mtol, fmin, h(3), d2, ptol
     integer(i32) :: nfound, istat
-    logical :: is_local_max, is_dup, any_err
+    logical :: is_dup, any_err
     real(dp), allocatable :: gpts(:,:), gvals(:), grid3d(:,:,:), seeds(:,:)
+    real(dp), allocatable :: dm_val(:), dm_pers(:)
+    integer(i32), allocatable :: dm_ijk(:,:)
     real(dp), allocatable :: seed_pos(:,:), seed_val(:), seed_eigs(:,:)
     integer(i32), allocatable :: seed_type(:)
     logical, allocatable :: seed_conv(:)
@@ -128,31 +131,20 @@ contains
       end do
     end if
 
-    do iz = 2_i32, ng - 1_i32
-      do iy = 2_i32, ng - 1_i32
-        do ix = 2_i32, ng - 1_i32
-          if (grid3d(ix, iy, iz) < fmin) cycle
-          is_local_max = .true.
-          outer_nb: do dz = -1_i32, 1_i32
-            do dy = -1_i32, 1_i32
-              do dx = -1_i32, 1_i32
-                if (dx == 0_i32 .and. dy == 0_i32 .and. dz == 0_i32) cycle
-                if (grid3d(ix + dx, iy + dy, iz + dz) > grid3d(ix, iy, iz)) then
-                  is_local_max = .false.
-                  exit outer_nb
-                end if
-              end do
-            end do
-          end do outer_nb
-          if (is_local_max .and. nseeds < max_seeds) then
-            nseeds = nseeds + 1_i32
-            seeds(1, nseeds) = bbox_min(1) + real(ix - 1_i32, dp) * h(1)
-            seeds(2, nseeds) = bbox_min(2) + real(iy - 1_i32, dp) * h(2)
-            seeds(3, nseeds) = bbox_min(3) + real(iz - 1_i32, dp) * h(3)
-          end if
-        end do
-      end do
+    ! Discrete Morse + 0D superlevel-set persistence seeding (filters flat-plateau noise)
+    ptol = merge(1.0e-3_dp, 1.0e-7_dp, is_elf)
+    allocate(dm_ijk(3, max_seeds), dm_val(max_seeds), dm_pers(max_seeds))
+    call discrete_morse_3d_maxima_persistence(ng, ng, ng, grid3d, fmin, ptol, &
+                                              max_seeds, n_dm, dm_ijk, dm_val, dm_pers)
+    do i = 1_i32, n_dm
+      if (nseeds < max_seeds) then
+        nseeds = nseeds + 1_i32
+        seeds(1, nseeds) = bbox_min(1) + real(dm_ijk(1, i) - 1_i32, dp) * h(1)
+        seeds(2, nseeds) = bbox_min(2) + real(dm_ijk(2, i) - 1_i32, dp) * h(2)
+        seeds(3, nseeds) = bbox_min(3) + real(dm_ijk(3, i) - 1_i32, dp) * h(3)
+      end if
     end do
+    deallocate(dm_ijk, dm_val, dm_pers)
 
     ! 2. Converge independent seeds in parallel, then deduplicate deterministically
     allocate(seed_pos(3, max(1_i32, nseeds)), seed_val(max(1_i32, nseeds)), &
@@ -317,8 +309,147 @@ contains
                              err=err, ngrid_axis=ng)
     if (.not. err%is_ok()) return
 
+    call certify_trapping_radii(fld, part%basins, part%nbasins, err)
+    if (.not. err%is_ok()) return
+
     call partition_update_hash(part)
     call err%clear()
   end subroutine partition_from_field
+
+  ! Compute certified positively-invariant trapping ball radius trap_radius (and nuclear beta_radius)
+  ! around each discovered attractor using a 26-direction spherical shell + radial monotonicity check
+  ! on the monotone-conditioned flow field. Guarantees no foreign attractor or saddle lies inside.
+  subroutine certify_trapping_radii(fld, basins, nbasins, err)
+    type(field_t), intent(in)    :: fld
+    type(basin_t), intent(inout) :: basins(:)
+    integer(i32),  intent(in)    :: nbasins
+    type(error_t), intent(inout) :: err
+
+    integer(i32), parameter :: NDIR = 26_i32
+    real(dp),     parameter :: R_TRAP_MAX = 1.5_dp
+    real(dp),     parameter :: R_TRAP_MIN = 0.03_dp
+    real(dp),     parameter :: SAFETY_FAC = 0.75_dp
+
+    real(dp) :: dirs(3, NDIR), shell_pts(3, NDIR), f_sh(NDIR), g_sh(3, NDIR), p_sh(NDIR)
+    real(dp) :: f_attr(1), p_attr(1), pos_k(3, 1)
+    real(dp) :: r_hi, r_lo, r_mid, r_cert, d_other, d_k, inv_n, dot_in, r_check
+    integer(i32) :: k, j, ix, iy, iz, id, it
+    logical :: ok_shell
+
+    if (nbasins <= 0_i32) then
+      call err%clear(); return
+    end if
+
+    id = 0_i32
+    do iz = -1_i32, 1_i32
+      do iy = -1_i32, 1_i32
+        do ix = -1_i32, 1_i32
+          if (ix == 0_i32 .and. iy == 0_i32 .and. iz == 0_i32) cycle
+          id = id + 1_i32
+          inv_n = 1.0_dp / sqrt(real(ix*ix + iy*iy + iz*iz, dp))
+          dirs(:, id) = [real(ix, dp), real(iy, dp), real(iz, dp)] * inv_n
+        end do
+      end do
+    end do
+
+    do k = 1_i32, nbasins
+      basins(k)%trap_radius = 0.0_dp
+      basins(k)%beta_radius = 0.0_dp
+      pos_k(:, 1) = basins(k)%attractor_pos
+      call field_eval_flow_batch(fld, pos_k, f_attr, phys_val=p_attr, err=err)
+      if (.not. err%is_ok()) return
+
+      d_other = R_TRAP_MAX / 0.45_dp
+      do j = 1_i32, nbasins
+        if (j == k) cycle
+        d_k = sqrt(sum((basins(k)%attractor_pos - basins(j)%attractor_pos)**2))
+        if (d_k < d_other) d_other = d_k
+      end do
+      r_hi = min(R_TRAP_MAX, 0.85_dp * d_other)
+      if (r_hi < R_TRAP_MIN) cycle
+
+      ! Binary search largest r in [0, r_hi] where all 26 shell points point strictly inward
+      r_lo   = 0.0_dp
+      r_cert = 0.0_dp
+      do it = 1_i32, 8_i32
+        r_mid = 0.5_dp * (r_lo + r_hi)
+        if (it == 1_i32) r_mid = r_hi
+        if (r_mid < R_TRAP_MIN) exit
+        do id = 1_i32, NDIR
+          shell_pts(:, id) = basins(k)%attractor_pos + r_mid * dirs(:, id)
+        end do
+        call field_eval_flow_batch(fld, shell_pts, f_sh, flow_grad=g_sh, phys_val=p_sh, err=err)
+        if (.not. err%is_ok()) return
+
+        ok_shell = .true.
+        do id = 1_i32, NDIR
+          ! Inward radial component: grad F_tilde . (-dir) > 0
+          dot_in = -dot_product(g_sh(:, id), dirs(:, id))
+          if (fld%kind == FIELD_ELF .and. basins(k)%is_nuclear) then
+            if (dot_in <= 1.0e-9_dp .or. p_sh(id) <= 0.50_dp .or. f_sh(id) > f_attr(1) + 1.0e-6_dp) then
+              ok_shell = .false.; exit
+            end if
+          else
+            if (dot_in <= 1.0e-7_dp .or. f_sh(id) > f_attr(1) + 1.0e-10_dp) then
+              ok_shell = .false.; exit
+            end if
+          end if
+        end do
+
+        ! Also verify midpoint shell (0.5 * r_mid) has strictly inward gradient (or flat ELF 1s core plateau)
+        if (ok_shell) then
+          r_check = 0.5_dp * r_mid
+          do id = 1_i32, NDIR
+            shell_pts(:, id) = basins(k)%attractor_pos + r_check * dirs(:, id)
+          end do
+          call field_eval_flow_batch(fld, shell_pts, f_sh, flow_grad=g_sh, phys_val=p_sh, err=err)
+          if (.not. err%is_ok()) return
+          do id = 1_i32, NDIR
+            dot_in = -dot_product(g_sh(:, id), dirs(:, id))
+            if (fld%kind == FIELD_ELF .and. basins(k)%is_nuclear) then
+              if ((dot_in <= 0.0_dp .and. p_sh(id) <= 0.98_dp) .or. &
+                  p_sh(id) <= 0.60_dp .or. f_sh(id) > f_attr(1) + 1.0e-6_dp) then
+                ok_shell = .false.; exit
+              end if
+            else
+              if (dot_in <= 1.0e-7_dp .or. f_sh(id) > f_attr(1) + 1.0e-10_dp) then
+                ok_shell = .false.; exit
+              end if
+            end if
+          end do
+        end if
+
+        if (ok_shell) then
+          r_cert = r_mid
+          r_lo   = r_mid
+          if (it == 1_i32) exit
+        else
+          r_hi = r_mid
+        end if
+      end do
+
+      if (r_cert >= R_TRAP_MIN) then
+        basins(k)%trap_radius = SAFETY_FAC * r_cert
+        if (basins(k)%is_nuclear) then
+          basins(k)%beta_radius = min(0.85_dp * basins(k)%trap_radius, 0.70_dp)
+        end if
+      end if
+    end do
+
+    ! Enforce strict pairwise disjointness of certified nuclear beta-spheres (r_i + r_j <= 0.90 * d_ij)
+    do k = 1_i32, nbasins
+      if (basins(k)%beta_radius <= 0.0_dp) cycle
+      do j = k + 1_i32, nbasins
+        if (basins(j)%beta_radius <= 0.0_dp) cycle
+        d_k = sqrt(sum((basins(k)%attractor_pos - basins(j)%attractor_pos)**2))
+        if (basins(k)%beta_radius + basins(j)%beta_radius > 0.90_dp * d_k .and. d_k > 1.0e-12_dp) then
+          r_mid = (0.90_dp * d_k) / (basins(k)%beta_radius + basins(j)%beta_radius)
+          basins(k)%beta_radius = basins(k)%beta_radius * r_mid
+          basins(j)%beta_radius = basins(j)%beta_radius * r_mid
+        end if
+      end do
+    end do
+    call err%clear()
+  end subroutine certify_trapping_radii
 
 end module librsbint_attractors

@@ -449,6 +449,32 @@ int32_t librsbint_set_iqa_options(
     int32_t fmm_batch_cap             /* max simultaneous FMM3D density vectors nd (e.g. 32) */
 );
 
+/* Advanced quadrature, multipole, analytic row-sum, and ISDF/THC options (-1 / <=0 leaves unchanged) */
+int32_t librsbint_set_advanced_options(
+    int32_t cutcell_mode,             /* 0=off, 1=implicit (default), 2=all (incl. gradient-flow) */
+    int32_t rule_family,              /* 0=tensor_gl (default), 1=minimal */
+    int32_t use_beta_spheres,         /* 0=off, 1=on (default) */
+    int32_t use_tail_frusta,          /* 0=off (default), 1=on */
+    int32_t use_multipole_farfield,   /* 0=off, 1=on (default) */
+    int32_t use_analytic_rowsum,      /* 0=off (default, preserves J+X cancellation), 1=on */
+    int32_t isdf_mode,                /* 0=off, 1=auto (default), 2=on */
+    double isdf_rank_factor           /* >0 sets ISDF rank factor (default 6.0); <=0 unchanged */
+);
+
+/* Complete critical-point topology discovery (attractors, BCPs+bond paths, RCPs, CCPs, Poincare-Hopf) */
+int32_t librsbint_find_critical_points(
+    librsbint_handle_t part_handle,
+    int32_t use_degree_audit,         /* 1=Brouwer-Kronecker degree audit if Poincare-Hopf != 0 */
+    int32_t max_cps,
+    int32_t *out_ncps,
+    int32_t *counts_out,              /* length 5: [n_attr, n_bond, n_ring, n_cage, poincare_hopf_res] */
+    int32_t *cp_types,                /* length max_cps: -3=(3,-3), -1=(3,-1), +1=(3,+1), +3=(3,+3) */
+    double *cp_coords,                /* (max_cps, 3) C-order */
+    double *cp_vals,                  /* length max_cps */
+    double *cp_hess_eigs,             /* (max_cps, 3) C-order */
+    int32_t *cp_bond_attrs            /* (max_cps, 2) C-order: 1-based attractor slots for BCPs, else 0 */
+);
+
 int32_t librsbint_get_last_perf(
     double *timings_out,              /* length 8: [t_1e, t_coulomb, t_fmm, t_near, t_loc, t_exch, t_xc, t_tot] */
     int64_t *counts_out               /* length 3: [n_fmm_calls, n_pairs_total, n_pairs_kept] */

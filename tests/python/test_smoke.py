@@ -113,3 +113,76 @@ def test_input_validation_and_helpers() -> None:
 def test_compensated_sum() -> None:
     vals = np.array([1e12] + [1e-3] * 100 + [-1e12], dtype=np.float64)
     assert np.isclose(librsbint.compensated_sum(vals), 0.1, atol=1e-13)
+
+
+def test_critical_points_and_advanced_options_h2() -> None:
+    """Smoke test Partition.critical_points() and advanced quadrature/electrostatics on H2."""
+    coords = np.array([[0.0, 0.0, -0.7], [0.0, 0.0, 0.7]], dtype=np.float64)
+    alpha = 1.5
+    s12 = float(np.exp(-0.5 * alpha * (1.4**2)))
+    ovlp = np.array([[1.0, s12], [s12, 1.0]], dtype=np.float64)
+    c_bond = np.array([[1.0 / np.sqrt(2.0 * (1.0 + s12))], [1.0 / np.sqrt(2.0 * (1.0 + s12))]])
+    dm_a = c_bond @ c_bond.T
+    with (
+        librsbint.System(np.array([1, 1], dtype=np.int32), coords) as sys,
+        librsbint.GaussianBasis(
+            coords_bohr=coords,
+            shell_centers=np.array([0, 1], dtype=np.int32),
+            shell_ang_mom=np.array([0, 0], dtype=np.int32),
+            shell_is_spherical=np.array([1, 1], dtype=np.int32),
+            shell_prim_offsets=np.array([0, 1, 2], dtype=np.int32),
+            prim_exponents=np.array([alpha, alpha], dtype=np.float64),
+            prim_coeffs=np.array([1.0, 1.0], dtype=np.float64),
+            norm_mode=1,
+        ) as bas,
+        librsbint.ElectronicState(
+            ovlp, dm_a, dm_a, 1.0, 1.0, mo_coeff_alpha=c_bond, mo_occ_alpha=np.array([1.0])
+        ) as st,
+        librsbint.Partition.qtaim(sys, bas, st, ngrid_axis=9) as part,
+    ):
+        cp_rep = part.critical_points(use_degree_audit=True)
+        assert cp_rep.n_attractors == 2
+        assert cp_rep.n_bonds == 1
+        assert cp_rep.poincare_hopf_satisfied
+        bcp = cp_rep.by_type("bond")[0]
+        assert np.allclose(bcp.coords_bohr, [0.0, 0.0, 0.0], atol=1e-4)
+        assert bcp.bond_attractors is not None
+        assert set(bcp.bond_attractors) == {0, 1}
+        assert "Poincare-Hopf: OK" in cp_rep.summary()
+
+        # Verify Grid.build + run_iqa with advanced options (minimal, beta_spheres, multipoles)
+        with librsbint.Grid.build(
+            sys,
+            bas,
+            st,
+            part,
+            atol=5e-3,
+            max_depth=3,
+            max_points=8000,
+            rule_order=3,
+            cutcell_mode="all",
+            use_beta_spheres=True,
+            use_tail_frusta=True,
+        ) as grid:
+            res = librsbint.run_iqa(
+                sys,
+                bas,
+                st,
+                part,
+                grid=grid,
+                method="hf",
+                backend="direct",
+                use_multipoles=True,
+                use_analytic_rowsum=True,
+                isdf_mode="off",
+            )
+            assert np.isclose(np.sum(res.populations), 2.0, atol=2e-2)
+            assert abs(res.diagnostics["assembly_residual"]) < 1e-10
+
+        # Invalid option values must raise ValueError cleanly
+        with pytest.raises(ValueError, match="cutcell_mode"):
+            librsbint.Grid.build(sys, bas, st, part, cutcell_mode="invalid")
+        with pytest.raises(ValueError, match="rule_family"):
+            librsbint.Grid.build(sys, bas, st, part, rule_family="invalid")
+        with pytest.raises(ValueError, match="isdf_mode"):
+            librsbint.run_iqa(sys, bas, st, part, isdf_mode="invalid")

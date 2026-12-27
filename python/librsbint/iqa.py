@@ -16,6 +16,7 @@ from .results import Results
 BACKEND_MAP = {"direct": 0, "fmm": 1}
 NUCLEAR_POLICY_MAP = {"separate": 0, "by_basin": 1, "auto": 1}
 RDM_ORDER_MAP = {"chemist": 1, "physicist": 2}
+ISDF_MODE_MAP = {"off": 0, "auto": 1, "on": 2}
 
 DFT_FUNCTIONAL_PRESETS: dict[str, tuple[list[int], list[float]]] = {
     "lda": ([1, 7], [1.0, 1.0]),
@@ -138,11 +139,16 @@ def hf_exchange(
     eps_screen: float = 1e-6,
     max_memory_mb: int = 4096,
     fmm_batch_cap: int = 32,
+    isdf_mode: str = "auto",
+    isdf_rank_factor: float = 6.0,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float | str | bool]:
     """Compute exact HF/KS exchange matrix X_AB and localization/delocalization indices."""
     ffi, lib = get_ffi_and_lib()
     resolved_backend = resolve_backend(backend)
+    isdf_key = isdf_mode.strip().lower()
+    if isdf_key not in ISDF_MODE_MAP:
+        raise ValueError(f"Unknown isdf_mode {isdf_mode!r}; expected 'off', 'auto', or 'on'")
 
     check_status(
         lib.librsbint_set_iqa_options(
@@ -150,6 +156,11 @@ def hf_exchange(
             float(eps_screen),
             int(max_memory_mb),
             int(fmm_batch_cap),
+        )
+    )
+    check_status(
+        lib.librsbint_set_advanced_options(
+            -1, -1, -1, -1, -1, -1, ISDF_MODE_MAP[isdf_key], float(isdf_rank_factor)
         )
     )
 
@@ -225,6 +236,14 @@ def run_iqa(
     max_depth: int | None = None,
     max_points: int | None = None,
     rule_order: int | None = None,
+    cutcell_mode: str = "implicit",
+    rule_family: str = "tensor_gl",
+    use_beta_spheres: bool = True,
+    use_tail_frusta: bool = False,
+    use_multipoles: bool = True,
+    use_analytic_rowsum: bool = False,
+    isdf_mode: str = "auto",
+    isdf_rank_factor: float = 6.0,
     max_basins: int = 256,
 ) -> Results:
     """Run full real-space IQA energy decomposition on ANY real-space Partition."""
@@ -300,6 +319,10 @@ def run_iqa(
                 "(nmo,nmo) and (nmo,nmo,nmo,nmo)"
             )
 
+    isdf_key = isdf_mode.strip().lower()
+    if isdf_key not in ISDF_MODE_MAP:
+        raise ValueError(f"Unknown isdf_mode {isdf_mode!r}; expected 'off', 'auto', or 'on'")
+
     owns_grid = grid is None
     if owns_grid:
         active_grid = (
@@ -313,6 +336,10 @@ def run_iqa(
                 max_depth=max_depth,
                 max_points=max_points,
                 rule_order=rule_order,
+                cutcell_mode=cutcell_mode,
+                rule_family=rule_family,
+                use_beta_spheres=use_beta_spheres,
+                use_tail_frusta=use_tail_frusta,
             )
             if quality is not None
             else Grid.build(
@@ -324,6 +351,10 @@ def run_iqa(
                 max_depth=5 if max_depth is None else max_depth,
                 max_points=60000 if max_points is None else max_points,
                 rule_order=4 if rule_order is None else rule_order,
+                cutcell_mode=cutcell_mode,
+                rule_family=rule_family,
+                use_beta_spheres=use_beta_spheres,
+                use_tail_frusta=use_tail_frusta,
             )
         )
     else:
@@ -339,6 +370,18 @@ def run_iqa(
                 float(eps_screen),
                 int(max_memory_mb),
                 int(fmm_batch_cap),
+            )
+        )
+        check_status(
+            lib.librsbint_set_advanced_options(
+                -1,
+                -1,
+                -1,
+                -1,
+                1 if use_multipoles else 0,
+                1 if use_analytic_rowsum else 0,
+                ISDF_MODE_MAP[isdf_key],
+                float(isdf_rank_factor),
             )
         )
         grouped, group_labels, group_membership = _configure_basin_groups(

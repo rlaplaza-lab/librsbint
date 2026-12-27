@@ -1,29 +1,51 @@
 module librsbint_adaptive
-  use librsbint_kinds,      only: dp, i32, i64
-  use librsbint_config,     only: DEFAULT_QUAD_ATOL, DEFAULT_QUAD_RTOL, DEFAULT_QUAD_INIT_LEVEL, &
-                                  DEFAULT_QUAD_MAX_DEPTH, DEFAULT_QUAD_MAX_POINTS, DEFAULT_QUAD_RULE_ORDER
-  use librsbint_errors,     only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
-  use librsbint_labels,     only: BASIN_AMBIGUOUS
-  use librsbint_utils,      only: sort_indices_by_dp
-  use librsbint_cell,       only: octree_cell_t, CELL_STATE_INTERIOR, CELL_STATE_EXTERIOR
-  use librsbint_partition,  only: partition_t
-  use librsbint_octree,     only: octree_t, octree_init_uniform, octree_classify_all, &
-                                  octree_refine_mask
-  use librsbint_field_api,  only: field_t
-  use librsbint_cell_rules, only: eval_cell_points_classified, eval_cell_rule_scalar
-  use librsbint_omp_utils,  only: compensated_sum_dp
+  use librsbint_kinds,          only: dp, i32, i64
+  use librsbint_config,         only: DEFAULT_QUAD_ATOL, DEFAULT_QUAD_RTOL, DEFAULT_QUAD_INIT_LEVEL, &
+                                      DEFAULT_QUAD_MAX_DEPTH, DEFAULT_QUAD_MAX_POINTS, DEFAULT_QUAD_RULE_ORDER, &
+                                      RULE_FAMILY_TENSOR_GL, RULE_FAMILY_MINIMAL, &
+                                      CUTCELL_MODE_OFF, CUTCELL_MODE_IMPLICIT, CUTCELL_MODE_ALL
+  use librsbint_errors,         only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
+  use librsbint_labels,         only: CLASS_OK, BASIN_AMBIGUOUS
+  use librsbint_utils,          only: sort_indices_by_dp
+  use librsbint_cell,           only: octree_cell_t, octree_lookup_t, &
+                                      CELL_STATE_INTERIOR, CELL_STATE_EXTERIOR, CELL_STATE_BOUNDARY, &
+                                      CELL_KIND_CUBE, CELL_KIND_BETA_SPHERE, CELL_KIND_TAIL_FRUSTUM, &
+                                      CELL_KIND_CUBE_EXCISED
+  use librsbint_partition,      only: partition_t, PART_KIND_IMPLICIT, PART_KIND_QTAIM, &
+                                      PART_KIND_ELF, PART_KIND_GRADIENT_FIELD
+  use librsbint_octree,         only: octree_t, octree_init_uniform, octree_classify_all, &
+                                      octree_refine_mask, octree_build_lookup
+  use librsbint_field_api,      only: field_t
+  use librsbint_gauss_rules,    only: box_minimal_cube_npts
+  use librsbint_cutcell_algoim, only: algoim_implicit_cell_rule, algoim_gradient_flow_cutcell_rule
+  use librsbint_beta_sphere,    only: build_beta_sphere_rule, BETA_N_RAD, BETA_NPTS, &
+                                      beta_pou_chi, BETA_POU_S0
+  use librsbint_tail_frusta,    only: build_exterior_frusta_rule
+  use librsbint_classifier,     only: classify_points_batch
+  use librsbint_cell_rules,     only: eval_cell_points_classified, eval_cell_error_pair
+  use librsbint_omp_utils,      only: compensated_sum_dp
   implicit none
   private
 
   real(dp), parameter :: GEOM_ERR_FLOOR_COEF = 0.05_dp
   real(dp), parameter :: NUC_TIER_REL_BAND   = 0.75_dp
   real(dp), parameter :: NUC_TIER_STEP_FRAC  = 0.40_dp
-  real(dp), parameter :: ERR_MARK_REL_FLOOR  = 0.05_dp
+  real(dp), parameter :: DORFLER_THETA       = 0.55_dp
+
+  type :: cell_cloud_t
+    integer(i32) :: npts = 0_i32
+    real(dp),     allocatable :: x(:,:)
+    real(dp),     allocatable :: w(:)
+    integer(i64), allocatable :: bid(:)
+    integer(i32), allocatable :: st(:)
+  end type cell_cloud_t
 
   type, public :: quadrature_t
     integer(i64) :: nq                    = 0_i64
     integer(i32) :: ncells                = 0_i32
     integer(i32) :: rule_order            = DEFAULT_QUAD_RULE_ORDER
+    integer(i32) :: rule_family           = RULE_FAMILY_TENSOR_GL
+    integer(i32) :: cutcell_mode          = CUTCELL_MODE_IMPLICIT
     integer(i32) :: max_level             = 0_i32
     integer(i64) :: source_partition_hash = 0_i64
     integer(i64) :: field_hash            = 0_i64
@@ -39,6 +61,7 @@ module librsbint_adaptive
     integer(i64), allocatable :: cell_offsets(:)  ! (ncells + 1), 1-based CSR offsets
     real(dp),     allocatable :: x(:,:)           ! (3, nq)
     real(dp),     allocatable :: w(:)             ! (nq)
+    real(dp),     allocatable :: pou_w(:)         ! (nq): smooth PoU factor (1-sum chi on octree, chi on beta)
     integer(i64), allocatable :: basin_id(:)      ! (nq)
     integer(i32), allocatable :: cell_id(:)       ! (nq)
     integer(i32), allocatable :: status(:)        ! (nq)
@@ -48,17 +71,21 @@ module librsbint_adaptive
 
 contains
 
-  ! Estimate local integration error on an octree leaf comparing order_lo vs order_hi rules.
+  ! Basin-resolved local integration error estimator on an octree leaf.
   subroutine estimate_cell_error(cell, part, order_lo, order_hi, integral_hi, &
-                                 err_smooth, err_geom, err, fld)
-    type(octree_cell_t), intent(in) :: cell
-    type(partition_t),   intent(in) :: part
-    integer(i32),        intent(in) :: order_lo, order_hi
-    real(dp),            intent(out) :: integral_hi, err_smooth, err_geom
-    type(error_t),       intent(inout) :: err
-    type(field_t),       intent(in), optional :: fld
+                                 err_smooth, err_geom, err, fld, lut, &
+                                 n_beta, beta_centers, beta_radii)
+    type(octree_cell_t),   intent(in)    :: cell
+    type(partition_t),     intent(in)    :: part
+    integer(i32),          intent(in)    :: order_lo, order_hi
+    real(dp),              intent(out)   :: integral_hi, err_smooth, err_geom
+    type(error_t),         intent(inout) :: err
+    type(field_t),         intent(in), optional :: fld
+    type(octree_lookup_t), intent(in), optional :: lut
+    integer(i32),          intent(in), optional :: n_beta
+    real(dp),              intent(in), optional :: beta_centers(:,:), beta_radii(:)
 
-    real(dp) :: i_lo, abs_lo, amb_lo, i_hi, abs_hi, amb_hi, diff
+    real(dp) :: abs_hi, sdiff, bdiff, amb_hi
 
     integral_hi = 0.0_dp
     err_smooth  = 0.0_dp
@@ -67,27 +94,78 @@ contains
       call err%clear(); return
     end if
 
-    call eval_cell_rule_scalar(cell, part, order_lo, i_lo, abs_lo, amb_lo, err, fld=fld)
-    if (.not. err%is_ok()) return
-    call eval_cell_rule_scalar(cell, part, order_hi, i_hi, abs_hi, amb_hi, err, fld=fld)
+    call eval_cell_error_pair(cell, part, order_lo, order_hi, integral_hi, abs_hi, &
+                              sdiff, bdiff, amb_hi, err, fld=fld, lut=lut, &
+                              n_beta=n_beta, beta_centers=beta_centers, beta_radii=beta_radii)
     if (.not. err%is_ok()) return
 
-    integral_hi = i_hi
-    diff = abs(i_hi - i_lo)
     if (cell%state == CELL_STATE_INTERIOR) then
-      err_smooth = diff
+      err_smooth = sdiff
     else
-      err_geom = max(diff, GEOM_ERR_FLOOR_COEF * max(abs_hi, abs_lo) / real(order_hi, dp)) + amb_hi
+      err_smooth = merge(sdiff, 0.0_dp, part%exhaustive)
+      err_geom   = max(max(0.0_dp, bdiff - err_smooth), &
+                       GEOM_ERR_FLOOR_COEF * abs_hi / real(order_hi, dp)) + amb_hi
     end if
     call err%clear()
   end subroutine estimate_cell_error
 
+  subroutine assign_cloud_ok(cloud, n_in, pts, wts, bids)
+    type(cell_cloud_t),        intent(out)   :: cloud
+    integer(i32),              intent(in)    :: n_in
+    real(dp),     allocatable, intent(inout) :: pts(:,:), wts(:)
+    integer(i64), allocatable, intent(inout) :: bids(:)
+    if (n_in > 0_i32) then
+      cloud%npts = n_in
+      allocate(cloud%x(3, n_in), cloud%w(n_in), cloud%bid(n_in), cloud%st(n_in))
+      cloud%x   = pts(:, 1:n_in)
+      cloud%w   = wts(1:n_in)
+      cloud%bid = bids(1:n_in)
+      cloud%st  = CLASS_OK
+    else
+      cloud%npts = 0_i32
+    end if
+    if (allocated(pts))  deallocate(pts)
+    if (allocated(wts))  deallocate(wts)
+    if (allocated(bids)) deallocate(bids)
+  end subroutine assign_cloud_ok
+
+  ! Check whether box [xmin, xmax] is completely inside, intersecting, or outside sphere B(ctr, rad)
+  pure integer(i32) function box_sphere_relation(xmin, xmax, ctr, rad) result(rel)
+    ! rel = -1: completely inside sphere; 0: intersecting boundary; +1: completely outside sphere
+    real(dp), intent(in) :: xmin(3), xmax(3), ctr(3), rad
+    real(dp) :: dmin2, dmax2, d1, d2, dc
+    integer(i32) :: ax
+
+    dmin2 = 0.0_dp; dmax2 = 0.0_dp
+    do ax = 1_i32, 3_i32
+      if (ctr(ax) < xmin(ax)) then
+        dc = xmin(ax) - ctr(ax); dmin2 = dmin2 + dc * dc
+      else if (ctr(ax) > xmax(ax)) then
+        dc = ctr(ax) - xmax(ax); dmin2 = dmin2 + dc * dc
+      end if
+      d1 = abs(ctr(ax) - xmin(ax))
+      d2 = abs(ctr(ax) - xmax(ax))
+      dc = max(d1, d2)
+      dmax2 = dmax2 + dc * dc
+    end do
+
+    if (dmax2 <= rad * rad) then
+      rel = -1_i32
+    else if (dmin2 >= rad * rad) then
+      rel = 1_i32
+    else
+      rel = 0_i32
+    end if
+  end function box_sphere_relation
+
   ! Build an error-controlled adaptive quadrature point cloud on an octree over [bbox_min, bbox_max].
-  ! Caches per-cell error estimates across iterations so only newly split children are re-evaluated.
+  ! Supports Saye (Algoim) cut-cell high-order quadrature, certified nuclear beta-spheres,
+  ! inverted-coordinate R^3 exterior frusta, minimal interior cubatures, and Morton LUT short-circuiting.
   subroutine build_adaptive_quadrature(part, bbox_min, bbox_max, quad, err, &
                                        fld, nuc_coords, nuc_h_targets, atol, rtol, &
                                        init_level, max_depth, max_points, rule_order, &
-                                       field_hash)
+                                       field_hash, rule_family, cutcell_mode, &
+                                       use_beta_spheres, use_tail_frusta)
     type(partition_t),  intent(in)  :: part
     real(dp),           intent(in)  :: bbox_min(3), bbox_max(3)
     type(quadrature_t), intent(out) :: quad
@@ -96,36 +174,165 @@ contains
     real(dp),           intent(in), optional :: nuc_coords(:,:)
     real(dp),           intent(in), optional :: nuc_h_targets(:)
     real(dp),           intent(in), optional :: atol, rtol
-    integer(i32),       intent(in), optional :: init_level, max_depth, rule_order
+    integer(i32),       intent(in), optional :: init_level, max_depth, rule_order, rule_family, cutcell_mode
     integer(i64),       intent(in), optional :: max_points, field_hash
+    logical,            intent(in), optional :: use_beta_spheres, use_tail_frusta
 
-    type(octree_t) :: tree
-    real(dp) :: tol_a, tol_r, tot_int, tot_es, tot_eg, tot_err, budget, thresh
-    real(dp) :: rord_scale, max_ratio, ratio_i
-    integer(i32) :: lvl0, dmax, rord, ord_lo, ord_hi, i, iter, max_iter, n_active
-    integer(i32) :: n_mark, k_cap, n_pts_cell, npts_out, n_to_split, istat
-    integer(i64) :: pmax, nq_est, offset, n_amb, step_pts
-    real(dp), allocatable :: cell_int(:), cell_es(:), cell_eg(:), cell_etot(:)
-    integer(i32), allocatable :: order_idx(:)
-    logical, allocatable :: mask(:)
+    type(octree_t)        :: tree
+    type(octree_lookup_t) :: lut
+    real(dp) :: tol_a, tol_r, tot_int, tot_es, tot_eg, tot_err, budget, split_err_tot, mark_err_acc, mark_err_tgt
+    real(dp) :: err_i, last_mark_err, h_min_grid, r_beta_min_res
+    real(dp) :: rord_scale, max_ratio, ratio_i, beta_c(3), beta_r, shift_nuc, d_nuc, r_hi, r_lo, r_mid, r_cert
+    real(dp) :: sh_dirs(3, 26), sh_pts(3, 26), sh_confs(26), nuc_pt(3, 1), nuc_conf(1), inv_n, dx_b, dy_b, dz_b, r_b, pw
+    integer(i32) :: lvl0, dmax, rord, rfam, cmode, ord_lo, ord_hi, i, k, j, iter, max_iter, n_active
+    integer(i32) :: n_mark, k_cap, n_pts_int, n_pts_bnd, npts_out, n_to_split, istat, nuc_k, natom_in, sh_id
+    integer(i32) :: n_beta, n_tail_cells, rel, n_tot_cells, n_alg, n_tail_pts, ix_d, iy_d, iz_d, it_b, q_loc
+    integer(i32) :: nuc_st(1), sh_st(26)
+    integer(i64) :: pmax, nq_est, offset, n_amb, step_pts, q_tot, p_end, nuc_bid(1), sh_bid(26)
+    real(dp),     allocatable :: cell_int(:), cell_es(:), cell_eg(:), cell_etot(:)
+    real(dp),     allocatable :: beta_centers(:,:), beta_radii(:), tmp_pts(:,:), tmp_wts(:), tail_confs(:)
+    integer(i64), allocatable :: beta_bids(:), tmp_bids(:), tail_bids(:)
+    integer(i32), allocatable :: order_idx(:), active_tree_idx(:), tail_sts(:)
+    logical,      allocatable :: mask(:), is_excised(:), inside_beta(:), nuc_covered(:)
+    type(cell_cloud_t), allocatable :: clouds(:)
     type(error_t) :: local_err
-    logical :: any_err, drop_ext, has_fld
+    logical :: any_err, drop_ext, has_fld, do_beta, do_tail, used_alg, is_grad_part, cell_in_beta, ok_sh, smooth_phase
 
-    tol_a = DEFAULT_QUAD_ATOL;       if (present(atol))       tol_a = atol
-    tol_r = DEFAULT_QUAD_RTOL;       if (present(rtol))       tol_r = rtol
-    lvl0  = DEFAULT_QUAD_INIT_LEVEL; if (present(init_level)) lvl0  = init_level
-    dmax  = DEFAULT_QUAD_MAX_DEPTH;  if (present(max_depth))  dmax  = max_depth
-    pmax  = DEFAULT_QUAD_MAX_POINTS; if (present(max_points)) pmax  = max_points
-    rord  = DEFAULT_QUAD_RULE_ORDER; if (present(rule_order)) rord  = rule_order
+    tol_a   = DEFAULT_QUAD_ATOL;       if (present(atol))             tol_a   = atol
+    tol_r   = DEFAULT_QUAD_RTOL;       if (present(rtol))             tol_r   = rtol
+    lvl0    = DEFAULT_QUAD_INIT_LEVEL; if (present(init_level))       lvl0    = init_level
+    dmax    = DEFAULT_QUAD_MAX_DEPTH;  if (present(max_depth))        dmax    = max_depth
+    pmax    = DEFAULT_QUAD_MAX_POINTS; if (present(max_points))       pmax    = max_points
+    rord    = DEFAULT_QUAD_RULE_ORDER; if (present(rule_order))       rord    = rule_order
+    rfam    = RULE_FAMILY_TENSOR_GL;   if (present(rule_family))      rfam    = rule_family
+    cmode   = CUTCELL_MODE_IMPLICIT;   if (present(cutcell_mode))     cmode   = cutcell_mode
+    do_beta = .false.;                 if (present(use_beta_spheres)) do_beta = use_beta_spheres
+    do_tail = .false.;                 if (present(use_tail_frusta))  do_tail = use_tail_frusta
 
     if (rord < 2_i32 .or. rord > 12_i32) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "rule_order must be in [2, 12]")
       return
     end if
-    ord_lo = max(2_i32, rord - 2_i32)
+    ord_lo = max(2_i32, rord - 1_i32)
     ord_hi = rord
-    if (ord_lo == ord_hi) ord_hi = rord + 2_i32
+    if (ord_lo == ord_hi) ord_hi = rord + 1_i32
     has_fld = present(fld)
+    is_grad_part = (part%kind == PART_KIND_QTAIM .or. part%kind == PART_KIND_ELF .or. &
+                    part%kind == PART_KIND_GRADIENT_FIELD)
+
+    n_pts_bnd = rord * rord * rord
+    if (rfam == RULE_FAMILY_MINIMAL) then
+      n_pts_int = box_minimal_cube_npts(rord)
+    else
+      n_pts_int = n_pts_bnd
+    end if
+
+    ! Collect certified nuclear PoU beta-spheres centered at exact nuclei (1/|r - R_K| == 1/r cancels analytically!)
+    ! Works universally on both QTAIM (via certified trapping balls) and ELF/general fields (via shell classification).
+    ! Require the octree finest possible cell h_min = L_root / 2^dmax to resolve the PoU transition (1 - chi(r/R_beta)).
+    h_min_grid     = maxval(bbox_max - bbox_min) / real(ishft(1_i64, dmax), dp)
+    r_beta_min_res = h_min_grid / (0.42_dp * (real(rord, dp) / 4.0_dp))
+    n_beta = 0_i32
+    natom_in = 0_i32
+    if (present(nuc_coords)) natom_in = size(nuc_coords, 2, kind=i32)
+    if (do_beta .and. part%nbasins > 0_i32 .and. allocated(part%basins)) then
+      allocate(beta_centers(3, part%nbasins + natom_in), &
+               beta_radii(part%nbasins + natom_in), &
+               beta_bids(part%nbasins + natom_in), &
+               nuc_covered(max(1_i32, natom_in)))
+      nuc_covered = .false.
+      do k = 1_i32, part%nbasins
+        if (part%basins(k)%is_nuclear .and. part%basins(k)%beta_radius >= 0.05_dp) then
+          beta_c = part%basins(k)%attractor_pos
+          beta_r = part%basins(k)%beta_radius
+          nuc_k  = part%basins(k)%nucleus_idx
+          if (present(nuc_coords) .and. nuc_k >= 1_i32 .and. nuc_k <= natom_in) then
+            shift_nuc = sqrt(sum((part%basins(k)%attractor_pos - nuc_coords(:, nuc_k))**2))
+            beta_c    = nuc_coords(:, nuc_k)
+            beta_r    = part%basins(k)%beta_radius - shift_nuc
+          end if
+          if (beta_r >= max(0.05_dp, r_beta_min_res)) then
+            n_beta = n_beta + 1_i32
+            beta_centers(:, n_beta) = beta_c
+            beta_radii(n_beta)      = beta_r
+            beta_bids(n_beta)       = part%basins(k)%id
+            if (nuc_k >= 1_i32 .and. nuc_k <= natom_in) nuc_covered(nuc_k) = .true.
+          end if
+        end if
+      end do
+
+      ! For any remaining nucleus (e.g., ELF core C(Li)/C(C)/C(O) or protonated valence V(H)),
+      ! certify a nuclear beta-sphere strictly inside its host basin via 26-direction shell checks.
+      if (is_grad_part .and. natom_in > 0_i32 .and. any(.not. nuc_covered(1:natom_in))) then
+        sh_id = 0_i32
+        do iz_d = -1_i32, 1_i32
+          do iy_d = -1_i32, 1_i32
+            do ix_d = -1_i32, 1_i32
+              if (ix_d == 0_i32 .and. iy_d == 0_i32 .and. iz_d == 0_i32) cycle
+              sh_id = sh_id + 1_i32
+              inv_n = 1.0_dp / sqrt(real(ix_d*ix_d + iy_d*iy_d + iz_d*iz_d, dp))
+              sh_dirs(:, sh_id) = [real(ix_d, dp), real(iy_d, dp), real(iz_d, dp)] * inv_n
+            end do
+          end do
+        end do
+        do k = 1_i32, natom_in
+          if (nuc_covered(k)) cycle
+          nuc_pt(:, 1) = nuc_coords(:, k)
+          call classify_points_batch(part, nuc_pt, nuc_bid, nuc_conf, nuc_st, err)
+          if (.not. err%is_ok()) then
+            call err%clear(); cycle
+          end if
+          if (nuc_st(1) /= CLASS_OK .or. nuc_bid(1) <= 0_i64) cycle
+
+          r_hi = 0.70_dp
+          do j = 1_i32, natom_in
+            if (j == k) cycle
+            d_nuc = sqrt(sum((nuc_coords(:, k) - nuc_coords(:, j))**2))
+            if (0.75_dp * d_nuc < r_hi) r_hi = 0.75_dp * d_nuc
+          end do
+          do j = 1_i32, n_beta
+            d_nuc = sqrt(sum((nuc_coords(:, k) - beta_centers(:, j))**2)) - beta_radii(j)
+            if (0.85_dp * d_nuc < r_hi) r_hi = 0.85_dp * d_nuc
+          end do
+          if (r_hi < 0.08_dp) cycle
+
+          r_lo = 0.0_dp; r_cert = 0.0_dp
+          do it_b = 1_i32, 6_i32
+            r_mid = merge(r_hi, 0.5_dp * (r_lo + r_hi), it_b == 1_i32)
+            if (r_mid < 0.08_dp) exit
+            do sh_id = 1_i32, 26_i32
+              sh_pts(:, sh_id) = nuc_coords(:, k) + r_mid * sh_dirs(:, sh_id)
+            end do
+            call classify_points_batch(part, sh_pts, sh_bid, sh_confs, sh_st, err)
+            if (.not. err%is_ok()) then; call err%clear(); exit; end if
+            ok_sh = all(sh_st == CLASS_OK .and. sh_bid == nuc_bid(1))
+            if (ok_sh) then
+              do sh_id = 1_i32, 26_i32
+                sh_pts(:, sh_id) = nuc_coords(:, k) + (0.5_dp * r_mid) * sh_dirs(:, sh_id)
+              end do
+              call classify_points_batch(part, sh_pts, sh_bid, sh_confs, sh_st, err)
+              if (.not. err%is_ok()) then; call err%clear(); exit; end if
+              ok_sh = all(sh_st == CLASS_OK .and. sh_bid == nuc_bid(1))
+            end if
+            if (ok_sh) then
+              r_cert = r_mid; r_lo = r_mid
+              if (it_b == 1_i32) exit
+            else
+              r_hi = r_mid
+            end if
+          end do
+          beta_r = 0.75_dp * r_cert
+          if (beta_r >= max(0.08_dp, r_beta_min_res)) then
+            n_beta = n_beta + 1_i32
+            beta_centers(:, n_beta) = nuc_coords(:, k)
+            beta_radii(n_beta)      = beta_r
+            beta_bids(n_beta)       = nuc_bid(1)
+            nuc_covered(k)          = .true.
+          end if
+        end do
+      end if
+      deallocate(nuc_covered)
+    end if
 
     call octree_init_uniform(bbox_min, bbox_max, lvl0, tree, err)
     if (.not. err%is_ok()) return
@@ -134,28 +341,107 @@ contains
     if (.not. err%is_ok()) return
 
     drop_ext = (.not. part%exhaustive)
-    max_iter = max(1_i32, 3_i32 * (dmax - lvl0 + 1_i32))
+    max_iter = max(24_i32, 12_i32 * (dmax - lvl0 + 1_i32))
 
     tot_es  = 0.0_dp
     tot_eg  = 0.0_dp
     tot_err = 0.0_dp
 
     do iter = 1_i32, max_iter
+      allocate(inside_beta(tree%ncells))
+      inside_beta = .false.
       n_active = 0_i32
+      nq_est   = 0_i64
       do i = 1_i32, tree%ncells
-        if (tree%cells(i)%state /= CELL_STATE_EXTERIOR) n_active = n_active + 1_i32
+        if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
+        if (n_beta > 0_i32) then
+          cell_in_beta = .false.
+          do k = 1_i32, n_beta
+            ! Octree weight (1 - chi_k) vanishes identically inside inner core ball r <= BETA_POU_S0 * R_k
+            if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
+                                    beta_centers(:, k), BETA_POU_S0 * beta_radii(k)) == -1_i32) then
+              cell_in_beta = .true.; exit
+            end if
+          end do
+          if (cell_in_beta) then
+            inside_beta(i) = .true.
+            cycle
+          end if
+        end if
+        n_active = n_active + 1_i32
+        if (tree%cells(i)%state == CELL_STATE_INTERIOR) then
+          nq_est = nq_est + int(n_pts_int, i64)
+        else
+          nq_est = nq_est + int(n_pts_bnd, i64)
+        end if
       end do
-      nq_est = int(n_active, i64) * int(rord * rord * rord, i64)
-      k_cap  = int(max(1_i64, (pmax - nq_est) / (7_i64 * int(rord * rord * rord, i64))), i32)
+      k_cap = int(max(1_i64, (pmax - nq_est) / (7_i64 * int(n_pts_int, i64))), i32)
 
-      ! Priority 0: resolve most under-resolved nuclear-cusp tier first
+      ! Priority 0a: ensure octree cubes overlapping the active core (0.75 * R_beta) of any PoU
+      ! beta-sphere resolve chi(r^2 / R_beta^2) before boundary refinement can starve them.
+      if (iter < max_iter .and. nq_est < pmax .and. n_beta > 0_i32) then
+        rord_scale = 0.42_dp * (real(rord, dp) / 4.0_dp)
+        max_ratio  = 0.0_dp
+        do i = 1_i32, tree%ncells
+          if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
+          if (tree%cells(i)%level >= dmax) cycle
+          do k = 1_i32, n_beta
+            if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
+                                    beta_centers(:, k), 0.75_dp * beta_radii(k)) <= 0_i32) then
+              ratio_i = tree%cells(i)%side / (rord_scale * beta_radii(k))
+              if (ratio_i > 1.0_dp .and. ratio_i > max_ratio) max_ratio = ratio_i
+            end if
+          end do
+        end do
+        if (max_ratio > 1.0_dp) then
+          allocate(mask(tree%ncells))
+          mask = .false.
+          n_to_split = 0_i32
+          do i = 1_i32, tree%ncells
+            if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
+            if (tree%cells(i)%level >= dmax) cycle
+            do k = 1_i32, n_beta
+              if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
+                                      beta_centers(:, k), 0.75_dp * beta_radii(k)) <= 0_i32) then
+                ratio_i = tree%cells(i)%side / (rord_scale * beta_radii(k))
+                if (ratio_i >= NUC_TIER_REL_BAND * max_ratio .and. ratio_i > 1.0_dp) then
+                  mask(i) = .true.
+                  n_to_split = n_to_split + 1_i32
+                  exit
+                end if
+              end if
+            end do
+          end do
+          step_pts = 7_i64 * int(n_to_split, i64) * int(n_pts_int, i64)
+          if (n_to_split > 0_i32 .and. n_to_split <= k_cap .and. &
+              step_pts <= int(0.55_dp * real(pmax, dp), i64)) then
+            call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
+                                    nuc_h_targets=nuc_h_targets, &
+                                    max_level_cap=dmax, drop_exterior=drop_ext)
+            deallocate(mask, inside_beta)
+            if (.not. err%is_ok()) return
+            cycle
+          end if
+          deallocate(mask)
+        end if
+      end if
+
+      ! Priority 0b: resolve under-resolved nuclear-cusp tier for any nucleus NOT covered by a beta-sphere
       if (iter < max_iter .and. nq_est < pmax) then
         rord_scale = real(rord, dp) / 4.0_dp
         max_ratio = 0.0_dp
         do i = 1_i32, tree%ncells
-          if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
+          if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
           if (tree%cells(i)%has_nucleus .and. tree%cells(i)%nuc_h_target > 0.0_dp .and. &
               tree%cells(i)%level < dmax) then
+            cell_in_beta = .false.
+            do k = 1_i32, n_beta
+              if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
+                                      beta_centers(:, k), beta_radii(k)) <= 0_i32) then
+                cell_in_beta = .true.; exit
+              end if
+            end do
+            if (cell_in_beta) cycle
             ratio_i = tree%cells(i)%side / (tree%cells(i)%nuc_h_target * rord_scale)
             if (ratio_i > 1.0_dp .and. ratio_i > max_ratio) max_ratio = ratio_i
           end if
@@ -165,9 +451,17 @@ contains
           mask = .false.
           n_to_split = 0_i32
           do i = 1_i32, tree%ncells
-            if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
+            if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
             if (tree%cells(i)%has_nucleus .and. tree%cells(i)%nuc_h_target > 0.0_dp .and. &
                 tree%cells(i)%level < dmax) then
+              cell_in_beta = .false.
+              do k = 1_i32, n_beta
+                if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
+                                        beta_centers(:, k), beta_radii(k)) <= 0_i32) then
+                  cell_in_beta = .true.; exit
+                end if
+              end do
+              if (cell_in_beta) cycle
               ratio_i = tree%cells(i)%side / (tree%cells(i)%nuc_h_target * rord_scale)
               if (ratio_i >= NUC_TIER_REL_BAND * max_ratio .and. ratio_i > 1.0_dp) then
                 mask(i) = .true.
@@ -175,13 +469,13 @@ contains
               end if
             end if
           end do
-          step_pts = 7_i64 * int(n_to_split, i64) * int(rord * rord * rord, i64)
+          step_pts = 7_i64 * int(n_to_split, i64) * int(n_pts_int, i64)
           if (n_to_split > 0_i32 .and. n_to_split <= k_cap .and. &
-              step_pts <= int(NUC_TIER_STEP_FRAC * real(pmax, dp), i64)) then
+              step_pts <= int(0.55_dp * real(pmax, dp), i64)) then
             call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
                                     nuc_h_targets=nuc_h_targets, &
                                     max_level_cap=dmax, drop_exterior=drop_ext)
-            deallocate(mask)
+            deallocate(mask, inside_beta)
             if (.not. err%is_ok()) return
             cycle
           end if
@@ -189,25 +483,45 @@ contains
         end if
       end if
 
+      call octree_build_lookup(tree, lut)
       allocate(cell_int(tree%ncells), cell_es(tree%ncells), cell_eg(tree%ncells), &
                cell_etot(tree%ncells), order_idx(tree%ncells), mask(tree%ncells))
       any_err = .false.
 
       !$omp parallel default(none) &
-      !$omp shared(tree, part, fld, has_fld, ord_lo, ord_hi, cell_int, cell_es, cell_eg, cell_etot, any_err) &
+      !$omp shared(tree, part, fld, has_fld, lut, ord_lo, ord_hi, inside_beta, &
+      !$omp        n_beta, beta_centers, beta_radii, &
+      !$omp        cell_int, cell_es, cell_eg, cell_etot, any_err) &
       !$omp private(i, local_err)
       call local_err%clear()
       !$omp do schedule(dynamic, 4)
       do i = 1_i32, tree%ncells
+        if (inside_beta(i)) then
+          cell_int(i)  = 0.0_dp
+          cell_es(i)   = 0.0_dp
+          cell_eg(i)   = 0.0_dp
+          cell_etot(i) = 0.0_dp
+          cycle
+        end if
         if (.not. tree%cells(i)%err_valid) then
-          if (has_fld) then
+          if (has_fld .and. n_beta > 0_i32) then
             call estimate_cell_error(tree%cells(i), part, ord_lo, ord_hi, &
                                      tree%cells(i)%int_est, tree%cells(i)%err_smooth, &
-                                     tree%cells(i)%err_geom, local_err, fld=fld)
+                                     tree%cells(i)%err_geom, local_err, fld=fld, lut=lut, &
+                                     n_beta=n_beta, beta_centers=beta_centers, beta_radii=beta_radii)
+          else if (has_fld) then
+            call estimate_cell_error(tree%cells(i), part, ord_lo, ord_hi, &
+                                     tree%cells(i)%int_est, tree%cells(i)%err_smooth, &
+                                     tree%cells(i)%err_geom, local_err, fld=fld, lut=lut)
+          else if (n_beta > 0_i32) then
+            call estimate_cell_error(tree%cells(i), part, ord_lo, ord_hi, &
+                                     tree%cells(i)%int_est, tree%cells(i)%err_smooth, &
+                                     tree%cells(i)%err_geom, local_err, lut=lut, &
+                                     n_beta=n_beta, beta_centers=beta_centers, beta_radii=beta_radii)
           else
             call estimate_cell_error(tree%cells(i), part, ord_lo, ord_hi, &
                                      tree%cells(i)%int_est, tree%cells(i)%err_smooth, &
-                                     tree%cells(i)%err_geom, local_err)
+                                     tree%cells(i)%err_geom, local_err, lut=lut)
           end if
           tree%cells(i)%err_est   = tree%cells(i)%err_smooth + tree%cells(i)%err_geom
           tree%cells(i)%err_valid = local_err%is_ok()
@@ -225,7 +539,7 @@ contains
       !$omp end parallel
 
       if (any_err) then
-        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
+        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask, inside_beta)
         call err%set(LIBRSBINT_ERR_INVALID_ARG, "Error during adaptive cell error estimation")
         return
       end if
@@ -237,102 +551,148 @@ contains
       budget  = max(tol_a, tol_r * abs(tot_int))
 
       if (tot_err <= budget .or. nq_est >= pmax .or. iter == max_iter) then
-        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
+        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask, inside_beta)
         exit
       end if
+
+      ! Two-phase Dorfler marking:
+      !   Phase A (smooth-first): while total smooth integrand error exceeds budget (and < 65% of pmax),
+      !           refine smooth error (O(h^{2p}) convergence) so total molecular observables converge first.
+      !   Phase B (boundary polish): once smooth error is below budget (or smooth cap reached),
+      !           spend remaining budget refining inter-basin boundaries (err_geom) for sharp per-basin values.
+      split_err_tot = 0.0_dp
+      do i = 1_i32, tree%ncells
+        if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
+        if (tree%cells(i)%level >= dmax) cycle
+        split_err_tot = split_err_tot + cell_es(i)
+      end do
+      smooth_phase = (has_fld .and. part%exhaustive .and. split_err_tot > budget .and. &
+                      nq_est < int(merge(0.85_dp, 0.70_dp, split_err_tot > 5.0_dp * budget) * real(pmax, dp), i64))
 
       do i = 1_i32, tree%ncells
         order_idx(i) = i
       end do
-      call sort_indices_by_dp(order_idx, cell_etot, descending=.true.)
+      if (smooth_phase) then
+        call sort_indices_by_dp(order_idx, cell_es, descending=.true.)
+        mark_err_tgt = DORFLER_THETA * split_err_tot
+      else
+        call sort_indices_by_dp(order_idx, cell_etot, descending=.true.)
+        split_err_tot = 0.0_dp
+        do i = 1_i32, tree%ncells
+          if (tree%cells(order_idx(i))%state == CELL_STATE_EXTERIOR .or. inside_beta(order_idx(i))) cycle
+          if (tree%cells(order_idx(i))%level >= dmax) cycle
+          split_err_tot = split_err_tot + cell_etot(order_idx(i))
+        end do
+        mark_err_tgt = DORFLER_THETA * split_err_tot
+      end if
 
-      mask   = .false.
-      thresh = max(ERR_MARK_REL_FLOOR * cell_etot(order_idx(1)), budget / real(max(1_i32, n_active * 4_i32), dp))
+      mask = .false.
+      mark_err_acc  = 0.0_dp
+      last_mark_err = 0.0_dp
+      k_cap = min(k_cap, max(8_i32, n_active / 3_i32))
 
       n_mark     = 0_i32
       n_to_split = 0_i32
       do i = 1_i32, tree%ncells
-        if (n_mark >= k_cap) exit
-        if (cell_etot(order_idx(i)) < thresh .and. n_mark > 0_i32) exit
-        if (tree%cells(order_idx(i))%state == CELL_STATE_EXTERIOR) cycle
+        if (tree%cells(order_idx(i))%state == CELL_STATE_EXTERIOR .or. inside_beta(order_idx(i))) cycle
         if (tree%cells(order_idx(i))%level >= dmax) cycle
+        err_i = merge(cell_es(order_idx(i)), cell_etot(order_idx(i)), smooth_phase)
+        if (err_i <= 0.0_dp .and. n_mark > 0_i32) exit
+        if ((n_mark >= k_cap .or. mark_err_acc >= mark_err_tgt) .and. n_mark > 0_i32) then
+          ! Preserve exact point-group symmetry by keeping all remaining cells tied with last_mark_err
+          if (err_i < (1.0_dp - 1.0e-9_dp) * last_mark_err .or. n_mark >= k_cap + 12_i32) exit
+        end if
+        mark_err_acc  = mark_err_acc + err_i
+        last_mark_err = err_i
         mask(order_idx(i)) = .true.
         n_mark     = n_mark + 1_i32
         n_to_split = n_to_split + 1_i32
       end do
 
       if (n_to_split == 0_i32) then
-        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
+        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask, inside_beta)
         exit
       end if
 
       call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
                               nuc_h_targets=nuc_h_targets, &
                               max_level_cap=dmax, drop_exterior=drop_ext)
-      deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
+      deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask, inside_beta)
       if (.not. err%is_ok()) return
     end do
 
-    ! Assemble final compact Morton-sorted quadrature point cloud (excluding EXTERIOR cells)
+    ! Assemble per-cell point clouds (supporting variable-count Algoim cut-cells, beta-spheres, and R^3 tails)
+    call octree_build_lookup(tree, lut)
+    allocate(active_tree_idx(tree%ncells))
     n_active = 0_i32
     do i = 1_i32, tree%ncells
-      if (tree%cells(i)%state /= CELL_STATE_EXTERIOR) n_active = n_active + 1_i32
+      if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
+      ! Drop octree cells completely inside an inner PoU beta-core ball (where 1 - chi_k == 0 identically)
+      if (n_beta > 0_i32) then
+        rel = 1_i32
+        do k = 1_i32, n_beta
+          if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
+                                  beta_centers(:, k), BETA_POU_S0 * beta_radii(k)) == -1_i32) then
+            rel = -1_i32; exit
+          end if
+        end do
+        if (rel == -1_i32) cycle
+      end if
+      n_active = n_active + 1_i32
+      active_tree_idx(n_active) = i
     end do
 
-    n_pts_cell = rord * rord * rord
-    quad%ncells     = n_active
-    quad%rule_order = rord
-    quad%max_level  = tree%max_level
-    quad%nq         = int(n_active, i64) * int(n_pts_cell, i64)
-    quad%root_min   = tree%root_min
-    quad%root_side  = tree%root_side
-    quad%source_partition_hash = part%partition_hash
-    quad%field_hash            = 0_i64
-    if (present(field_hash)) quad%field_hash = field_hash
-    quad%est_err_smooth   = tot_es
-    quad%est_err_geometry = tot_eg
-    quad%est_err_total    = tot_err
-    quad%target_atol      = tol_a
-
-    allocate(quad%cells(max(1_i32, n_active)), &
-             quad%cell_offsets(n_active + 1_i32), &
-             quad%x(3, max(1_i64, quad%nq)), &
-             quad%w(max(1_i64, quad%nq)), &
-             quad%basin_id(max(1_i64, quad%nq)), &
-             quad%cell_id(max(1_i64, quad%nq)), &
-             quad%status(max(1_i64, quad%nq)), stat=istat)
+    n_tail_cells = merge(1_i32, 0_i32, do_tail)
+    n_tot_cells  = n_active + n_beta + n_tail_cells
+    allocate(clouds(max(1_i32, n_tot_cells)), is_excised(max(1_i32, n_active)), stat=istat)
     if (istat /= 0) then
-      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate final quadrature_t arrays")
+      deallocate(active_tree_idx)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate cell cloud buffers")
       return
     end if
-
-    n_active = 0_i32
-    do i = 1_i32, tree%ncells
-      if (tree%cells(i)%state /= CELL_STATE_EXTERIOR) then
-        n_active = n_active + 1_i32
-        quad%cells(n_active) = tree%cells(i)
-        quad%cell_offsets(n_active) = int(n_active - 1_i32, i64) * int(n_pts_cell, i64) + 1_i64
-      end if
-    end do
-    quad%cell_offsets(n_active + 1_i32) = quad%nq + 1_i64
+    is_excised = .false.
 
     any_err = .false.
-    n_amb   = 0_i64
-
-    !$omp parallel default(none) shared(quad, part, rord, n_pts_cell, any_err) &
-    !$omp private(i, offset, npts_out, local_err) reduction(+:n_amb)
+    !$omp parallel default(none) &
+    !$omp shared(tree, active_tree_idx, n_active, part, lut, rord, rfam, cmode, is_grad_part, &
+    !$omp        n_pts_int, n_pts_bnd, clouds, is_excised, any_err) &
+    !$omp private(i, used_alg, n_alg, npts_out, tmp_pts, tmp_wts, tmp_bids, local_err)
     call local_err%clear()
     !$omp do schedule(dynamic, 4)
-    do i = 1_i32, quad%ncells
-      offset = quad%cell_offsets(i)
-      call eval_cell_points_classified( &
-        quad%cells(i), part, rord, npts_out, &
-        quad%x(:, offset:offset + n_pts_cell - 1_i64), &
-        quad%w(offset:offset + n_pts_cell - 1_i64), &
-        quad%basin_id(offset:offset + n_pts_cell - 1_i64), &
-        quad%status(offset:offset + n_pts_cell - 1_i64), local_err)
-      quad%cell_id(offset:offset + n_pts_cell - 1_i64) = i
-      n_amb = n_amb + count(quad%basin_id(offset:offset + n_pts_cell - 1_i64) == BASIN_AMBIGUOUS, kind=i64)
+    do i = 1_i32, n_active
+      associate (c => tree%cells(active_tree_idx(i)))
+        if (c%state == CELL_STATE_BOUNDARY .and. part%kind == PART_KIND_IMPLICIT .and. &
+            cmode >= CUTCELL_MODE_IMPLICIT) then
+          is_excised(i) = .true.
+          call algoim_implicit_cell_rule(c, part, rord, n_alg, tmp_pts, tmp_wts, tmp_bids, local_err)
+          call assign_cloud_ok(clouds(i), merge(n_alg, 0_i32, local_err%is_ok()), tmp_pts, tmp_wts, tmp_bids)
+        else if (c%state == CELL_STATE_BOUNDARY .and. is_grad_part .and. cmode == CUTCELL_MODE_ALL) then
+          call algoim_gradient_flow_cutcell_rule(c, part, rord, n_alg, tmp_pts, tmp_wts, tmp_bids, &
+                                                 used_alg, local_err, lut=lut)
+          if (local_err%is_ok() .and. used_alg .and. n_alg > 0_i32) then
+            is_excised(i) = .true.
+            call assign_cloud_ok(clouds(i), n_alg, tmp_pts, tmp_wts, tmp_bids)
+          else
+            if (allocated(tmp_pts))  deallocate(tmp_pts)
+            if (allocated(tmp_wts))  deallocate(tmp_wts)
+            if (allocated(tmp_bids)) deallocate(tmp_bids)
+            clouds(i)%npts = n_pts_bnd
+            allocate(clouds(i)%x(3, n_pts_bnd), clouds(i)%w(n_pts_bnd), &
+                     clouds(i)%bid(n_pts_bnd), clouds(i)%st(n_pts_bnd))
+            call eval_cell_points_classified(c, part, rord, npts_out, clouds(i)%x, clouds(i)%w, &
+                                             clouds(i)%bid, clouds(i)%st, local_err, lut=lut, rule_family=rfam)
+          end if
+        else
+          npts_out = merge(n_pts_int, n_pts_bnd, c%state == CELL_STATE_INTERIOR)
+          clouds(i)%npts = npts_out
+          allocate(clouds(i)%x(3, npts_out), clouds(i)%w(npts_out), &
+                   clouds(i)%bid(npts_out), clouds(i)%st(npts_out))
+          call eval_cell_points_classified(c, part, rord, npts_out, clouds(i)%x, clouds(i)%w, &
+                                           clouds(i)%bid, clouds(i)%st, local_err, lut=lut, rule_family=rfam)
+          clouds(i)%npts = npts_out
+        end if
+      end associate
+
       if (.not. local_err%is_ok()) then
         !$omp atomic write
         any_err = .true.
@@ -341,11 +701,159 @@ contains
     !$omp end do
     !$omp end parallel
 
-    quad%n_ambiguous_pts = n_amb
     if (any_err) then
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Error populating final quadrature point cloud")
+      deallocate(active_tree_idx, clouds, is_excised)
+      if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids)
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Error populating quadrature cell clouds")
       return
     end if
+
+    ! Populate certified beta-sphere cells
+    do k = 1_i32, n_beta
+      i = n_active + k
+      call build_beta_sphere_rule(beta_centers(:, k), beta_radii(k), BETA_N_RAD, n_alg, tmp_pts, tmp_wts)
+      clouds(i)%npts = n_alg
+      allocate(clouds(i)%x(3, n_alg), clouds(i)%w(n_alg), clouds(i)%bid(n_alg), clouds(i)%st(n_alg))
+      clouds(i)%x   = tmp_pts
+      clouds(i)%w   = tmp_wts
+      clouds(i)%bid = beta_bids(k)
+      clouds(i)%st  = CLASS_OK
+      deallocate(tmp_pts, tmp_wts)
+    end do
+
+    ! Populate inverted-coordinate exterior frusta cell for exact R^3 tails if enabled
+    if (do_tail) then
+      i = n_active + n_beta + 1_i32
+      call build_exterior_frusta_rule(tree%root_min, tree%root_side, 8_i32, 4_i32, n_tail_pts, tmp_pts, tmp_wts)
+      allocate(tail_bids(n_tail_pts), tail_confs(n_tail_pts), tail_sts(n_tail_pts))
+      call classify_points_batch(part, tmp_pts, tail_bids, tail_confs, tail_sts, err, lut=lut)
+      if (.not. err%is_ok()) then
+        deallocate(active_tree_idx, clouds, is_excised, tmp_pts, tmp_wts, tail_bids, tail_confs, tail_sts)
+        if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids)
+        return
+      end if
+      clouds(i)%npts = n_tail_pts
+      allocate(clouds(i)%x(3, n_tail_pts), clouds(i)%w(n_tail_pts), &
+               clouds(i)%bid(n_tail_pts), clouds(i)%st(n_tail_pts))
+      clouds(i)%x   = tmp_pts
+      clouds(i)%w   = tmp_wts
+      clouds(i)%bid = tail_bids
+      clouds(i)%st  = tail_sts
+      deallocate(tmp_pts, tmp_wts, tail_bids, tail_confs, tail_sts)
+    end if
+
+    ! Pack non-empty clouds into flat CSR quadrature_t
+    q_tot = 0_i64
+    n_tot_cells = 0_i32
+    do i = 1_i32, n_active + n_beta + n_tail_cells
+      if (clouds(i)%npts > 0_i32) then
+        n_tot_cells = n_tot_cells + 1_i32
+        q_tot = q_tot + int(clouds(i)%npts, i64)
+      end if
+    end do
+
+    quad%ncells       = n_tot_cells
+    quad%rule_order   = rord
+    quad%rule_family  = rfam
+    quad%cutcell_mode = cmode
+    quad%max_level    = tree%max_level
+    quad%nq           = q_tot
+    quad%root_min     = tree%root_min
+    quad%root_side    = tree%root_side
+    quad%source_partition_hash = part%partition_hash
+    quad%field_hash            = 0_i64
+    if (present(field_hash)) quad%field_hash = field_hash
+    quad%est_err_smooth   = tot_es
+    quad%est_err_geometry = tot_eg
+    quad%est_err_total    = tot_err
+    quad%target_atol      = tol_a
+
+    allocate(quad%cells(max(1_i32, n_tot_cells)), &
+             quad%cell_offsets(n_tot_cells + 1_i32), &
+             quad%x(3, max(1_i64, quad%nq)), &
+             quad%w(max(1_i64, quad%nq)), &
+             quad%pou_w(max(1_i64, quad%nq)), &
+             quad%basin_id(max(1_i64, quad%nq)), &
+             quad%cell_id(max(1_i64, quad%nq)), &
+             quad%status(max(1_i64, quad%nq)), stat=istat)
+    if (istat /= 0) then
+      deallocate(active_tree_idx, clouds, is_excised)
+      if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate final quadrature_t arrays")
+      return
+    end if
+    quad%pou_w = 1.0_dp
+
+    offset = 1_i64
+    n_amb  = 0_i64
+    n_tot_cells = 0_i32
+    do i = 1_i32, n_active + n_beta + n_tail_cells
+      if (clouds(i)%npts <= 0_i32) cycle
+      n_tot_cells = n_tot_cells + 1_i32
+      p_end = offset + int(clouds(i)%npts, i64) - 1_i64
+      quad%cell_offsets(n_tot_cells) = offset
+      quad%x(:, offset:p_end)        = clouds(i)%x(:, 1:clouds(i)%npts)
+      quad%w(offset:p_end)           = clouds(i)%w(1:clouds(i)%npts)
+      quad%basin_id(offset:p_end)    = clouds(i)%bid(1:clouds(i)%npts)
+      quad%status(offset:p_end)      = clouds(i)%st(1:clouds(i)%npts)
+      quad%cell_id(offset:p_end)     = n_tot_cells
+
+      if (i <= n_active) then
+        quad%cells(n_tot_cells) = tree%cells(active_tree_idx(i))
+        if (is_excised(i)) quad%cells(n_tot_cells)%cell_kind = CELL_KIND_CUBE_EXCISED
+        if (n_beta > 0_i32) then
+          do q_loc = 1_i32, clouds(i)%npts
+            pw = 1.0_dp
+            do k = 1_i32, n_beta
+              dx_b = clouds(i)%x(1, q_loc) - beta_centers(1, k)
+              dy_b = clouds(i)%x(2, q_loc) - beta_centers(2, k)
+              dz_b = clouds(i)%x(3, q_loc) - beta_centers(3, k)
+              r_b  = sqrt(dx_b*dx_b + dy_b*dy_b + dz_b*dz_b)
+              if (r_b < beta_radii(k)) pw = pw - beta_pou_chi(r_b / beta_radii(k))
+            end do
+            pw = max(0.0_dp, pw)
+            quad%pou_w(offset + int(q_loc - 1_i32, i64)) = pw
+            quad%w(offset + int(q_loc - 1_i32, i64))     = clouds(i)%w(q_loc) * pw
+          end do
+        end if
+      else if (i <= n_active + n_beta) then
+        k = i - n_active
+        quad%cells(n_tot_cells)%cell_kind   = CELL_KIND_BETA_SPHERE
+        quad%cells(n_tot_cells)%level       = 0_i32
+        quad%cells(n_tot_cells)%xmin        = beta_centers(:, k) - beta_radii(k)
+        quad%cells(n_tot_cells)%xmax        = beta_centers(:, k) + beta_radii(k)
+        quad%cells(n_tot_cells)%side        = 2.0_dp * beta_radii(k)
+        quad%cells(n_tot_cells)%volume      = (4.0_dp / 3.0_dp) * 3.14159265358979323846_dp * (beta_radii(k)**3)
+        quad%cells(n_tot_cells)%state       = CELL_STATE_INTERIOR
+        quad%cells(n_tot_cells)%basin_id    = beta_bids(k)
+        quad%cells(n_tot_cells)%has_nucleus = .true.
+        do q_loc = 1_i32, clouds(i)%npts
+          dx_b = clouds(i)%x(1, q_loc) - beta_centers(1, k)
+          dy_b = clouds(i)%x(2, q_loc) - beta_centers(2, k)
+          dz_b = clouds(i)%x(3, q_loc) - beta_centers(3, k)
+          r_b  = sqrt(dx_b*dx_b + dy_b*dy_b + dz_b*dz_b)
+          pw   = beta_pou_chi(r_b / beta_radii(k))
+          quad%pou_w(offset + int(q_loc - 1_i32, i64)) = pw
+          quad%w(offset + int(q_loc - 1_i32, i64))     = clouds(i)%w(q_loc) * pw
+        end do
+      else
+        quad%cells(n_tot_cells)%cell_kind   = CELL_KIND_TAIL_FRUSTUM
+        quad%cells(n_tot_cells)%level       = 0_i32
+        quad%cells(n_tot_cells)%xmin        = tree%root_min
+        quad%cells(n_tot_cells)%xmax        = tree%root_min + tree%root_side
+        quad%cells(n_tot_cells)%side        = tree%root_side
+        quad%cells(n_tot_cells)%state       = CELL_STATE_BOUNDARY
+        quad%cells(n_tot_cells)%has_nucleus = .false.
+      end if
+
+      n_amb  = n_amb + count(clouds(i)%bid(1:clouds(i)%npts) == BASIN_AMBIGUOUS, kind=i64)
+      offset = p_end + 1_i64
+    end do
+    quad%cell_offsets(n_tot_cells + 1_i32) = offset
+    quad%n_ambiguous_pts = n_amb
+
+    deallocate(active_tree_idx, clouds, is_excised)
+    if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids)
     call err%clear()
   end subroutine build_adaptive_quadrature
 

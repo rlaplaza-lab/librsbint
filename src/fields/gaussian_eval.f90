@@ -6,26 +6,35 @@ module librsbint_gaussian_eval
   implicit none
   private
 
+  ! Symmetric 10-component 3rd derivative ordering:
+  !   1:xxx, 2:xxy, 3:xxz, 4:xyy, 5:xyz, 6:xzz, 7:yyy, 8:yyz, 9:yzz, 10:zzz
+  integer(i32), parameter, public :: T3_A(10) = [1, 1, 1, 1, 1, 1, 2, 2, 2, 3]
+  integer(i32), parameter, public :: T3_B(10) = [1, 1, 1, 2, 2, 3, 2, 2, 3, 3]
+  integer(i32), parameter, public :: T3_C(10) = [1, 2, 3, 2, 3, 3, 2, 3, 3, 3]
+  integer(i32), parameter :: H2_MAP(3, 3) = reshape([1, 2, 3, 2, 4, 5, 3, 5, 6], [3, 3])
+
   public :: eval_ao_batch, eval_ao_batch_active
 
 contains
 
-  ! Evaluate monomial x^i y^j z^k and its exact 1st & 2nd derivatives using precomputed powers.
+  ! Evaluate monomial x^i y^j z^k and its exact 1st, 2nd, and 3rd derivatives using precomputed powers.
   ! Hess ordering: 1=xx, 2=xy, 3=xz, 4=yy, 5=yz, 6=zz
-  pure subroutine eval_monomial_derivs_pows(xp, yp, zp, ix, iy, iz, p0, pg, plap, ph, &
-                                            need_grad, need_lap, need_hess)
+  ! Third ordering: 1=xxx, 2=xxy, 3=xxz, 4=xyy, 5=xyz, 6=xzz, 7=yyy, 8=yyz, 9=yzz, 10=zzz
+  pure subroutine eval_monomial_derivs_pows(xp, yp, zp, ix, iy, iz, p0, pg, plap, ph, pt3, &
+                                            need_grad, need_lap, need_hess, need_third)
     real(dp),     intent(in)  :: xp(0:MAX_ANG_MOM), yp(0:MAX_ANG_MOM), zp(0:MAX_ANG_MOM)
     integer(i32), intent(in)  :: ix, iy, iz
-    logical,      intent(in)  :: need_grad, need_lap, need_hess
-    real(dp),     intent(out) :: p0, pg(3), plap, ph(6)
-    real(dp) :: px0, py0, pz0, px1, py1, pz1, px2, py2, pz2
+    logical,      intent(in)  :: need_grad, need_lap, need_hess, need_third
+    real(dp),     intent(out) :: p0, pg(3), plap, ph(6), pt3(10)
+    real(dp) :: px0, py0, pz0, px1, py1, pz1, px2, py2, pz2, px3, py3, pz3
 
     px0 = xp(ix); py0 = yp(iy); pz0 = zp(iz)
     p0  = px0 * py0 * pz0
     pg   = 0.0_dp
     plap = 0.0_dp
     ph   = 0.0_dp
-    if (.not. (need_grad .or. need_lap .or. need_hess)) return
+    pt3  = 0.0_dp
+    if (.not. (need_grad .or. need_lap .or. need_hess .or. need_third)) return
 
     px1 = merge(real(ix, dp) * xp(max(0_i32, ix - 1_i32)), 0.0_dp, ix >= 1_i32)
     py1 = merge(real(iy, dp) * yp(max(0_i32, iy - 1_i32)), 0.0_dp, iy >= 1_i32)
@@ -33,7 +42,7 @@ contains
     pg(1) = px1 * py0 * pz0
     pg(2) = px0 * py1 * pz0
     pg(3) = px0 * py0 * pz1
-    if (.not. (need_lap .or. need_hess)) return
+    if (.not. (need_lap .or. need_hess .or. need_third)) return
 
     px2 = merge(real(ix * (ix - 1_i32), dp) * xp(max(0_i32, ix - 2_i32)), 0.0_dp, ix >= 2_i32)
     py2 = merge(real(iy * (iy - 1_i32), dp) * yp(max(0_i32, iy - 2_i32)), 0.0_dp, iy >= 2_i32)
@@ -43,16 +52,32 @@ contains
     ph(6) = px0 * py0 * pz2
     plap  = ph(1) + ph(4) + ph(6)
 
-    if (need_hess) then
+    if (need_hess .or. need_third) then
       ph(2) = px1 * py1 * pz0
       ph(3) = px1 * py0 * pz1
       ph(5) = px0 * py1 * pz1
+    end if
+
+    if (need_third) then
+      px3 = merge(real(ix * (ix - 1_i32) * (ix - 2_i32), dp) * xp(max(0_i32, ix - 3_i32)), 0.0_dp, ix >= 3_i32)
+      py3 = merge(real(iy * (iy - 1_i32) * (iy - 2_i32), dp) * yp(max(0_i32, iy - 3_i32)), 0.0_dp, iy >= 3_i32)
+      pz3 = merge(real(iz * (iz - 1_i32) * (iz - 2_i32), dp) * zp(max(0_i32, iz - 3_i32)), 0.0_dp, iz >= 3_i32)
+      pt3(1)  = px3 * py0 * pz0
+      pt3(2)  = px2 * py1 * pz0
+      pt3(3)  = px2 * py0 * pz1
+      pt3(4)  = px1 * py2 * pz0
+      pt3(5)  = px1 * py1 * pz1
+      pt3(6)  = px1 * py0 * pz2
+      pt3(7)  = px0 * py3 * pz0
+      pt3(8)  = px0 * py2 * pz1
+      pt3(9)  = px0 * py1 * pz2
+      pt3(10) = px0 * py0 * pz3
     end if
   end subroutine eval_monomial_derivs_pows
 
   ! Active-shell compressed AO evaluation: screens shells against the batch AABB first
   ! and packs only the n_act active AOs contiguously in rows 1:n_act (mapped by ao_idx).
-  subroutine eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, ao_grad, ao_lap, ao_hess)
+  subroutine eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, ao_grad, ao_lap, ao_hess, ao_third)
     type(gaussian_basis_t), intent(in)  :: basis
     real(dp),               intent(in)  :: pts(:,:)
     integer(i32),           intent(out) :: n_act
@@ -61,33 +86,38 @@ contains
     real(dp),     allocatable, intent(out), optional :: ao_grad(:,:,:)
     real(dp),     allocatable, intent(out), optional :: ao_lap(:,:)
     real(dp),     allocatable, intent(out), optional :: ao_hess(:,:,:)
+    real(dp),     allocatable, intent(out), optional :: ao_third(:,:,:)
 
-    logical :: need_grad, need_lap, need_hess, need_rad1, need_rad2
-    integer(i32) :: npts, s, ia, l, nc, ns, q, p, ic, isph, n_sh_act, loc0, loc1, k, np
+    logical :: need_grad, need_lap, need_hess, need_third, need_rad1, need_rad2, need_rad3
+    integer(i32) :: npts, s, ia, l, nc, ns, q, p, ic, isph, n_sh_act, loc0, loc1, k, np, t, ca, cb, cc
     integer(i32), allocatable :: sh_act(:), sh_loc_off(:)
-    real(dp) :: rcx, rcy, rcz, dx, dy, dz, r2, rmax2
-    real(dp) :: rad0, rad1, rad2, ce, a_p, ang_fac, s_fac, two_l_3
-    real(dp) :: p0, pg(3), plap, ph(6)
+    real(dp) :: rcx, rcy, rcz, dx, dy, dz, r2, rmax2, xv(3)
+    real(dp) :: rad0, rad1, rad2, rad3, ce, a_p, ang_fac, s_fac, two_l_3
+    real(dp) :: dr(3), d2r(6), d3r(10), dab, dac, dbc
+    real(dp) :: p0, pg(3), plap, ph(6), pt3(10)
     real(dp) :: xp(0:MAX_ANG_MOM), yp(0:MAX_ANG_MOM), zp(0:MAX_ANG_MOM)
-    real(dp) :: c_val(15), c_grad(15, 3), c_lap(15), c_hess(15, 6)
+    real(dp) :: c_val(15), c_grad(15, 3), c_lap(15), c_hess(15, 6), c_third(15, 10)
     integer(i32) :: ijk(3, 15)
     real(dp) :: c2s(9, 15), c2s_t(15, 9)
     real(dp) :: bmin(3), bmax(3), dist2_box, d
 
-    npts      = size(pts, 2, kind=i32)
-    need_grad = present(ao_grad)
-    need_lap  = present(ao_lap)
-    need_hess = present(ao_hess)
-    need_rad1 = need_grad .or. need_lap .or. need_hess
-    need_rad2 = need_lap  .or. need_hess
+    npts       = size(pts, 2, kind=i32)
+    need_grad  = present(ao_grad)
+    need_lap   = present(ao_lap)
+    need_hess  = present(ao_hess)
+    need_third = present(ao_third)
+    need_rad1  = need_grad .or. need_lap .or. need_hess .or. need_third
+    need_rad2  = need_lap  .or. need_hess .or. need_third
+    need_rad3  = need_third
 
     n_act = 0_i32
     if (npts <= 0_i32 .or. basis%nshell <= 0_i32) then
       allocate(ao_idx(1), ao_val(1, max(1_i32, npts)))
       ao_idx = 0_i32; ao_val = 0.0_dp
-      if (need_grad) then; allocate(ao_grad(1, max(1_i32, npts), 3)); ao_grad = 0.0_dp; end if
-      if (need_lap)  then; allocate(ao_lap(1, max(1_i32, npts)));     ao_lap  = 0.0_dp; end if
-      if (need_hess) then; allocate(ao_hess(1, max(1_i32, npts), 6)); ao_hess = 0.0_dp; end if
+      if (need_grad)  then; allocate(ao_grad(1, max(1_i32, npts), 3));   ao_grad  = 0.0_dp; end if
+      if (need_lap)   then; allocate(ao_lap(1, max(1_i32, npts)));       ao_lap   = 0.0_dp; end if
+      if (need_hess)  then; allocate(ao_hess(1, max(1_i32, npts), 6));   ao_hess  = 0.0_dp; end if
+      if (need_third) then; allocate(ao_third(1, max(1_i32, npts), 10)); ao_third = 0.0_dp; end if
       return
     end if
 
@@ -131,17 +161,19 @@ contains
       deallocate(sh_act, sh_loc_off)
       allocate(ao_idx(1), ao_val(1, npts))
       ao_idx = 0_i32; ao_val = 0.0_dp
-      if (need_grad) then; allocate(ao_grad(1, npts, 3)); ao_grad = 0.0_dp; end if
-      if (need_lap)  then; allocate(ao_lap(1, npts));     ao_lap  = 0.0_dp; end if
-      if (need_hess) then; allocate(ao_hess(1, npts, 6)); ao_hess = 0.0_dp; end if
+      if (need_grad)  then; allocate(ao_grad(1, npts, 3));   ao_grad  = 0.0_dp; end if
+      if (need_lap)   then; allocate(ao_lap(1, npts));       ao_lap   = 0.0_dp; end if
+      if (need_hess)  then; allocate(ao_hess(1, npts, 6));   ao_hess  = 0.0_dp; end if
+      if (need_third) then; allocate(ao_third(1, npts, 10)); ao_third = 0.0_dp; end if
       return
     end if
 
     allocate(ao_idx(n_act), ao_val(n_act, npts))
     ao_val = 0.0_dp
-    if (need_grad) then; allocate(ao_grad(n_act, npts, 3)); ao_grad = 0.0_dp; end if
-    if (need_lap)  then; allocate(ao_lap(n_act, npts));     ao_lap  = 0.0_dp; end if
-    if (need_hess) then; allocate(ao_hess(n_act, npts, 6)); ao_hess = 0.0_dp; end if
+    if (need_grad)  then; allocate(ao_grad(n_act, npts, 3));   ao_grad  = 0.0_dp; end if
+    if (need_lap)   then; allocate(ao_lap(n_act, npts));       ao_lap   = 0.0_dp; end if
+    if (need_hess)  then; allocate(ao_hess(n_act, npts, 6));   ao_hess  = 0.0_dp; end if
+    if (need_third) then; allocate(ao_third(n_act, npts, 10)); ao_third = 0.0_dp; end if
 
     s_fac = get_libcint_cart_angular_norm(0_i32)
 
@@ -160,15 +192,24 @@ contains
       rcz   = basis%coords(3, basis%shells(s)%center_idx)
       rmax2 = basis%shells(s)%max_radius * basis%shells(s)%max_radius
 
-      ! Fast path for l = 0 (s-shells): avoids monomial/c2s overhead completely
+      ! Fast path for l = 0 (s-shells)
       if (l == 0_i32) then
         do q = 1_i32, npts
           dx = pts(1, q) - rcx; dy = pts(2, q) - rcy; dz = pts(3, q) - rcz
           r2 = dx*dx + dy*dy + dz*dz
           if (r2 > rmax2) cycle
 
-          rad0 = 0.0_dp; rad1 = 0.0_dp; rad2 = 0.0_dp
-          if (need_rad2) then
+          rad0 = 0.0_dp; rad1 = 0.0_dp; rad2 = 0.0_dp; rad3 = 0.0_dp
+          if (need_rad3) then
+            do p = 1_i32, np
+              a_p  = basis%shells(s)%exps(p)
+              ce   = basis%shells(s)%rad_coeffs(p) * exp(-a_p * r2)
+              rad0 = rad0 + ce
+              rad1 = rad1 - 2.0_dp * a_p * ce
+              rad2 = rad2 + 4.0_dp * a_p * a_p * ce
+              rad3 = rad3 - 8.0_dp * a_p * a_p * a_p * ce
+            end do
+          else if (need_rad2) then
             do p = 1_i32, np
               a_p  = basis%shells(s)%exps(p)
               ce   = basis%shells(s)%rad_coeffs(p) * exp(-a_p * r2)
@@ -206,6 +247,18 @@ contains
             ao_hess(loc0, q, 5) = s_fac * (rad2 * dy * dz)
             ao_hess(loc0, q, 6) = s_fac * (rad1 + rad2 * dz * dz)
           end if
+          if (need_third) then
+            ao_third(loc0, q, 1)  = s_fac * (3.0_dp * rad2 * dx + rad3 * dx * dx * dx)
+            ao_third(loc0, q, 2)  = s_fac * (rad2 * dy + rad3 * dx * dx * dy)
+            ao_third(loc0, q, 3)  = s_fac * (rad2 * dz + rad3 * dx * dx * dz)
+            ao_third(loc0, q, 4)  = s_fac * (rad2 * dx + rad3 * dx * dy * dy)
+            ao_third(loc0, q, 5)  = s_fac * (rad3 * dx * dy * dz)
+            ao_third(loc0, q, 6)  = s_fac * (rad2 * dx + rad3 * dx * dz * dz)
+            ao_third(loc0, q, 7)  = s_fac * (3.0_dp * rad2 * dy + rad3 * dy * dy * dy)
+            ao_third(loc0, q, 8)  = s_fac * (rad2 * dz + rad3 * dy * dy * dz)
+            ao_third(loc0, q, 9)  = s_fac * (rad2 * dy + rad3 * dy * dz * dz)
+            ao_third(loc0, q, 10) = s_fac * (3.0_dp * rad2 * dz + rad3 * dz * dz * dz)
+          end if
         end do
         cycle
       end if
@@ -229,8 +282,17 @@ contains
         r2 = dx*dx + dy*dy + dz*dz
         if (r2 > rmax2) cycle
 
-        rad0 = 0.0_dp; rad1 = 0.0_dp; rad2 = 0.0_dp
-        if (need_rad2) then
+        rad0 = 0.0_dp; rad1 = 0.0_dp; rad2 = 0.0_dp; rad3 = 0.0_dp
+        if (need_rad3) then
+          do p = 1_i32, np
+            a_p  = basis%shells(s)%exps(p)
+            ce   = basis%shells(s)%rad_coeffs(p) * exp(-a_p * r2)
+            rad0 = rad0 + ce
+            rad1 = rad1 - 2.0_dp * a_p * ce
+            rad2 = rad2 + 4.0_dp * a_p * a_p * ce
+            rad3 = rad3 - 8.0_dp * a_p * a_p * a_p * ce
+          end do
+        else if (need_rad2) then
           do p = 1_i32, np
             a_p  = basis%shells(s)%exps(p)
             ce   = basis%shells(s)%rad_coeffs(p) * exp(-a_p * r2)
@@ -251,6 +313,25 @@ contains
           end do
         end if
 
+        if (need_third) then
+          xv = [dx, dy, dz]
+          dr = rad1 * xv
+          d2r(1) = rad1 + rad2 * dx * dx
+          d2r(2) = rad2 * dx * dy
+          d2r(3) = rad2 * dx * dz
+          d2r(4) = rad1 + rad2 * dy * dy
+          d2r(5) = rad2 * dy * dz
+          d2r(6) = rad1 + rad2 * dz * dz
+          do t = 1_i32, 10_i32
+            ca = T3_A(t); cb = T3_B(t); cc = T3_C(t)
+            dab = merge(1.0_dp, 0.0_dp, ca == cb)
+            dac = merge(1.0_dp, 0.0_dp, ca == cc)
+            dbc = merge(1.0_dp, 0.0_dp, cb == cc)
+            d3r(t) = rad2 * (dab * xv(cc) + dac * xv(cb) + dbc * xv(ca)) + &
+                     rad3 * xv(ca) * xv(cb) * xv(cc)
+          end do
+        end if
+
         do k = 1_i32, l
           xp(k) = xp(k - 1_i32) * dx
           yp(k) = yp(k - 1_i32) * dy
@@ -259,7 +340,7 @@ contains
 
         do ic = 1_i32, nc
           call eval_monomial_derivs_pows(xp, yp, zp, ijk(1, ic), ijk(2, ic), ijk(3, ic), &
-                                         p0, pg, plap, ph, need_grad, need_lap, need_hess)
+                                         p0, pg, plap, ph, pt3, need_grad, need_lap, need_hess, need_third)
           c_val(ic) = rad0 * p0
           if (need_grad) then
             c_grad(ic, 1) = rad0 * pg(1) + rad1 * dx * p0
@@ -276,6 +357,15 @@ contains
             c_hess(ic, 4) = rad0 * ph(4) + rad1 * (2.0_dp * dy * pg(2) + p0) + rad2 * dy * dy * p0
             c_hess(ic, 5) = rad0 * ph(5) + rad1 * (dy * pg(3) + dz * pg(2))  + rad2 * dy * dz * p0
             c_hess(ic, 6) = rad0 * ph(6) + rad1 * (2.0_dp * dz * pg(3) + p0) + rad2 * dz * dz * p0
+          end if
+          if (need_third) then
+            do t = 1_i32, 10_i32
+              ca = T3_A(t); cb = T3_B(t); cc = T3_C(t)
+              c_third(ic, t) = rad0 * pt3(t) + &
+                dr(ca) * ph(H2_MAP(cb, cc)) + dr(cb) * ph(H2_MAP(ca, cc)) + dr(cc) * ph(H2_MAP(ca, cb)) + &
+                d2r(H2_MAP(ca, cb)) * pg(cc) + d2r(H2_MAP(ca, cc)) * pg(cb) + d2r(H2_MAP(cb, cc)) * pg(ca) + &
+                d3r(t) * p0
+            end do
           end if
         end do
 
@@ -297,19 +387,24 @@ contains
           end if
           if (need_hess) then
             do isph = 1_i32, ns
-              ao_hess(loc0 + isph - 1_i32, q, 1) = dot_product(c2s_t(1:nc, isph), c_hess(1:nc, 1))
-              ao_hess(loc0 + isph - 1_i32, q, 2) = dot_product(c2s_t(1:nc, isph), c_hess(1:nc, 2))
-              ao_hess(loc0 + isph - 1_i32, q, 3) = dot_product(c2s_t(1:nc, isph), c_hess(1:nc, 3))
-              ao_hess(loc0 + isph - 1_i32, q, 4) = dot_product(c2s_t(1:nc, isph), c_hess(1:nc, 4))
-              ao_hess(loc0 + isph - 1_i32, q, 5) = dot_product(c2s_t(1:nc, isph), c_hess(1:nc, 5))
-              ao_hess(loc0 + isph - 1_i32, q, 6) = dot_product(c2s_t(1:nc, isph), c_hess(1:nc, 6))
+              do t = 1_i32, 6_i32
+                ao_hess(loc0 + isph - 1_i32, q, t) = dot_product(c2s_t(1:nc, isph), c_hess(1:nc, t))
+              end do
+            end do
+          end if
+          if (need_third) then
+            do isph = 1_i32, ns
+              do t = 1_i32, 10_i32
+                ao_third(loc0 + isph - 1_i32, q, t) = dot_product(c2s_t(1:nc, isph), c_third(1:nc, t))
+              end do
             end do
           end if
         else
           ao_val(loc0:loc1, q) = ang_fac * c_val(1:nc)
-          if (need_grad) ao_grad(loc0:loc1, q, 1:3) = ang_fac * c_grad(1:nc, 1:3)
-          if (need_lap)  ao_lap(loc0:loc1, q)       = ang_fac * c_lap(1:nc)
-          if (need_hess) ao_hess(loc0:loc1, q, 1:6) = ang_fac * c_hess(1:nc, 1:6)
+          if (need_grad)  ao_grad(loc0:loc1, q, 1:3)   = ang_fac * c_grad(1:nc, 1:3)
+          if (need_lap)   ao_lap(loc0:loc1, q)         = ang_fac * c_lap(1:nc)
+          if (need_hess)  ao_hess(loc0:loc1, q, 1:6)   = ang_fac * c_hess(1:nc, 1:6)
+          if (need_third) ao_third(loc0:loc1, q, 1:10) = ang_fac * c_third(1:nc, 1:10)
         end if
       end do
     end do
@@ -318,31 +413,36 @@ contains
   end subroutine eval_ao_batch_active
 
   ! Full-width AO evaluation (delegates to eval_ao_batch_active and scatters active rows).
-  subroutine eval_ao_batch(basis, pts, ao_val, ao_grad, ao_lap, ao_hess)
+  subroutine eval_ao_batch(basis, pts, ao_val, ao_grad, ao_lap, ao_hess, ao_third)
     type(gaussian_basis_t), intent(in) :: basis
     real(dp), intent(in)  :: pts(:,:)
     real(dp), intent(out) :: ao_val(:,:)
     real(dp), intent(out), optional :: ao_grad(:,:,:)
     real(dp), intent(out), optional :: ao_lap(:,:)
     real(dp), intent(out), optional :: ao_hess(:,:,:)
+    real(dp), intent(out), optional :: ao_third(:,:,:)
 
     integer(i32) :: npts, n_act, i, q, c
     integer(i32), allocatable :: ao_idx(:)
-    real(dp), allocatable :: a_val(:,:), a_grad(:,:,:), a_lap(:,:), a_hess(:,:,:)
-    logical :: ng, nl, nh
+    real(dp), allocatable :: a_val(:,:), a_grad(:,:,:), a_lap(:,:), a_hess(:,:,:), a_third(:,:,:)
+    logical :: ng, nl, nh, nt
 
     npts = size(pts, 2, kind=i32)
     ng = present(ao_grad)
     nl = present(ao_lap)
     nh = present(ao_hess)
+    nt = present(ao_third)
 
     ao_val = 0.0_dp
-    if (ng) ao_grad = 0.0_dp
-    if (nl) ao_lap  = 0.0_dp
-    if (nh) ao_hess = 0.0_dp
+    if (ng) ao_grad  = 0.0_dp
+    if (nl) ao_lap   = 0.0_dp
+    if (nh) ao_hess  = 0.0_dp
+    if (nt) ao_third = 0.0_dp
     if (npts <= 0_i32) return
 
-    if (nh .and. nl .and. ng) then
+    if (nt) then
+      call eval_ao_batch_active(basis, pts, n_act, ao_idx, a_val, a_grad, a_lap, a_hess, a_third)
+    else if (nh .and. nl .and. ng) then
       call eval_ao_batch_active(basis, pts, n_act, ao_idx, a_val, a_grad, a_lap, a_hess)
     else if (nh .and. nl) then
       call eval_ao_batch_active(basis, pts, n_act, ao_idx, a_val, ao_lap=a_lap, ao_hess=a_hess)
@@ -364,31 +464,39 @@ contains
       do i = 1_i32, n_act
         ao_val(ao_idx(i), q) = a_val(i, q)
       end do
-      if (ng) then
+      if (ng .and. allocated(a_grad)) then
         do c = 1_i32, 3_i32
           do i = 1_i32, n_act
             ao_grad(ao_idx(i), q, c) = a_grad(i, q, c)
           end do
         end do
       end if
-      if (nl) then
+      if (nl .and. allocated(a_lap)) then
         do i = 1_i32, n_act
           ao_lap(ao_idx(i), q) = a_lap(i, q)
         end do
       end if
-      if (nh) then
+      if (nh .and. allocated(a_hess)) then
         do c = 1_i32, 6_i32
           do i = 1_i32, n_act
             ao_hess(ao_idx(i), q, c) = a_hess(i, q, c)
           end do
         end do
       end if
+      if (nt .and. allocated(a_third)) then
+        do c = 1_i32, 10_i32
+          do i = 1_i32, n_act
+            ao_third(ao_idx(i), q, c) = a_third(i, q, c)
+          end do
+        end do
+      end if
     end do
 
     deallocate(ao_idx, a_val)
-    if (allocated(a_grad)) deallocate(a_grad)
-    if (allocated(a_lap))  deallocate(a_lap)
-    if (allocated(a_hess)) deallocate(a_hess)
+    if (allocated(a_grad))  deallocate(a_grad)
+    if (allocated(a_lap))   deallocate(a_lap)
+    if (allocated(a_hess))  deallocate(a_hess)
+    if (allocated(a_third)) deallocate(a_third)
   end subroutine eval_ao_batch
 
 end module librsbint_gaussian_eval

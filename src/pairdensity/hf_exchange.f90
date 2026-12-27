@@ -1,5 +1,6 @@
 module librsbint_exchange_hf
   use librsbint_kinds,            only: dp, i32, i64
+  use librsbint_config,           only: ISDF_MODE_OFF, ISDF_MODE_AUTO, ISDF_MODE_ON
   use librsbint_errors,           only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC, &
                                         LIBRSBINT_ERR_INTERNAL
   use librsbint_utils,            only: build_point_slot_map, sort_indices_by_dp
@@ -17,6 +18,7 @@ module librsbint_exchange_hf
   use librsbint_localization,     only: localize_occupied_mos_pm
   use librsbint_screening,        only: screening_report_t, pair_product_energy_bound, &
                                         screen_pairs_by_energy_bound
+  use librsbint_isdf,             only: compute_hf_exchange_isdf
   use librsbint_mpi_context,      only: mpi_context_t, mpi_allreduce_sum_2d_dp, mpi_allreduce_max_i32
   use librsbint_timers,           only: perf_counters_t, wall_time_sec
   implicit none
@@ -36,15 +38,16 @@ contains
                                                basin_ids, nb, x_matrix, err, &
                                                backend, eps_fmm, kern_in, graph_in, &
                                                eps_screen, max_batch_nd, max_mem_mb, &
-                                               slot_of_pt_in, mpi_ctx, perf, screen_report)
+                                               slot_of_pt_in, mpi_ctx, perf, screen_report, &
+                                               isdf_mode, isdf_rank_factor)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: n_occ, nb
     real(dp),                 intent(in)    :: mo_vals(quad%nq, n_occ), occ_vals(n_occ), spin_fac
     integer(i64),             intent(in)    :: basin_ids(:)
     real(dp),                 intent(inout) :: x_matrix(nb, nb)
     type(error_t),            intent(inout) :: err
-    integer(i32),             intent(in),    optional :: backend, max_batch_nd
-    real(dp),                 intent(in),    optional :: eps_fmm, eps_screen
+    integer(i32),             intent(in),    optional :: backend, max_batch_nd, isdf_mode
+    real(dp),                 intent(in),    optional :: eps_fmm, eps_screen, isdf_rank_factor
     integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
@@ -57,7 +60,9 @@ contains
     type(nearfield_kernel_t), pointer :: kern_ptr
     type(nearfield_graph_t),  target  :: local_graph
     type(nearfield_graph_t),  pointer :: graph_ptr
-    integer(i32) :: bk, b_cap, nc, n_pairs, n_active, ip, i, j, k, ic, rank, nprocs, istat
+    integer(i32) :: bk, b_cap, imode, nc, n_pairs, n_active, ip, i, j, k, ic, rank, nprocs, istat
+    real(dp)     :: rfac
+    logical      :: use_isdf
     integer(i32) :: n_ext, ext_cap, b_ext, e0, e1, n_cur, kk, err_loc, err_glob
     integer(i64) :: q, p0, p1, mem_mb, npts_cell_est
     integer(i32), allocatable :: slot_of_pt(:), pair_i(:), pair_j(:), act_i(:), act_j(:)
@@ -75,11 +80,26 @@ contains
       call err%clear(); return
     end if
 
-    bk      = COULOMB_BACKEND_FMM; if (present(backend))      bk      = backend
-    eps     = 1.0e-7_dp;           if (present(eps_fmm))      eps     = eps_fmm
-    escreen = 0.0_dp;              if (present(eps_screen))   escreen = max(0.0_dp, eps_screen)
-    b_cap   = 32_i32;              if (present(max_batch_nd)) b_cap   = max(1_i32, max_batch_nd)
-    mem_mb  = 4096_i64;            if (present(max_mem_mb))   mem_mb  = max(64_i64, max_mem_mb)
+    bk      = COULOMB_BACKEND_FMM; if (present(backend))          bk      = backend
+    eps     = 1.0e-7_dp;           if (present(eps_fmm))          eps     = eps_fmm
+    escreen = 0.0_dp;              if (present(eps_screen))       escreen = max(0.0_dp, eps_screen)
+    b_cap   = 32_i32;              if (present(max_batch_nd))     b_cap   = max(1_i32, max_batch_nd)
+    mem_mb  = 4096_i64;            if (present(max_mem_mb))       mem_mb  = max(64_i64, max_mem_mb)
+    imode   = ISDF_MODE_AUTO;      if (present(isdf_mode))        imode   = isdf_mode
+    rfac    = 8.0_dp;              if (present(isdf_rank_factor)) rfac    = max(2.0_dp, isdf_rank_factor)
+
+    use_isdf = (imode == ISDF_MODE_ON) .or. (imode == ISDF_MODE_AUTO .and. n_occ > 20_i32)
+    if (use_isdf) then
+      call compute_hf_exchange_isdf(quad, n_occ, mo_vals, occ_vals, spin_fac, rfac, &
+                                    basin_ids, nb, x_matrix, err, backend=bk, eps_fmm=eps, &
+                                    kern_in=kern_in, graph_in=graph_in, slot_of_pt_in=slot_of_pt_in)
+      if (present(screen_report)) then
+        srep%n_total = (n_occ * (n_occ + 1_i32)) / 2_i32
+        srep%n_kept  = srep%n_total
+        screen_report = srep
+      end if
+      return
+    end if
 
     if (bk /= COULOMB_BACKEND_DIRECT .and. bk /= COULOMB_BACKEND_FMM) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid Coulomb backend in compute_hf_exchange_from_orbitals")
@@ -352,7 +372,7 @@ contains
                                         backend, eps_fmm, kern_in, graph_in, allow_fractional, &
                                         pair_batch_size, perf, eps_screen, screen_report, &
                                         localize_mos, max_mem_mb, slot_of_pt_in, mpi_ctx, &
-                                        loc_idx_out, deloc_mat_out)
+                                        loc_idx_out, deloc_mat_out, isdf_mode, isdf_rank_factor)
     type(quadrature_t),       intent(in)    :: quad
     type(gaussian_basis_t),   intent(in)    :: basis
     type(electronic_state_t), intent(in)    :: state
@@ -360,8 +380,8 @@ contains
     integer(i32),             intent(in)    :: nb
     real(dp),                 intent(out)   :: x_matrix(nb, nb)
     type(error_t),            intent(inout) :: err
-    integer(i32),             intent(in),    optional :: backend, pair_batch_size
-    real(dp),                 intent(in),    optional :: eps_fmm, eps_screen
+    integer(i32),             intent(in),    optional :: backend, pair_batch_size, isdf_mode
+    real(dp),                 intent(in),    optional :: eps_fmm, eps_screen, isdf_rank_factor
     integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
@@ -462,7 +482,8 @@ contains
                                              eps_screen=escreen / real(n_spins, dp), &
                                              max_batch_nd=b_cap, max_mem_mb=mem_mb, &
                                              slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
-                                             perf=perf, screen_report=srep_spin)
+                                             perf=perf, screen_report=srep_spin, &
+                                             isdf_mode=isdf_mode, isdf_rank_factor=isdf_rank_factor)
       deallocate(mo_vals, occ_vals)
       if (.not. err%is_ok()) return
 

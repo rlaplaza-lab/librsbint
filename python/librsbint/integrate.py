@@ -19,6 +19,9 @@ from .basins import Partition, _unpack_wf_and_partition, _unpack_wf_or_sbs
 from .model import ElectronicState, GaussianBasis
 from .results import _FluctuationMixin, compute_population_fluctuations, format_delocalization_table
 
+CUTCELL_MODE_MAP: dict[str, int] = {"off": 0, "implicit": 1, "all": 2}
+RULE_FAMILY_MAP: dict[str, int] = {"tensor_gl": 0, "minimal": 1}
+
 GRID_QUALITY_PRESETS: dict[str, dict[str, int | float]] = {
     "coarse": {
         "atol": 2e-3,
@@ -99,11 +102,25 @@ class Grid(_OwnedHandle):
         max_depth: int | None = None,
         max_points: int | None = None,
         rule_order: int | None = None,
+        cutcell_mode: str = "implicit",
+        rule_family: str = "tensor_gl",
+        use_beta_spheres: bool = True,
+        use_tail_frusta: bool = False,
     ) -> Grid:
         """Build an adaptive octree quadrature grid for a partition."""
         _, system, basis, st, part = _unpack_wf_and_partition(
             wf_or_system, basis_or_partition, state, partition, caller="Grid.build"
         )
+        cm_key = cutcell_mode.strip().lower()
+        if cm_key not in CUTCELL_MODE_MAP:
+            raise ValueError(
+                f"Unknown cutcell_mode {cutcell_mode!r}; expected 'off', 'implicit', or 'all'"
+            )
+        rf_key = rule_family.strip().lower()
+        if rf_key not in RULE_FAMILY_MAP:
+            raise ValueError(
+                f"Unknown rule_family {rule_family!r}; expected 'tensor_gl' or 'minimal'"
+            )
 
         if quality is not None:
             qkey = quality.strip().lower()
@@ -126,6 +143,18 @@ class Grid(_OwnedHandle):
             r_ord = 4 if rule_order is None else int(rule_order)
 
         ffi, lib = get_ffi_and_lib()
+        check_status(
+            lib.librsbint_set_advanced_options(
+                CUTCELL_MODE_MAP[cm_key],
+                RULE_FAMILY_MAP[rf_key],
+                1 if use_beta_spheres else 0,
+                1 if use_tail_frusta else 0,
+                -1,
+                -1,
+                -1,
+                -1.0,
+            )
+        )
         h_out = ffi.new("librsbint_handle_t *")
         check_status(
             lib.librsbint_build_quadrature_electronic(
@@ -231,12 +260,16 @@ def coulomb_matrix(
     *,
     backend: str = "auto",
     eps_fmm: float = 1e-7,
+    use_multipoles: bool = True,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float | str | bool]:
     """Compute basin Coulomb matrix J_AB using ``'auto'``, ``'direct'``, or ``'fmm'`` backend."""
     ffi, lib = get_ffi_and_lib()
     resolved = resolve_backend(backend)
     b_map = {"direct": 0, "fmm": 1}
+    check_status(
+        lib.librsbint_set_advanced_options(-1, -1, -1, -1, 1 if use_multipoles else 0, -1, -1, -1.0)
+    )
     out_nb = ffi.new("int32_t *")
     bids = np.empty(max_basins, dtype=np.int64)
     j_buf = np.zeros((max_basins, max_basins), dtype=np.float64)

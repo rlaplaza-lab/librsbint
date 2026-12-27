@@ -7,7 +7,7 @@ All public C functions use explicit fixed-width types (`int32_t`, `int64_t`, `do
 - **Lifecycle & Introspection**: `librsbint_init`, `librsbint_finalize`, `librsbint_version`, `librsbint_features`, `librsbint_build_summary`, `librsbint_libxc_version`, `librsbint_mpi_rank_size`, `librsbint_omp_max_threads`, `librsbint_last_error`, `librsbint_destroy_handle`, `librsbint_active_handles`.
 - **Model Construction**: `librsbint_create_system`, `librsbint_create_basis`, `librsbint_create_state`, `librsbint_state_set_mos`.
 - **Fields**: `librsbint_eval_ao`, `librsbint_eval_density_fields`.
-- **Partitions**: `librsbint_create_partition_qtaim`, `librsbint_create_partition_elf`, `librsbint_create_partition_field`, `librsbint_create_partition_implicit`, `librsbint_create_partition_boolean`, `librsbint_classify_points`.
+- **Partitions & Topology**: `librsbint_create_partition_qtaim`, `librsbint_create_partition_elf`, `librsbint_create_partition_field`, `librsbint_create_partition_implicit`, `librsbint_create_partition_boolean`, `librsbint_classify_points`, `librsbint_find_critical_points`.
 - **Quadrature & Integrals**: `librsbint_build_quadrature_electronic`, `librsbint_quadrature_info`, `librsbint_integrate_1e`, `librsbint_basin_overlaps`, `librsbint_direct_coulomb`, `librsbint_coulomb_matrix`, `librsbint_hf_exchange`.
 - **Full IQA Runners**:
   - `librsbint_run_hf_iqa(...)` — exact HF-IQA decomposition.
@@ -15,7 +15,8 @@ All public C functions use explicit fixed-width types (`int32_t`, `int64_t`, `do
   - `librsbint_run_rdm2_iqa(...)` — correlated 2-RDM factorized IQA (CASSCF, MP2, generic 2-RDM).
   - `librsbint_run_cas_rdm2_iqa(...)` — exact active-space separated CAS 2-RDM IQA (Core–Core + Core–Active + compact $N_{\text{act}}^4$ Active–Active).
 - **Scaling, Fragment Grouping, & Performance Telemetry**:
-  - `librsbint_set_iqa_options(localize_mos, eps_screen, max_memory_mb, fmm_batch_cap)` — configures built-in Löwdin Pipek–Mezey MO localization, energy-audited Young pair screening, FMM workspace budget, and batch width.
+  - `librsbint_set_iqa_options(localize_mos, eps_screen, max_memory_mb, fmm_batch_cap)` — configures built-in Löwdin Pipek–Mezey MO localization, energy-audited Young/HLS pair screening, FMM workspace budget, and batch width.
+  - `librsbint_set_advanced_options(cutcell_mode, rule_family, use_beta_spheres, use_tail_frusta, use_multipole_farfield, use_analytic_rowsum, isdf_mode, isdf_rank_factor)` — configures Saye (*Algoim*) cut-cells (`0=off, 1=implicit, 2=all`), interior rule family (`0=tensor_gl, 1=minimal`), nuclear $\beta$-spheres, exterior tail frusta, solid-harmonic basin multipoles, analytic ESP self-Coulomb row-sum, and ISDF/THC compression (`0=off, 1=auto, 2=on`; `-1` leaves any option unchanged).
   - `librsbint_set_basin_groups(n_raw, raw_ids, raw_map, n_groups)` — merges arbitrary raw basins into fragment/target groups *before* 2e integration (pass `n_raw=0` to clear).
   - `librsbint_get_last_perf(timings_out, counts_out)` — retrieves per-stage wall timings (`1e`, `coulomb`, `fmm_solve`, `nearfield`, `localize`, `exchange`, `xc`, `total`) and FMM/pair-screening counts.
 
@@ -147,10 +148,14 @@ with (
 | **Grid & Accuracy** | `grid` | `None` | Optional pre-built `Grid` (reusable across `part.describe` and `run_iqa`) |
 | | `quality` | `None` | Curated grid preset: `"coarse"`, `"standard"`, or `"tight"` (overridden by explicit `atol`/`max_depth`/`max_points`/`rule_order`) |
 | | `atol`, `max_depth`, `max_points`, `rule_order` | `1e-4`, `5`, `60000`, `4` | Explicit octree quadrature tolerances and limits |
+| | `cutcell_mode`, `rule_family` | `"implicit"`, `"tensor_gl"` | Saye (*Algoim*) cut-cells (`"off"` \| `"implicit"` \| `"all"`) and interior rule (`"tensor_gl"` \| `"minimal"`) |
+| | `use_beta_spheres`, `use_tail_frusta` | `True`, `False` | Certified nuclear Lebedev $\beta$-spheres (with exact $l \le 5$ spherical-harmonic Coulomb & FMM exclusion) and optional inverted-coordinate $\mathbb{R}^3$ tail frusta |
 | | `duffy_order`, `nuclear_policy` | `6`, `"by_basin"` | Duffy nuclear quadrature order; `"by_basin"` or `"separate"` |
 | | `max_basins` | `256` | Output buffer cap; raises `ValueError` if exceeded (never truncates silently) |
 | **Scaling & Grouping** | `backend`, `eps_fmm` | `"auto"`, `1e-7` | `"auto"` picks `"fmm"` when FMM3D is built else `"direct"`; explicit `"fmm"` / `"direct"` |
-| | `localize_mos`, `eps_screen` | `True`, `1e-6` | Built-in Löwdin Pipek–Mezey localization (`False` keeps PySCF `lo.PM`/`IBO`/`Boys`) and Young pair screening budget (Eh; `0.0` disables) |
+| | `use_multipoles`, `use_analytic_rowsum` | `True`, `False` | Solid-harmonic ($L_{\max}=10$) far-field basin multipoles and optional Boys/MD analytic ESP self-Coulomb row-sum |
+| | `isdf_mode`, `isdf_rank_factor` | `"auto"`, `6.0` | Randomized ISDF/THC exchange & 2-RDM compression (`"off"` \| `"auto"` \| `"on"`; auto when $N_{\text{occ}}>20$ or $n_{\text{pair}}>250$) |
+| | `localize_mos`, `eps_screen` | `True`, `1e-6` | Built-in Löwdin Pipek–Mezey localization (`False` keeps PySCF `lo.PM`/`IBO`/`Boys`) and Young/HLS pair screening budget (Eh; `0.0` disables) |
 | | `max_memory_mb`, `fmm_batch_cap` | `4096`, `32` | Per-rank FMM3D workspace budget and wide-batch `nd` cap |
 | | `basin_groups`, `unmapped_basins` | `None`, `"error"` | `BasinGroups`, named dict `{"Fe": ["Fe1"], ...}`, `{id: gid}`, or `[[id, ...]]`; unmapped policy `"error"` \| `"rest"` \| `"individual"` |
 
@@ -252,6 +257,20 @@ print(frag_res.interaction("Fe", "CO1"))
 
 > **Upfront vs. Post-Hoc Grouping in Francisco (2016) DFT-IQA**:
 > For HF-IQA and correlated 2-RDM IQA, upfront `run_iqa(..., basin_groups=...)` and post-hoc `res.group(...)` are mathematically identical. For Francisco (2016) DFT-IQA, upfront grouping computes fragment-level scaling factors $\lambda_F = E_{xc,\text{semi}}^F / X_{FF}$ (fast and strictly additive to $E_{\text{DFT}}$), whereas post-hoc `res.group(...)` sums the atomic-scaled $\lambda_A X_{AB}$ terms. Choose upfront grouping for speed on large complexes, or post-hoc `res.group(...)` when you specifically want summed atomic-scaled DFT-IQA fragments.
+
+### Complete Critical-Point Topology (`part.critical_points()`)
+
+For any gradient-field partition (`"aim"`, `"elf"`, `"tau"`, `"neg_lap_rho"`, etc.), call `part.critical_points(use_degree_audit=True)` to discover all critical points — attractors `(3,-3)`, bond critical points `(3,-1)` with traced bond-path attractor endpoints, ring critical points `(3,+1)`, and cage critical points `(3,+3)` — together with a Poincaré–Hopf topological audit (`n_attr - n_bond + n_ring - n_cage - 1 == 0`):
+
+```python
+with lr.load("h2o.fchk") as wf, wf.partition("aim") as part:
+    cp_report = part.critical_points()
+    print(cp_report.summary())
+    for bcp in cp_report.by_type("bond"):
+        print(bcp.coords_bohr, bcp.field_value, bcp.laplacian, bcp.ellipticity, bcp.bond_attractors)
+```
+
+`CriticalPointReport` exposes `.critical_points` (`list[CriticalPointInfo]`), `.n_attractors`, `.n_bonds`, `.n_rings`, `.n_cages`, `.poincare_hopf_residual`, `.poincare_hopf_satisfied`, `.by_type(cp_type)`, `.summary()`, and `.to_dict()`.
 
 ### Localization, Delocalization, & Covariance Analysis (Any Partition)
 Localization indices $\lambda(A)$, delocalization indices $\delta(A,B)$, population variances $\sigma^2(\Omega_A) = N_A - \lambda(A)$, relative fluctuations $\lambda_F(\Omega_A) = \sigma^2(\Omega_A)/N_A$, and covariances $\mathrm{Cov}(\Omega_A, \Omega_B) = -\tfrac{1}{2}\delta(A,B)$ ($A \ne B$) are computed identically for **any** partition (`"aim"`, `"elf"`, `"aim+elf"`, `"tau"`, `"neg_lap_rho"`, boolean domains, and grouped fragments):

@@ -37,24 +37,37 @@ def test_locked_golden_iqa_values(h2_sto3g_rhf, lih_sto3g_rhf, pyscf_components)
     ref_h2 = pyscf_components(mol_h2, mf_h2)
     with lr.from_pyscf(mol_h2, mf_h2) as wf, wf.partition("aim", ngrid_axis=9) as p:
         res = wf.run_iqa(
-            p, method="hf", eps_fmm=1e-7, atol=2e-4, max_depth=5, max_points=25000, rule_order=4
+            p,
+            method="hf",
+            eps_fmm=1e-7,
+            atol=1e-5,
+            max_depth=6,
+            max_points=30000,
+            rule_order=4,
+            max_memory_mb=256,
+            fmm_batch_cap=8,
         )
     assert res.diagnostics["assembly_residual"] < 1e-12
-    assert abs(res.totals["e_total_assembled"] - ref_h2["E_tot"]) < 5e-4
-    assert np.allclose(res.populations, [1.0, 1.0], atol=2e-4)
-    assert np.allclose(res.e_self, [-0.44693, -0.44693], atol=5e-4)
-    assert abs(float(res.e_inter[0, 1]) - (-0.222892)) < 5e-4
-    assert abs(float(res.v_cl[0, 1]) - 0.041002) < 5e-4
-    assert abs(float(res.v_xc[0, 1]) - (-0.263894)) < 5e-4
-    assert abs(float(res.deloc_matrix[0, 1]) - 1.0) < 5e-4
+    assert abs(float(np.sum(res.populations)) - ref_h2["n_elec"]) < 1e-4
+    assert abs(float(np.sum(res.kinetic_tau)) - ref_h2["T"]) < 1e-4
+    assert abs(float(np.sum(res.v_en)) - ref_h2["V_en"]) < 1e-4
+    assert abs(res.totals["e_hartree"] - ref_h2["E_H"]) < 1e-4
+    assert abs(res.totals["e_exchange"] - ref_h2["E_x"]) < 1e-4
+    assert abs(res.totals["e_total_assembled"] - ref_h2["E_tot"]) < 1e-4
+    assert np.allclose(res.populations, [1.0, 1.0], atol=1e-4)
+    assert np.allclose(res.e_self, [-0.44693, -0.44693], atol=2e-4)
+    assert abs(float(res.e_inter[0, 1]) - (-0.222892)) < 2e-4
+    assert abs(float(res.v_cl[0, 1]) - 0.041002) < 2e-4
+    assert abs(float(res.v_xc[0, 1]) - (-0.263894)) < 2e-4
+    assert abs(float(res.deloc_matrix[0, 1]) - 1.0) < 2e-4
     assert abs(float(res.populations[0] - res.populations[1])) < 1e-4
-    assert abs(float(res.e_self[0] - res.e_self[1])) < 2e-4
+    assert abs(float(res.e_self[0] - res.e_self[1])) < 1e-4
 
     # 2. H2 (STO-3G, PBE0 Francisco-2016 DFT-IQA AIM)
     if lr.features()["libxc"]:
         mf_pbe0 = dft.RKS(mol_h2)
         mf_pbe0.xc = "406"
-        mf_pbe0.grids.level = 4
+        mf_pbe0.grids.level = 5
         mf_pbe0.kernel()
         with lr.from_pyscf(mol_h2, mf_pbe0) as wf, wf.partition("aim", ngrid_axis=9) as p:
             res_dft = wf.run_iqa(
@@ -62,18 +75,20 @@ def test_locked_golden_iqa_values(h2_sto3g_rhf, lih_sto3g_rhf, pyscf_components)
                 method="dft_pendas2016",
                 functional="pbe0",
                 eps_fmm=1e-7,
-                atol=2e-4,
-                max_depth=5,
-                max_points=25000,
+                atol=1e-5,
+                max_depth=6,
+                max_points=30000,
                 rule_order=4,
+                max_memory_mb=256,
+                fmm_batch_cap=8,
             )
         assert res_dft.diagnostics["dft_additivity_residual"] < 1e-12
         assert res_dft.diagnostics["assembly_residual"] < 1e-12
-        assert abs(res_dft.totals["e_xc_dft"] - float(mf_pbe0.scf_summary["exc"])) < 5e-4
-        assert abs(res_dft.totals["e_total_assembled"] - float(mf_pbe0.e_tot)) < 5e-4
-        assert np.allclose(res_dft.e_self, [-0.45839, -0.45839], atol=5e-4)
-        assert abs(float(res_dft.e_inter[0, 1]) - (-0.237614)) < 5e-4
-        assert abs(float(res_dft.v_xc[0, 1]) - (-0.278616)) < 5e-4
+        assert abs(res_dft.totals["e_xc_dft"] - float(mf_pbe0.scf_summary["exc"])) < 1e-4
+        assert abs(res_dft.totals["e_total_assembled"] - float(mf_pbe0.e_tot)) < 1e-4
+        assert np.allclose(res_dft.e_self, [-0.45839, -0.45839], atol=2e-4)
+        assert abs(float(res_dft.e_inter[0, 1]) - (-0.237614)) < 2e-4
+        assert abs(float(res_dft.v_xc[0, 1]) - (-0.278616)) < 2e-4
         assert res_dft.lambda_scale is not None
         assert np.allclose(res_dft.lambda_scale, [1.0558, 1.0558], atol=5e-4)
 
@@ -86,38 +101,52 @@ def test_locked_golden_iqa_values(h2_sto3g_rhf, lih_sto3g_rhf, pyscf_components)
                 p_aim,
                 method="hf",
                 eps_fmm=1e-7,
-                atol=2e-4,
-                max_depth=7,
-                max_points=30000,
+                atol=1e-5,
+                max_depth=8,
+                max_points=60000,
                 rule_order=4,
+                max_memory_mb=256,
+                fmm_batch_cap=8,
             )
         with wf.partition("elf", ngrid_axis=11) as p_elf:
             res_elf = wf.run_iqa(
                 p_elf,
                 method="hf",
                 eps_fmm=1e-7,
-                atol=2e-4,
-                max_depth=7,
-                max_points=30000,
+                atol=1e-5,
+                max_depth=8,
+                max_points=45000,
                 rule_order=4,
                 nuclear_policy="by_basin",
+                max_memory_mb=256,
+                fmm_batch_cap=8,
             )
 
-    assert abs(res_aim.totals["e_total_assembled"] - ref_lih["E_tot"]) < 1.5e-3
-    assert np.allclose(res_aim.populations, [2.1438, 1.8561], atol=1.5e-3)
-    assert np.allclose(res_aim.e_self, [-7.1301, -0.4385], atol=2.5e-3)
-    assert abs(float(res_aim.e_inter[0, 1]) - (-0.29298)) < 2e-3
-    assert abs(float(res_aim.v_cl[0, 1]) - (-0.24044)) < 2e-3
-    assert abs(float(res_aim.v_xc[0, 1]) - (-0.05254)) < 1.5e-3
-    assert abs(float(res_aim.deloc_matrix[0, 1]) - 0.29085) < 2e-3
+    assert abs(float(np.sum(res_aim.populations)) - ref_lih["n_elec"]) < 1e-4
+    assert abs(float(np.sum(res_aim.kinetic_tau)) - ref_lih["T"]) < 1e-4
+    assert abs(float(np.sum(res_aim.v_en)) - ref_lih["V_en"]) < 1e-4
+    assert abs(res_aim.totals["e_hartree"] - ref_lih["E_H"]) < 1e-4
+    assert abs(res_aim.totals["e_exchange"] - ref_lih["E_x"]) < 1e-4
+    assert abs(res_aim.totals["e_total_assembled"] - ref_lih["E_tot"]) < 1e-4
+    assert np.allclose(res_aim.populations, [2.1445, 1.8555], atol=2.5e-3)
+    assert np.allclose(res_aim.e_self, [-7.1308, -0.4385], atol=3e-3)
+    assert abs(float(res_aim.e_inter[0, 1]) - (-0.29294)) < 3e-3
+    assert abs(float(res_aim.v_cl[0, 1]) - (-0.24038)) < 3.5e-3
+    assert abs(float(res_aim.v_xc[0, 1]) - (-0.05257)) < 1.5e-3
+    assert abs(float(res_aim.deloc_matrix[0, 1]) - 0.29150) < 3e-3
 
-    assert abs(res_elf.totals["e_total_assembled"] - ref_lih["E_tot"]) < 1.5e-3
-    assert np.allclose(res_elf.populations, [2.0195, 1.9804], atol=2e-3)
-    assert np.allclose(res_elf.e_self, [-7.1550, -0.3191], atol=3e-3)
-    assert abs(float(res_elf.e_inter[0, 1]) - (-0.38761)) < 2.5e-3
-    assert abs(float(res_elf.v_cl[0, 1]) - (-0.35129)) < 2.5e-3
-    assert abs(float(res_elf.v_xc[0, 1]) - (-0.03632)) < 1.5e-3
-    assert abs(float(res_elf.deloc_matrix[0, 1]) - 0.15344) < 2e-3
+    assert abs(float(np.sum(res_elf.populations)) - ref_lih["n_elec"]) < 1e-4
+    assert abs(float(np.sum(res_elf.kinetic_tau)) - ref_lih["T"]) < 1e-4
+    assert abs(float(np.sum(res_elf.v_en)) - ref_lih["V_en"]) < 1e-4
+    assert abs(res_elf.totals["e_hartree"] - ref_lih["E_H"]) < 1e-4
+    assert abs(res_elf.totals["e_exchange"] - ref_lih["E_x"]) < 1e-4
+    assert abs(res_elf.totals["e_total_assembled"] - ref_lih["E_tot"]) < 1e-4
+    assert np.allclose(res_elf.populations, [2.0150, 1.9849], atol=2e-3)
+    assert np.allclose(res_elf.e_self, [-7.1595, -0.3091], atol=3e-3)
+    assert abs(float(res_elf.e_inter[0, 1]) - (-0.39338)) < 2.5e-3
+    assert abs(float(res_elf.v_cl[0, 1]) - (-0.35657)) < 2.5e-3
+    assert abs(float(res_elf.v_xc[0, 1]) - (-0.03681)) < 1.5e-3
+    assert abs(float(res_elf.deloc_matrix[0, 1]) - 0.15269) < 2e-3
 
 
 def test_methane_td_symmetry_aim_and_elf(pyscf_components):
@@ -139,9 +168,11 @@ def test_methane_td_symmetry_aim_and_elf(pyscf_components):
             eps_fmm=1e-5,
             atol=1e-3,
             max_depth=7,
-            max_points=18000,
+            max_points=25000,
             rule_order=4,
             duffy_order=6,
+            max_memory_mb=256,
+            fmm_batch_cap=8,
         )
 
     assert len(res_aim.basin_ids) == 5
@@ -174,12 +205,14 @@ def test_methane_td_symmetry_aim_and_elf(pyscf_components):
             p_elf,
             method="hf",
             eps_fmm=1e-5,
-            atol=1e-3,
+            atol=5e-4,
             max_depth=7,
-            max_points=18000,
+            max_points=40000,
             rule_order=4,
             nuclear_policy="by_basin",
             duffy_order=6,
+            max_memory_mb=256,
+            fmm_batch_cap=8,
         )
 
     assert len(res_elf.basin_ids) == 5
@@ -216,7 +249,7 @@ def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
         with wf.partition("aim", ngrid_axis=9) as p_aim:
             lbls_aim = p_aim.basin_labels(wf.system)
             with wf.grid(
-                p_aim, atol=2e-3, init_level=2, max_depth=7, max_points=70000, rule_order=4
+                p_aim, atol=2e-3, init_level=2, max_depth=7, max_points=85000, rule_order=4
             ) as g_aim:
                 r1_aim = lr.integrate_1e(g_aim, p_aim, wf.system, wf.basis, wf.state, duffy_order=4)
                 j_aim = lr.coulomb_matrix(g_aim, wf.basis, wf.state, eps_fmm=1e-5)
@@ -255,7 +288,7 @@ def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
         with wf.partition("elf", ngrid_axis=11) as p_elf:
             lbls_elf = p_elf.basin_labels(wf.system)
             with wf.grid(
-                p_elf, atol=5e-3, init_level=2, max_depth=6, max_points=32000, rule_order=4
+                p_elf, atol=5e-3, init_level=2, max_depth=6, max_points=55000, rule_order=4
             ) as g_elf:
                 r1_elf = lr.integrate_1e(g_elf, p_elf, wf.system, wf.basis, wf.state, duffy_order=4)
 

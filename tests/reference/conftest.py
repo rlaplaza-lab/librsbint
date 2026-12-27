@@ -46,7 +46,7 @@ def _pyscf_components(mol: Any, mf: Any) -> dict[str, float]:
         j_ao, k_ao = mf.get_jk(mol, dm)
         eh = float(0.5 * np.einsum("ij,ij->", dm, j_ao))
         ex = float(-0.25 * np.einsum("ij,ij->", dm, k_ao))
-    return {
+    out = {
         "n_elec": float(sum(mol.nelec)),
         "T": float(np.einsum("ij,ij->", d_tot, mol.intor("int1e_kin"))),
         "V_en": float(np.einsum("ij,ij->", d_tot, mol.intor("int1e_nuc"))),
@@ -55,6 +55,9 @@ def _pyscf_components(mol: Any, mf: Any) -> dict[str, float]:
         "V_nn": float(mol.energy_nuc()),
         "E_tot": float(mf.e_tot),
     }
+    if hasattr(mf, "scf_summary") and "exc" in mf.scf_summary:
+        out["E_xc"] = float(mf.scf_summary["exc"])
+    return out
 
 
 @pytest.fixture(scope="session")
@@ -85,6 +88,11 @@ def h2_sto3g_rhf() -> tuple[Any, Any]:
 
 
 @pytest.fixture(scope="session")
+def h2_631g_rhf() -> tuple[Any, Any]:
+    return _rhf("H 0 0 -0.7; H 0 0 0.7", basis="6-31g")
+
+
+@pytest.fixture(scope="session")
 def lih_sto3g_rhf() -> tuple[Any, Any]:
     return _rhf("Li 0 0 0; H 0 0 3.0")
 
@@ -101,9 +109,9 @@ def h2o_631g_rhf() -> tuple[Any, Any]:
 
 @pytest.fixture(scope="session")
 def h2o_pbe0_rks() -> tuple[Any, Any]:
-    return _rks("O 0 0 0; H 0 1.43 1.11; H 0 -1.43 1.11", xc="pbe0", grid_level=3)
+    return _rks("O 0 0 0; H 0 1.43 1.11; H 0 -1.43 1.11", xc="pbe0", grid_level=5)
 
 
 @pytest.fixture(scope="session")
 def lih_pbe0_rks() -> tuple[Any, Any]:
-    return _rks("Li 0 0 0; H 0 0 3.0", xc="406", grid_level=4)
+    return _rks("Li 0 0 0; H 0 0 3.0", xc="406", grid_level=5)

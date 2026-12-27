@@ -3,6 +3,7 @@ module librsbint_coulomb_direct
   use librsbint_errors,    only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
   use librsbint_utils,     only: build_point_slot_map
   use librsbint_adaptive,  only: quadrature_t
+  use librsbint_cell,      only: CELL_KIND_BETA_SPHERE
   use librsbint_nearfield, only: nearfield_kernel_t, nearfield_kernel_init, &
                                  cells_are_near, eval_nearfield_pair
   use librsbint_omp_utils, only: omp_max_threads_safe, omp_thread_num_safe
@@ -100,7 +101,9 @@ contains
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       do jc = ic, nc
         if (.not. cell_active(jc)) cycle
-        if (cells_are_near(quad%cells(ic), quad%cells(jc))) then
+        if (cells_are_near(quad%cells(ic), quad%cells(jc)) .or. &
+            quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .or. &
+            quad%cells(jc)%cell_kind == CELL_KIND_BETA_SPHERE) then
           call eval_nearfield_pair(kern_ptr, quad, ic, jc, f_vals, g_vals, slot_of_pt, j_tl(:, :, tid))
         else
           q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64

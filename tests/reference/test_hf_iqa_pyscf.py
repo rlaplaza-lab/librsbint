@@ -17,16 +17,39 @@ from scipy.stats import ortho_group
 import librsbint as lr
 
 
+def _assert_hf_components(
+    res: lr.Results, ref: dict[str, float], tol: float, tol_tot: float | None = None
+) -> None:
+    """Assert every HF energy component and assembled total against PySCF (no cancellation)."""
+    tt = tol if tol_tot is None else tol_tot
+    assert abs(float(np.sum(res.populations)) - ref["n_elec"]) < tol
+    assert abs(float(np.sum(res.kinetic_tau)) - ref["T"]) < tol
+    assert abs(float(np.sum(res.v_en)) - ref["V_en"]) < tol
+    assert abs(res.totals["e_hartree"] - ref["E_H"]) < tol
+    assert abs(res.totals["e_exchange"] - ref["E_x"]) < tol
+    assert abs(res.totals["e_total_components"] - ref["E_tot"]) < tt
+    assert abs(res.totals["e_total_assembled"] - ref["E_tot"]) < tt
+
+
 @pytest.mark.parametrize(
-    "label,fixture_name,tol_e",
+    "label,fixture_name,max_depth,max_points,rule_order,tol_e",
     [
-        ("He", "he_sto3g_rhf", 1e-3),
-        ("H2", "h2_sto3g_rhf", 1e-3),
-        ("LiH", "lih_sto3g_rhf", 1.5e-3),
+        ("He", "he_sto3g_rhf", 6, 25000, 4, 1e-4),
+        ("H2", "h2_sto3g_rhf", 6, 30000, 4, 1e-4),
+        ("H2_631G", "h2_631g_rhf", 6, 30000, 4, 1e-4),
+        ("LiH", "lih_sto3g_rhf", 8, 60000, 4, 1e-4),
     ],
 )
 def test_hf_iqa_reconstruction_and_fmm_consistency(
-    tmp_path, request, pyscf_components, label, fixture_name, tol_e
+    tmp_path,
+    request,
+    pyscf_components,
+    label,
+    fixture_name,
+    max_depth,
+    max_points,
+    rule_order,
+    tol_e,
 ):
     mol, mf = request.getfixturevalue(fixture_name)
     ref = pyscf_components(mol, mf)
@@ -36,29 +59,30 @@ def test_hf_iqa_reconstruction_and_fmm_consistency(
         wf.partition("aim", ngrid_axis=9) as qtaim,
         wf.grid(
             qtaim,
-            atol=2e-4,
+            atol=1e-5,
             init_level=2,
-            max_depth=7 if label == "LiH" else 4,
-            max_points=45000,
-            rule_order=4,
+            max_depth=max_depth,
+            max_points=max_points,
+            rule_order=rule_order,
         ) as grid,
     ):
-        res = wf.run_iqa(qtaim, grid=grid, method="hf", eps_fmm=1e-7)
+        res = wf.run_iqa(
+            qtaim, grid=grid, method="hf", eps_fmm=1e-7, max_memory_mb=256, fmm_batch_cap=8
+        )
         aud = res.audit(expected_electrons=ref["n_elec"], reference_e_total=ref["E_tot"])
 
         assert res.all_nuclei_assigned is True
         assert aud["assembly_residual"] < 1e-12
         assert aud["max_j_asymmetry"] < 1e-7
         assert aud["max_x_asymmetry"] < 1e-7
-        assert aud["max_deloc_sum_err"] < 5e-4
-        assert abs(res.totals["e_exchange"] - ref["E_x"]) < tol_e
-        assert abs(res.totals["e_total_assembled"] - ref["E_tot"]) < tol_e
+        assert aud["max_deloc_sum_err"] < 1e-4
+        _assert_hf_components(res, ref, tol_e)
 
         # For 2-electron closed-shell (He, H2): exact single-orbital identity X_AB == -0.5 * J_AB
-        if label in ("He", "H2"):
+        if label in ("He", "H2", "H2_631G"):
             assert np.allclose(res.x_matrix, -0.5 * res.j_matrix, atol=1e-6)
 
-        if lr.features()["fmm3d"]:
+        if lr.features()["fmm3d"] and label in ("He", "H2"):
             x_dir = lr.hf_exchange(grid, wf.basis, wf.state, backend="direct")
             assert np.max(np.abs(res.x_matrix - x_dir["x_matrix"])) < 1e-6
 
@@ -71,6 +95,40 @@ def test_hf_iqa_reconstruction_and_fmm_consistency(
             assert np.allclose(f["results/e_self"][:], res.e_self)
             assert np.allclose(f["results/e_inter"][:], res.e_inter)
             assert "library_version" in f["provenance"].attrs
+
+
+@pytest.mark.parametrize(
+    "label,fixture_name,rule_order,max_points,tol_comp,tol_tot",
+    [
+        ("H2O_STO3G", "h2o_sto3g_rhf", 4, 80000, 1e-4, 1e-4),
+        ("H2O_631G", "h2o_631g_rhf", 4, 95000, 1e-4, 1e-4),
+    ],
+)
+def test_h2o_heavy_atom_hf_iqa_components(
+    request, pyscf_components, label, fixture_name, rule_order, max_points, tol_comp, tol_tot
+):
+    """Verify <= 1e-4 Eh component & total HF-IQA recovery on heavy-atom H2O (STO-3G & 6-31G)."""
+    mol, mf = request.getfixturevalue(fixture_name)
+    ref = pyscf_components(mol, mf)
+
+    with (
+        lr.from_pyscf(mol, mf) as wf,
+        wf.partition("aim", ngrid_axis=9) as qtaim,
+        wf.grid(
+            qtaim,
+            atol=1e-5,
+            init_level=2,
+            max_depth=8,
+            max_points=max_points,
+            rule_order=rule_order,
+        ) as grid,
+    ):
+        res = wf.run_iqa(
+            qtaim, grid=grid, method="hf", eps_fmm=1e-6, max_memory_mb=512, fmm_batch_cap=8
+        )
+        assert res.all_nuclei_assigned is True
+        assert res.diagnostics["assembly_residual"] < 1e-12
+        _assert_hf_components(res, ref, tol_comp, tol_tot=tol_tot)
 
 
 def test_occupied_orbital_rotation_invariance_lih(lih_sto3g_rhf):

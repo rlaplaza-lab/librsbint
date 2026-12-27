@@ -8,10 +8,11 @@ module librsbint_one_electron
   use librsbint_orbitals,    only: electronic_state_t
   use librsbint_density,     only: eval_density_batch, kinetic_lap_from_tau
   use librsbint_field_api,   only: field_t, field_eval_batch
-  use librsbint_cell,        only: CELL_STATE_INTERIOR
+  use librsbint_cell,        only: CELL_STATE_INTERIOR, CELL_KIND_CUBE, CELL_KIND_BETA_SPHERE
   use librsbint_partition,   only: partition_t
   use librsbint_classifier,  only: classify_points_cell_batch
   use librsbint_gauss_rules, only: gauss_legendre_01, box_duffy_point_rule
+  use librsbint_tail_frusta, only: build_exterior_frusta_rule
   use librsbint_adaptive,    only: quadrature_t
   use librsbint_omp_utils,   only: omp_max_threads_safe, omp_thread_num_safe
   use librsbint_mpi_context, only: mpi_context_t, mpi_allreduce_sum_1d_dp, &
@@ -72,44 +73,10 @@ contains
     real(dp),                 intent(in)  :: root_min(3), root_side
     real(dp),                 intent(out) :: tail_electrons
 
-    integer(i32), parameter :: NR = 12_i32, NTH = 8_i32, NPH = 12_i32
-    real(dp) :: xr(NR), wr(NR), xt(NTH), wt(NTH), xp(NPH), wp(NPH)
-    real(dp) :: ctr(3), r_in, r_out, r, costh, sinth, phi, w_sph, pt(3)
     real(dp), allocatable :: pts(:,:), wts(:), ra(:), rb(:)
-    integer(i32) :: ir, it, ip, n_out, max_n
+    integer(i32) :: n_out
 
-    ctr   = root_min + 0.5_dp * root_side
-    r_in  = 0.5_dp * root_side
-    r_out = r_in + min(15.0_dp, 5.0_dp / sqrt(max(basis%alpha_min, 1.0e-3_dp)))
-
-    call gauss_legendre_01(NR,  xr, wr)
-    call gauss_legendre_01(NTH, xt, wt)
-    call gauss_legendre_01(NPH, xp, wp)
-
-    max_n = NR * NTH * NPH
-    allocate(pts(3, max_n), wts(max_n))
-    n_out = 0_i32
-
-    do ir = 1_i32, NR
-      r = r_in + xr(ir) * (r_out - r_in)
-      do it = 1_i32, NTH
-        costh = -1.0_dp + 2.0_dp * xt(it)
-        sinth = sqrt(max(0.0_dp, 1.0_dp - costh * costh))
-        do ip = 1_i32, NPH
-          phi = TWO_PI * xp(ip)
-          pt(1) = ctr(1) + r * sinth * cos(phi)
-          pt(2) = ctr(2) + r * sinth * sin(phi)
-          pt(3) = ctr(3) + r * costh
-          if (any(pt < root_min) .or. any(pt > root_min + root_side)) then
-            w_sph = (r_out - r_in) * wr(ir) * (r * r) * (2.0_dp * wt(it)) * (TWO_PI * wp(ip))
-            n_out = n_out + 1_i32
-            pts(:, n_out) = pt
-            wts(n_out)    = w_sph
-          end if
-        end do
-      end do
-    end do
-
+    call build_exterior_frusta_rule(root_min, root_side, 10_i32, 5_i32, n_out, pts, wts)
     tail_electrons = 0.0_dp
     if (n_out > 0_i32) then
       allocate(ra(n_out), rb(n_out))
@@ -239,6 +206,8 @@ contains
     real(dp), allocatable :: dpts(:,:), dwts(:), dra(:), drb(:), dconfs(:)
     integer(i64), allocatable :: lookup_ids(:), dbids(:)
     integer(i32), allocatable :: lookup_map(:), slot_c(:), dsts(:)
+    logical,      allocatable :: nuc_has_beta(:)
+    real(dp) :: b_ctr(3)
     logical :: near_nuc, any_err, use_groups
     type(error_t) :: local_err, first_err, sync_err
 
@@ -292,9 +261,17 @@ contains
     end if
 
     max_npts_c = 1_i32
+    allocate(nuc_has_beta(max(1_i32, natom)))
+    nuc_has_beta = .false.
     do ic = 1_i32, quad%ncells
       npts_c = int(quad%cell_offsets(ic + 1_i32) - quad%cell_offsets(ic), i32)
       if (npts_c > max_npts_c) max_npts_c = npts_c
+      if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE) then
+        b_ctr = 0.5_dp * (quad%cells(ic)%xmin + quad%cells(ic)%xmax)
+        do k = 1_i32, natom
+          if (sum((b_ctr - nuc_coords(:, k))**2) < 1.0e-6_dp) nuc_has_beta(k) = .true.
+        end do
+      end if
     end do
 
     nt = omp_max_threads_safe()
@@ -306,7 +283,7 @@ contains
     call first_err%clear()
 
     !$omp parallel default(none) &
-    !$omp shared(quad, part, basis, state, natom, nuc_charges, nuc_coords, nb, nb_raw, dord, &
+    !$omp shared(quad, part, basis, state, natom, nuc_charges, nuc_coords, nuc_has_beta, nb, nb_raw, dord, &
     !$omp        lookup_ids, lookup_map, rank, nprocs, max_npts_c, &
     !$omp        pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, ven_tl, unass_tl, any_err, first_err) &
     !$omp private(tid, ic, q0, q1, idx_g, npts_c, ra, rb, ta, tb, la, lb, slot_c, q_loc, &
@@ -359,7 +336,9 @@ contains
       r_cut = DUFFY_HALO_FRAC * quad%cells(ic)%side
       do k = 1_i32, natom
         if (nuc_charges(k) <= 0.0_dp) cycle
-        near_nuc = all(nuc_coords(:, k) >= quad%cells(ic)%xmin - r_cut) .and. &
+        near_nuc = (.not. nuc_has_beta(k)) .and. &
+                   (quad%cells(ic)%cell_kind == CELL_KIND_CUBE) .and. &
+                   all(nuc_coords(:, k) >= quad%cells(ic)%xmin - r_cut) .and. &
                    all(nuc_coords(:, k) <= quad%cells(ic)%xmax + r_cut)
 
         if (near_nuc) then
@@ -428,7 +407,7 @@ contains
       res%v_en                 = res%v_en                 + ven_tl(:, :, tid)
       res%unassigned_electrons = res%unassigned_electrons + unass_tl(tid)
     end do
-    deallocate(pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, ven_tl, unass_tl, lookup_ids, lookup_map)
+    deallocate(pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, ven_tl, unass_tl, lookup_ids, lookup_map, nuc_has_beta)
 
     if (any_err) then
       err = first_err
