@@ -17,34 +17,31 @@ module librsbint_isdf
 
 contains
 
-  ! Deterministic SplitMix64 -> Box-Muller standard normal generator for reproducible randomized QRCP
+  ! Deterministic overflow-free xorshift64 -> Box-Muller standard normal generator for randomized QRCP
   subroutine fill_random_gaussian(nrow, ncol, seed_in, mat)
     integer(i32), intent(in)  :: nrow, ncol
     integer(i64), intent(in)  :: seed_in
     real(dp),     intent(out) :: mat(nrow, ncol)
-    integer(i64) :: s, z
+    integer(i64) :: s
     integer(i32) :: i, j
     real(dp) :: u1, u2, r, theta
     real(dp), parameter :: TWO_PI = 6.28318530717958647692_dp
     real(dp), parameter :: INV_2P53 = 1.0_dp / 9007199254740992.0_dp
 
     s = seed_in
+    if (s == 0_i64) s = 88172645463325252_i64
     do j = 1_i32, ncol
       i = 1_i32
       do while (i <= nrow)
-        s = s + int(z'9E3779B97F4A7C15', i64)
-        z = s
-        z = ieor(z, ishft(z, -30)) * int(z'BF58476D1CE4E5B9', i64)
-        z = ieor(z, ishft(z, -27)) * int(z'94D049BB133111EB', i64)
-        z = ieor(z, ishft(z, -31))
-        u1 = max(1.0e-12_dp, real(ishft(z, -11), dp) * INV_2P53)
+        s = ieor(s, ishft(s, 13))
+        s = ieor(s, ishft(s, -7))
+        s = ieor(s, ishft(s, 17))
+        u1 = max(1.0e-12_dp, real(ishft(s, -11), dp) * INV_2P53)
 
-        s = s + int(z'9E3779B97F4A7C15', i64)
-        z = s
-        z = ieor(z, ishft(z, -30)) * int(z'BF58476D1CE4E5B9', i64)
-        z = ieor(z, ishft(z, -27)) * int(z'94D049BB133111EB', i64)
-        z = ieor(z, ishft(z, -31))
-        u2 = real(ishft(z, -11), dp) * INV_2P53
+        s = ieor(s, ishft(s, 13))
+        s = ieor(s, ishft(s, -7))
+        s = ieor(s, ishft(s, 17))
+        u2 = real(ishft(s, -11), dp) * INV_2P53
 
         r     = sqrt(-2.0_dp * log(u1))
         theta = TWO_PI * u2
@@ -322,9 +319,14 @@ contains
                mo_sub, int(r_out), mo_sub, int(r_out), 0.0_dp, p_mat, int(r_out))
     t_mat = p_mat * p_mat
 
-    call contract_isdf_coulomb(quad, r_out, zeta, t_mat, -spin_fac, basin_ids, nb, x_matrix, err, &
-                               backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                               graph_in=graph_in, slot_of_pt_in=slot_of_pt_in)
+    if (present(kern_in) .and. present(graph_in) .and. present(slot_of_pt_in)) then
+      call contract_isdf_coulomb(quad, r_out, zeta, t_mat, -spin_fac, basin_ids, nb, x_matrix, err, &
+                                 backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
+                                 graph_in=graph_in, slot_of_pt_in=slot_of_pt_in)
+    else
+      call contract_isdf_coulomb(quad, r_out, zeta, t_mat, -spin_fac, basin_ids, nb, x_matrix, err, &
+                                 backend=backend, eps_fmm=eps_fmm)
+    end if
     deallocate(idx, zeta, mo_sub, p_mat, t_mat)
   end subroutine compute_hf_exchange_isdf
 
@@ -379,9 +381,14 @@ contains
                phi_pair, int(n2), tmp, int(n2), 0.0_dp, t_mat, int(r_out))
     deallocate(phi_pair, d2_mat, tmp)
 
-    call contract_isdf_coulomb(quad, r_out, zeta, t_mat, 1.0_dp, basin_ids, nb, w_mat, err, &
-                               backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                               graph_in=graph_in, slot_of_pt_in=slot_of_pt_in)
+    if (present(kern_in) .and. present(graph_in) .and. present(slot_of_pt_in)) then
+      call contract_isdf_coulomb(quad, r_out, zeta, t_mat, 1.0_dp, basin_ids, nb, w_mat, err, &
+                                 backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
+                                 graph_in=graph_in, slot_of_pt_in=slot_of_pt_in)
+    else
+      call contract_isdf_coulomb(quad, r_out, zeta, t_mat, 1.0_dp, basin_ids, nb, w_mat, err, &
+                                 backend=backend, eps_fmm=eps_fmm)
+    end if
     deallocate(idx, zeta, t_mat)
   end subroutine compute_rdm2_isdf
 

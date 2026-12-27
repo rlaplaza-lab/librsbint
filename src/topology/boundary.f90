@@ -118,7 +118,14 @@ contains
     ctr = cell_center(cell)
     half_diag = 0.5_dp * sqrt(3.0_dp) * cell%side
 
-    call mark_cell_nuclei(cell, nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
+    if (present(nuc_coords) .and. present(nuc_h_targets)) then
+      call mark_cell_nuclei(cell, nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
+    else if (present(nuc_coords)) then
+      call mark_cell_nuclei(cell, nuc_coords=nuc_coords)
+    else
+      cell%has_nucleus  = .false.
+      cell%nuc_h_target = 0.0_dp
+    end if
 
     ! 1. Exact 1-Lipschitz certification for all valid analytic implicit domains
     if (part%kind == PART_KIND_IMPLICIT) then
@@ -149,7 +156,11 @@ contains
       end do
     end do
 
-    call classify_points_cell_batch(part, st_pts, st_bids, st_confs, st_sts, err, lut=lut)
+    if (present(lut)) then
+      call classify_points_cell_batch(part, st_pts, st_bids, st_confs, st_sts, err, lut=lut)
+    else
+      call classify_points_cell_batch(part, st_pts, st_bids, st_confs, st_sts, err)
+    end if
     if (.not. err%is_ok()) return
 
     call finalize_cell_from_stencil(part, cell, st_bids, st_sts)

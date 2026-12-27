@@ -13,9 +13,9 @@ function(librsbint_apply_compiler_options target_name)
       $<$<COMPILE_LANGUAGE:Fortran>:-cpp -std=f2018 -Wall -Wextra -Wno-unused-dummy-argument -fimplicit-none>
     )
     if(LIBRSBINT_WARNINGS_AS_ERRORS)
-      # GCC 13+ emits false-positive -Wmaybe-uninitialized on Fortran allocatable descriptors at -O3
+      # GCC 13-15 emit false-positive -W(maybe-)uninitialized on Fortran allocatable descriptors at -O3
       target_compile_options(${target_name} PRIVATE
-        $<$<COMPILE_LANGUAGE:Fortran>:-Werror -Wno-error=maybe-uninitialized>
+        $<$<COMPILE_LANGUAGE:Fortran>:-Werror -Wno-error=maybe-uninitialized -Wno-error=uninitialized>
       )
     endif()
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")

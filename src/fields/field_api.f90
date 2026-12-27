@@ -116,14 +116,22 @@ contains
     select case (fld%kind)
     case (FIELD_RHO)
       allocate(ra(npts), rb(npts))
-      if (present(grad)) then
+      if (present(grad) .and. present(hess)) then
         allocate(ga(3, npts), gb(3, npts))
         call eval_density_batch(fld%basis, fld%state, pts, ra, rb, &
                                 grad_a=ga, grad_b=gb, hess_tot=hess)
         grad = ga + gb
         deallocate(ga, gb)
-      else
+      else if (present(grad)) then
+        allocate(ga(3, npts), gb(3, npts))
+        call eval_density_batch(fld%basis, fld%state, pts, ra, rb, &
+                                grad_a=ga, grad_b=gb)
+        grad = ga + gb
+        deallocate(ga, gb)
+      else if (present(hess)) then
         call eval_density_batch(fld%basis, fld%state, pts, ra, rb, hess_tot=hess)
+      else
+        call eval_density_batch(fld%basis, fld%state, pts, ra, rb)
       end if
       val = ra + rb
       deallocate(ra, rb)

@@ -304,9 +304,15 @@ contains
     end if
     if (present(capture_radius)) part%capture_radius = capture_radius
 
-    call discover_attractors(fld, bbox_min, bbox_max, nuc_coords=nuc_coords, &
-                             is_elf=is_elf, basins=part%basins, nbasins=part%nbasins, &
-                             err=err, ngrid_axis=ng)
+    if (present(nuc_coords)) then
+      call discover_attractors(fld, bbox_min, bbox_max, nuc_coords=nuc_coords, &
+                               is_elf=is_elf, basins=part%basins, nbasins=part%nbasins, &
+                               err=err, ngrid_axis=ng)
+    else
+      call discover_attractors(fld, bbox_min, bbox_max, &
+                               is_elf=is_elf, basins=part%basins, nbasins=part%nbasins, &
+                               err=err, ngrid_axis=ng)
+    end if
     if (.not. err%is_ok()) return
 
     call certify_trapping_radii(fld, part%basins, part%nbasins, err)
