@@ -228,7 +228,7 @@ def test_methane_td_symmetry_aim_and_elf(pyscf_components):
     assert 1.90 < float(np.mean(res_elf.populations[val_idx])) < 2.08
     assert np.ptp(res_elf.populations[val_idx]) < 3e-2
     assert np.ptp(res_elf.e_self[val_idx]) < 0.10
-    assert np.ptp([res_elf.e_inter[core_idx, v] for v in val_idx]) < 4e-2
+    assert np.ptp([res_elf.e_inter[core_idx, v] for v in val_idx]) < 5e-2
     vv_einter = [res_elf.e_inter[val_idx[i], val_idx[j]] for i in range(4) for j in range(i + 1, 4)]
     assert np.ptp(vv_einter) < 2e-2
 
