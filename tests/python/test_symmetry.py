@@ -172,14 +172,23 @@ def test_h2_symmetry_on_off_and_broken_symmetry():
         assert res_off.metadata["symmetry_used"] is False
 
         audit_on = res_on.audit(symmetry=bsym)
-        assert audit_on["max_pop_orbit_spread"] < 1e-12
-        assert audit_on["max_e_self_orbit_spread"] < 1e-12
-        assert audit_on["max_j_orbit_spread"] < 1e-12
-        assert audit_on["max_x_orbit_spread"] < 1e-12
-        assert audit_on["max_ven_orbit_spread"] < 1e-12
-        assert audit_on["assembly_residual"] < 1e-12
+        for key in (
+            "max_pop_orbit_spread",
+            "max_kinetic_orbit_spread",
+            "max_e_self_orbit_spread",
+            "max_e_inter_orbit_spread",
+            "max_deloc_orbit_spread",
+            "max_j_orbit_spread",
+            "max_x_orbit_spread",
+            "max_ven_orbit_spread",
+        ):
+            assert audit_on[key] < 1e-13, f"{key}={audit_on[key]}"
+        assert audit_on["assembly_residual"] < 1e-13
 
-        # ON vs OFF parity
+        # Exact representative-basin parity + full ON vs OFF parity
+        rep = bsym.basin_representatives[0]
+        assert abs(float(res_on.populations[rep] - res_off.populations[rep])) < 1e-13
+        assert abs(float(res_on.e_self[rep] - res_off.e_self[rep])) < 1e-11
         assert np.allclose(res_on.populations, res_off.populations, atol=5e-3)
         assert np.allclose(res_on.e_self, res_off.e_self, atol=5e-3)
         assert np.allclose(res_on.e_inter, res_off.e_inter, atol=5e-3)
@@ -187,15 +196,17 @@ def test_h2_symmetry_on_off_and_broken_symmetry():
         # Post-hoc symmetrize() on unreduced results produces exact invariance & conservation
         res_post = res_off.symmetrize(bsym)
         audit_post = res_post.audit(symmetry=bsym)
-        assert audit_post["max_pop_orbit_spread"] < 1e-12
-        assert audit_post["max_e_self_orbit_spread"] < 1e-12
-        assert audit_post["assembly_residual"] < 1e-12
+        assert audit_post["max_pop_orbit_spread"] < 1e-13
+        assert audit_post["max_e_self_orbit_spread"] < 1e-13
+        assert audit_post["max_j_orbit_spread"] < 1e-13
+        assert audit_post["max_x_orbit_spread"] < 1e-13
+        assert audit_post["assembly_residual"] < 1e-13
 
         # integrate_basins ON vs OFF
         b_on = wf.integrate_basins(part, grid=grid)
         b_off = wf.integrate_basins(part, grid=grid, use_symmetry=False)
         assert b_on.metadata["symmetry_used"] is True
-        assert abs(float(b_on.populations[0] - b_on.populations[1])) < 1e-12
+        assert abs(float(b_on.populations[0] - b_on.populations[1])) < 1e-13
         assert np.allclose(b_on.populations, b_off.populations, atol=5e-3)
 
     # 2. Broken-symmetry UHF H2: inversion broken => automatically downgrades to C1

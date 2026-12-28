@@ -163,3 +163,74 @@ def test_occupied_orbital_rotation_invariance_lih(lih_sto3g_rhf):
         x2 = lr.hf_exchange(grid, wf.basis, st_rot, backend="direct")
         assert np.max(np.abs(x1["x_matrix"] - x2["x_matrix"])) < 1e-11
         assert np.max(np.abs(x1["deloc_matrix"] - x2["deloc_matrix"])) < 1e-11
+
+
+def test_default_grid_energy_and_symmetry_accuracy(h2_sto3g_rhf, h2o_sto3g_rhf, pyscf_components):
+    """Default run_iqa() recovers exact PySCF energies within 1e-4 Eh and <1e-13 symmetry."""
+    sym_keys = (
+        "max_pop_orbit_spread",
+        "max_kinetic_orbit_spread",
+        "max_e_self_orbit_spread",
+        "max_e_inter_orbit_spread",
+        "max_deloc_orbit_spread",
+        "max_j_orbit_spread",
+        "max_x_orbit_spread",
+        "max_ven_orbit_spread",
+    )
+    for mol, mf in (h2_sto3g_rhf, h2o_sto3g_rhf):
+        ref = pyscf_components(mol, mf)
+        with lr.from_pyscf(mol, mf) as wf, wf.partition("aim", ngrid_axis=9) as qtaim:
+            bsym = qtaim.symmetry(wf)
+            assert bsym is not None
+            res = wf.run_iqa(qtaim, method="hf", max_memory_mb=512, fmm_batch_cap=8)
+            assert res.metadata["symmetry_used"] is True
+            assert res.all_nuclei_assigned is True
+            aud = res.audit(
+                expected_electrons=ref["n_elec"], reference_e_total=ref["E_tot"], symmetry=bsym
+            )
+            assert aud["assembly_residual"] < 1e-13
+            for key in sym_keys:
+                assert aud[key] < 1e-13, f"{key}={aud[key]}"
+            _assert_hf_components(res, ref, 1e-4)
+
+
+def test_deeper_grid_1e6_eh_accuracy(he_sto3g_rhf, h2_sto3g_rhf, pyscf_components):
+    """Deeper octree + order-5 GL + tail frusta recovers exact PySCF energies within 1e-6 Eh."""
+    for label, (mol, mf) in (("He", he_sto3g_rhf), ("H2", h2_sto3g_rhf)):
+        ref = pyscf_components(mol, mf)
+        with (
+            lr.from_pyscf(mol, mf) as wf,
+            wf.partition("aim", ngrid_axis=9) as qtaim,
+            wf.grid(
+                qtaim,
+                atol=1e-6,
+                rtol=1e-7,
+                init_level=2,
+                max_depth=8,
+                max_points=120000,
+                rule_order=5,
+                use_tail_frusta=True,
+            ) as grid,
+        ):
+            res = wf.run_iqa(
+                qtaim,
+                grid=grid,
+                method="hf",
+                eps_fmm=1e-9,
+                eps_screen=0.0,
+                duffy_order=8,
+                max_memory_mb=512,
+                fmm_batch_cap=8,
+            )
+            assert res.all_nuclei_assigned is True
+            assert res.diagnostics["assembly_residual"] < 1e-13
+            _assert_hf_components(res, ref, 1e-6)
+            if label == "H2":
+                bsym = qtaim.symmetry(wf)
+                assert bsym is not None
+                aud = res.audit(symmetry=bsym)
+                assert aud["max_pop_orbit_spread"] < 1e-13
+                assert aud["max_e_self_orbit_spread"] < 1e-13
+                assert aud["max_j_orbit_spread"] < 1e-13
+                assert aud["max_x_orbit_spread"] < 1e-13
+                assert aud["max_ven_orbit_spread"] < 1e-13

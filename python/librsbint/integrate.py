@@ -34,18 +34,18 @@ GRID_QUALITY_PRESETS: dict[str, dict[str, int | float]] = {
         "rule_order": 3,
     },
     "standard": {
-        "atol": 1e-4,
-        "rtol": 1e-5,
-        "max_depth": 6,
-        "max_points": 120_000,
+        "atol": 1e-5,
+        "rtol": 1e-6,
+        "max_depth": 8,
+        "max_points": 200_000,
         "rule_order": 4,
     },
     "tight": {
-        "atol": 2e-5,
-        "rtol": 1e-6,
-        "max_depth": 8,
-        "max_points": 400_000,
-        "rule_order": 4,
+        "atol": 1e-6,
+        "rtol": 1e-7,
+        "max_depth": 9,
+        "max_points": 500_000,
+        "rule_order": 5,
     },
 }
 
@@ -139,9 +139,9 @@ class Grid(_OwnedHandle):
             r_pts = int(preset["max_points"]) if max_points is None else int(max_points)
             r_ord = int(preset["rule_order"]) if rule_order is None else int(rule_order)
         else:
-            r_atol = 1e-4 if atol is None else float(atol)
-            r_rtol = 1e-5 if rtol is None else float(rtol)
-            r_depth = 6 if max_depth is None else int(max_depth)
+            r_atol = 1e-5 if atol is None else float(atol)
+            r_rtol = 1e-6 if rtol is None else float(rtol)
+            r_depth = 8 if max_depth is None else int(max_depth)
             r_pts = 300000 if max_points is None else int(max_points)
             r_ord = 4 if rule_order is None else int(rule_order)
 

@@ -61,8 +61,8 @@ def test_locked_golden_iqa_values(h2_sto3g_rhf, lih_sto3g_rhf, pyscf_components)
     assert abs(float(res.v_cl[0, 1]) - 0.041002) < 2e-4
     assert abs(float(res.v_xc[0, 1]) - (-0.263894)) < 2e-4
     assert abs(float(res.deloc_matrix[0, 1]) - 1.0) < 2e-4
-    assert abs(float(res.populations[0] - res.populations[1])) < 1e-4
-    assert abs(float(res.e_self[0] - res.e_self[1])) < 1e-4
+    assert abs(float(res.populations[0] - res.populations[1])) < 1e-13
+    assert abs(float(res.e_self[0] - res.e_self[1])) < 1e-13
 
     # 2. H2 (STO-3G, PBE0 Francisco-2016 DFT-IQA AIM)
     if lr.features()["libxc"]:
@@ -92,6 +92,9 @@ def test_locked_golden_iqa_values(h2_sto3g_rhf, lih_sto3g_rhf, pyscf_components)
         assert abs(float(res_dft.v_xc[0, 1]) - (-0.278616)) < 2e-4
         assert res_dft.lambda_scale is not None
         assert np.allclose(res_dft.lambda_scale, [1.0558, 1.0558], atol=5e-4)
+        assert abs(float(res_dft.populations[0] - res_dft.populations[1])) < 1e-13
+        assert abs(float(res_dft.e_self[0] - res_dft.e_self[1])) < 1e-13
+        assert abs(float(res_dft.lambda_scale[0] - res_dft.lambda_scale[1])) < 1e-13
 
     # 3. LiH (STO-3G, HF AIM & ELF golden references)
     mol_lih, mf_lih = lih_sto3g_rhf
@@ -207,10 +210,14 @@ def test_methane_td_symmetry_aim_and_elf(pyscf_components):
 
     # Exact Td invariance when symmetry is ON (audited via libmolsymm orbits)
     aud_on = res_aim.audit(symmetry=bsym_aim)
-    assert aud_on["max_pop_orbit_spread"] < 1e-12
-    assert aud_on["max_e_self_orbit_spread"] < 1e-12
-    assert aud_on["max_e_inter_orbit_spread"] < 1e-12
-    assert aud_on["max_deloc_orbit_spread"] < 1e-12
+    assert aud_on["max_pop_orbit_spread"] < 1e-13
+    assert aud_on["max_kinetic_orbit_spread"] < 1e-13
+    assert aud_on["max_e_self_orbit_spread"] < 1e-13
+    assert aud_on["max_e_inter_orbit_spread"] < 1e-13
+    assert aud_on["max_j_orbit_spread"] < 1e-13
+    assert aud_on["max_x_orbit_spread"] < 1e-13
+    assert aud_on["max_ven_orbit_spread"] < 1e-13
+    assert aud_on["max_deloc_orbit_spread"] < 1e-13
 
     # Unreduced (OFF) quality audit via libmolsymm orbits + ON/OFF parity
     aud_off = res_aim_off.audit(symmetry=bsym_aim)
@@ -273,8 +280,11 @@ def test_methane_td_symmetry_aim_and_elf(pyscf_components):
     assert abs(res_elf.totals["e_total_assembled"] - ref_axis["E_tot"]) < 0.15
 
     aud_elf_on = res_elf.audit(symmetry=bsym_elf)
-    assert aud_elf_on["max_pop_orbit_spread"] < 1e-12
-    assert aud_elf_on["max_e_self_orbit_spread"] < 1e-12
+    assert aud_elf_on["max_pop_orbit_spread"] < 1e-13
+    assert aud_elf_on["max_e_self_orbit_spread"] < 1e-13
+    assert aud_elf_on["max_e_inter_orbit_spread"] < 1e-13
+    assert aud_elf_on["max_j_orbit_spread"] < 1e-13
+    assert aud_elf_on["max_x_orbit_spread"] < 1e-13
 
     aud_elf_off = res_elf_off.audit(symmetry=bsym_elf)
     assert aud_elf_off["max_pop_orbit_spread"] < 3e-2
@@ -344,10 +354,10 @@ def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
         assert np.ptp(r1_off["kinetic_tau"][c_idx]) < 0.25
 
         # Symmetry-reduced (ON) exact D6h invariance
-        assert np.ptp(r1_on["populations"][c_idx]) < 1e-12
-        assert np.ptp(r1_on["populations"][h_idx]) < 1e-12
-        assert np.ptp(np.diag(j_on["j_matrix"])[c_idx]) < 1e-12
-        assert np.ptp(np.diag(j_on["j_matrix"])[h_idx]) < 1e-12
+        assert np.ptp(r1_on["populations"][c_idx]) < 1e-13
+        assert np.ptp(r1_on["populations"][h_idx]) < 1e-13
+        assert np.ptp(np.diag(j_on["j_matrix"])[c_idx]) < 1e-13
+        assert np.ptp(np.diag(j_on["j_matrix"])[h_idx]) < 1e-13
 
         deloc = ov_on["deloc_matrix"]
         ortho = [float(deloc[c_idx[i], c_idx[(i + 1) % 6]]) for i in range(6)]
@@ -355,9 +365,9 @@ def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
         para = [float(deloc[c_idx[i], c_idx[(i + 3) % 6]]) for i in range(3)]
         ch_deloc = [float(deloc[c_idx[i], h_idx[i]]) for i in range(6)]
         assert 1.35 < float(np.mean(ortho)) < 1.43
-        assert np.ptp(ortho) < 1e-12
+        assert np.ptp(ortho) < 1e-13
         assert 0.94 < float(np.mean(ch_deloc)) < 0.99
-        assert np.ptp(ch_deloc) < 1e-12
+        assert np.ptp(ch_deloc) < 1e-13
         assert float(np.mean(ortho)) > float(np.mean(para)) > float(np.mean(meta)) > 0.0
         assert np.ptp([float(ov_off["deloc_matrix"][c_idx[i], h_idx[i]]) for i in range(6)]) < 8e-3
 
@@ -390,8 +400,8 @@ def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
         assert 1.35 < float(np.mean(r1_elf_off["populations"][cc_val])) < 1.55
         assert np.ptp(r1_elf_off["populations"][ch_val]) < 2.5e-2
         assert np.ptp(r1_elf_off["populations"][cc_val]) < 6e-2
-        assert np.ptp(r1_elf_on["populations"][ch_val]) < 1e-12
-        assert np.ptp(r1_elf_on["populations"][cc_val]) < 1e-12
+        assert np.ptp(r1_elf_on["populations"][ch_val]) < 1e-13
+        assert np.ptp(r1_elf_on["populations"][cc_val]) < 1e-13
 
 
 def test_h2o_c2v_correlated_rdm2_and_fmm_speedup():
@@ -421,7 +431,13 @@ def test_h2o_c2v_correlated_rdm2_and_fmm_speedup():
         res_hf_on = wf.run_iqa(part, grid=grid, method="hf", eps_fmm=1e-6)
         res_hf_off = wf.run_iqa(part, grid=grid, method="hf", eps_fmm=1e-6, use_symmetry=False)
         assert res_hf_on.metadata["symmetry_used"] is True
-        assert res_hf_on.audit(symmetry=bsym)["max_e_self_orbit_spread"] < 1e-12
+        aud_hf = res_hf_on.audit(symmetry=bsym)
+        assert aud_hf["max_pop_orbit_spread"] < 1e-13
+        assert aud_hf["max_e_self_orbit_spread"] < 1e-13
+        assert aud_hf["max_e_inter_orbit_spread"] < 1e-13
+        assert aud_hf["max_j_orbit_spread"] < 1e-13
+        assert aud_hf["max_x_orbit_spread"] < 1e-13
+        assert aud_hf["max_ven_orbit_spread"] < 1e-13
         assert np.allclose(res_hf_on.populations, res_hf_off.populations, atol=5e-3)
         assert np.allclose(res_hf_on.e_self, res_hf_off.e_self, atol=1e-2)
         if lr.features()["fmm3d"]:
@@ -447,6 +463,12 @@ def test_h2o_c2v_correlated_rdm2_and_fmm_speedup():
             use_symmetry=False,
         )
         assert res_rdm_on.metadata["symmetry_used"] is True
-        assert res_rdm_on.audit(symmetry=bsym)["max_e_self_orbit_spread"] < 1e-12
+        aud_rdm = res_rdm_on.audit(symmetry=bsym)
+        assert aud_rdm["max_pop_orbit_spread"] < 1e-13
+        assert aud_rdm["max_e_self_orbit_spread"] < 1e-13
+        assert aud_rdm["max_e_inter_orbit_spread"] < 1e-13
+        assert aud_rdm["max_j_orbit_spread"] < 1e-13
+        assert aud_rdm["max_x_orbit_spread"] < 1e-13
+        assert aud_rdm["max_ven_orbit_spread"] < 1e-13
         assert np.allclose(res_rdm_on.e_self, res_rdm_off.e_self, atol=1e-2)
         assert np.allclose(res_rdm_on.e_inter, res_rdm_off.e_inter, atol=1e-2)

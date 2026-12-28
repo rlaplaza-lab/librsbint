@@ -61,7 +61,7 @@ def test_stretched_h2_casscf22_iqa_vs_pyscf(tmp_path):
         assert abs(res.totals["e_total_assembled"] - float(mc.e_tot)) < 1e-4
         assert res.totals["e_total_assembled"] < float(mf.e_tot) - 0.03
 
-        assert abs(res.e_self[0] - res.e_self[1]) < 1e-4
+        assert abs(res.e_self[0] - res.e_self[1]) < 1e-13
         assert res.w_matrix is not None
         assert np.allclose(res.w_matrix, res.w_matrix.T, atol=1e-12)
         assert res.to_hdf5(tmp_path / "h2_casscf_res.h5").exists()

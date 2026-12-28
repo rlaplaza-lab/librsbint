@@ -84,9 +84,9 @@ def test_h2_dft_iqa_pendas2016_vs_pyscf(preset, pyscf_xc, expected_ax):
         vxc_sum = float(np.sum(res.vxc_intra) + 0.5 * np.sum(res.v_xc))
         assert abs(vxc_sum - res.totals["e_xc_dft"]) < 1e-12
 
-        assert abs(res.populations[0] - res.populations[1]) < 1e-4
-        assert abs(res.lambda_scale[0] - res.lambda_scale[1]) < 1e-4
-        assert abs(res.e_self[0] - res.e_self[1]) < 1e-4
+        assert abs(res.populations[0] - res.populations[1]) < 1e-13
+        assert abs(res.lambda_scale[0] - res.lambda_scale[1]) < 1e-13
+        assert abs(res.e_self[0] - res.e_self[1]) < 1e-13
         _assert_dft_components(res, mol, mf, 1e-4)
 
 

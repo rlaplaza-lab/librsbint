@@ -294,7 +294,7 @@ jobs:
           export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir build --output-on-failure --timeout 300
           python -m pip install --upgrade pip numpy scipy h5py cffi libmolsymm pytest pyscf
-          python -m pytest tests/python tests/reference -k "not LiH and not benzene and not methane and not h2o_heavy_atom and not h2o_631g_pbe0 and not locked_golden" -q
+          python -m pytest tests/python tests/reference -k "not LiH and not benzene and not methane and not h2o_heavy_atom and not h2o_631g_pbe0 and not locked_golden and not default_grid and not deeper_grid" -q
 
       - name: Coverage report
         run: |
@@ -367,7 +367,7 @@ jobs:
             -DLIBRSBINT_BUILD_TESTS=ON
           cmake --build build-minimal -j
           ctest --test-dir build-minimal --output-on-failure --timeout 180 \
-            -R "test_core|test_fields|test_topology|test_dft_pendas2016|test_rdm2"
+            -R "test_core|test_fields|test_topology|test_dft_pendas2016|test_rdm2|test_symmetry"
 
       - name: Install library and verify downstream CMake + pkg-config
         run: |

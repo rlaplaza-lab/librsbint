@@ -178,11 +178,11 @@ contains
                                 duffy_order=4_i32, sym_in=sym)
     call assert_ok(err, "H2 1e ON")
     call assert_close(r1_on%populations(1), r1_on%populations(2), 1.0e-14_dp, "H2 1e ON exact pop sym")
-    call assert_close(r1_on%populations(1), r1_off%populations(1), 1.0e-12_dp, "H2 1e ON vs OFF pop")
-    call assert_close(r1_on%kinetic_tau(1), r1_off%kinetic_tau(1), 1.0e-12_dp, "H2 1e ON vs OFF tau")
-    call assert_close(r1_on%v_en(1, 1),     r1_off%v_en(1, 1),     1.0e-12_dp, "H2 1e ON vs OFF ven11")
+    call assert_close(r1_on%populations(1), r1_off%populations(1), 1.0e-13_dp, "H2 1e ON vs OFF pop")
+    call assert_close(r1_on%kinetic_tau(1), r1_off%kinetic_tau(1), 1.0e-13_dp, "H2 1e ON vs OFF tau")
+    call assert_close(r1_on%v_en(1, 1),     r1_off%v_en(1, 1),     1.0e-13_dp, "H2 1e ON vs OFF ven11")
     call assert_close(r1_on%v_en(2, 2),     r1_on%v_en(1, 1),      1.0e-14_dp, "H2 1e ON exact ven sym")
-    call assert_close(r1_on%dipoles(3, 2), -r1_on%dipoles(3, 1),   1.0e-13_dp, "H2 1e ON exact dip sym")
+    call assert_close(r1_on%dipoles(3, 2), -r1_on%dipoles(3, 1),   1.0e-14_dp, "H2 1e ON exact dip sym")
 
     ! Direct Coulomb ON vs OFF
     allocate(rho_tot(quad%nq), ra(quad%nq), rb(quad%nq))
@@ -197,8 +197,8 @@ contains
     call assert_ok(err, "H2 direct J ON")
     call symmetry_expand_basin_matrix(sym, j_on)
     call assert_close(j_on(1, 1), j_on(2, 2),  1.0e-14_dp, "H2 direct J ON diag sym")
-    call assert_close(j_on(1, 1), j_off(1, 1), 1.0e-5_dp,  "H2 direct J ON vs OFF diag")
-    call assert_close(j_on(1, 2), j_off(1, 2), 1.0e-5_dp,  "H2 direct J ON vs OFF offdiag")
+    call assert_close(j_on(1, 1), j_off(1, 1), 1.0e-12_dp, "H2 direct J ON vs OFF diag")
+    call assert_close(j_on(1, 2), j_off(1, 2), 1.0e-12_dp, "H2 direct J ON vs OFF offdiag")
 
     ! FMM Coulomb ON vs OFF (when FMM3D built)
     if (LIBRSBINT_HAS_FMM3D) then
@@ -210,8 +210,8 @@ contains
       call assert_ok(err, "H2 FMM J ON")
       call symmetry_expand_basin_matrix(sym, j_on)
       call assert_close(j_on(1, 1), j_on(2, 2),  1.0e-14_dp, "H2 FMM J ON diag sym")
-      call assert_close(j_on(1, 1), j_off(1, 1), 1.0e-5_dp,  "H2 FMM J ON vs OFF diag")
-      call assert_close(j_on(1, 2), j_off(1, 2), 1.0e-5_dp,  "H2 FMM J ON vs OFF offdiag")
+      call assert_close(j_on(1, 1), j_off(1, 1), 1.0e-7_dp,  "H2 FMM J ON vs OFF diag")
+      call assert_close(j_on(1, 2), j_off(1, 2), 1.0e-7_dp,  "H2 FMM J ON vs OFF offdiag")
     end if
     deallocate(rho_tot)
 
@@ -224,8 +224,8 @@ contains
                                     sym_in=sym)
     call assert_ok(err, "H2 HF X ON")
     call assert_close(x_on(1, 1), x_on(2, 2),  1.0e-14_dp, "H2 HF X ON diag sym")
-    call assert_close(x_on(1, 1), x_off(1, 1), 1.0e-5_dp,  "H2 HF X ON vs OFF diag")
-    call assert_close(x_on(1, 2), x_off(1, 2), 1.0e-5_dp,  "H2 HF X ON vs OFF offdiag")
+    call assert_close(x_on(1, 1), x_off(1, 1), 1.0e-12_dp, "H2 HF X ON vs OFF diag")
+    call assert_close(x_on(1, 2), x_off(1, 2), 1.0e-12_dp, "H2 HF X ON vs OFF offdiag")
     call assert_close(loc_on(1),  loc_on(2),   1.0e-14_dp, "H2 HF loc ON sym")
 
     if (LIBRSBINT_HAS_FMM3D) then
@@ -236,8 +236,8 @@ contains
                                       backend=COULOMB_BACKEND_FMM, eps_fmm=1.0e-7_dp, sym_in=sym)
       call assert_ok(err, "H2 FMM X ON")
       call assert_close(x_on(1, 1), x_on(2, 2),  1.0e-14_dp, "H2 FMM X ON diag sym")
-      call assert_close(x_on(1, 1), x_off(1, 1), 1.0e-5_dp,  "H2 FMM X ON vs OFF diag")
-      call assert_close(x_on(1, 2), x_off(1, 2), 1.0e-5_dp,  "H2 FMM X ON vs OFF offdiag")
+      call assert_close(x_on(1, 1), x_off(1, 1), 1.0e-7_dp,  "H2 FMM X ON vs OFF diag")
+      call assert_close(x_on(1, 2), x_off(1, 2), 1.0e-7_dp,  "H2 FMM X ON vs OFF offdiag")
     end if
 
     call symmetry_clear(sym)

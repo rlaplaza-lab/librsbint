@@ -147,7 +147,7 @@ with (
 | | `rdm_ordering`, `eig_tol`, `tol_invariant` | `"chemist"`, `1e-12`, `1e-6` | `"chemist"` or `"physicist"`; pass `tol_invariant=-1.0` for perturbative MP2 2-RDMs |
 | **Grid & Accuracy** | `grid` | `None` | Optional pre-built `Grid` (reusable across `part.describe` and `run_iqa`) |
 | | `quality` | `None` | Curated grid preset: `"coarse"`, `"standard"`, or `"tight"` (overridden by explicit `atol`/`max_depth`/`max_points`/`rule_order`) |
-| | `atol`, `max_depth`, `max_points`, `rule_order` | `1e-4`, `5`, `60000`, `4` | Explicit octree quadrature tolerances and limits |
+| | `atol`, `max_depth`, `max_points`, `rule_order` | `1e-5`, `8`, `300000`, `4` | Explicit octree quadrature tolerances and limits (default targets $\le 10^{-4}\ E_h$) |
 | | `cutcell_mode`, `rule_family` | `"implicit"`, `"tensor_gl"` | Saye (*Algoim*) cut-cells (`"off"` \| `"implicit"` \| `"all"`) and interior rule (`"tensor_gl"` \| `"minimal"`) |
 | | `use_beta_spheres`, `use_tail_frusta` | `True`, `False` | Certified nuclear Lebedev $\beta$-spheres (with exact $l \le 5$ spherical-harmonic Coulomb & FMM exclusion) and optional inverted-coordinate $\mathbb{R}^3$ tail frusta |
 | | `duffy_order`, `nuclear_policy` | `6`, `"by_basin"` | Duffy nuclear quadrature order; `"by_basin"` or `"separate"` |
