@@ -418,6 +418,23 @@ def _build_probe_points(system: System, sym: SymmetryInfo, max_probes: int = 24)
     return np.ascontiguousarray(np.vstack(pts), dtype=np.float64)
 
 
+def _eval_rdm2_xc_probe(
+    ao_vals: np.ndarray,
+    mo_core: np.ndarray | None,
+    mo_act: np.ndarray,
+    d1_act: np.ndarray | None,
+    d2_chem: np.ndarray,
+) -> np.ndarray:
+    phi_act = ao_vals @ mo_act
+    rdm = np.einsum("ip,iq,jr,js,pqrs->ij", phi_act, phi_act, phi_act, phi_act, d2_chem)
+    if mo_core is not None and d1_act is not None:
+        phi_core = ao_vals @ mo_core
+        d_core = phi_core @ phi_core.T
+        d_act = phi_act @ d1_act @ phi_act.T
+        rdm = rdm - 2.0 * (d_core * d_core + d_core * d_act)
+    return rdm
+
+
 def _prepare_rdm2_probe(
     bas: GaussianBasis,
     probes: np.ndarray,
@@ -426,19 +443,20 @@ def _prepare_rdm2_probe(
     n_core: int,
     rdm_ordering: str,
     mo_coeff_alpha: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+) -> tuple[np.ndarray | None, np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, float] | None:
     if dm2_mo is None or mo_coeff_alpha is None:
         return None
     n_act = int(dm2_mo.shape[0])
+    mo_core = np.asarray(mo_coeff_alpha[:, :n_core], dtype=np.float64) if n_core > 0 else None
     mo_act = np.asarray(mo_coeff_alpha[:, n_core : n_core + n_act], dtype=np.float64)
+    d1 = np.asarray(dm1_mo, dtype=np.float64) if dm1_mo is not None else None
     d2 = np.asarray(dm2_mo, dtype=np.float64)
     d2_chem = np.transpose(d2, (0, 2, 1, 3)) if rdm_ordering.strip().lower() == "physicist" else d2
-    if dm1_mo is not None:
-        d1 = np.asarray(dm1_mo, dtype=np.float64)
+    if d1 is not None:
         d2_chem = d2_chem - np.einsum("pq,rs->pqrs", d1, d1)
-    phi0 = bas.eval_ao(probes[: min(_MAX_RDM_PROBES, probes.shape[0])])["val"] @ mo_act
-    ref = np.einsum("ip,iq,jr,js,pqrs->ij", phi0, phi0, phi0, phi0, d2_chem)
-    return mo_act, d2_chem, ref, max(1.0, float(np.max(np.abs(ref))))
+    ao0 = bas.eval_ao(probes[: min(_MAX_RDM_PROBES, probes.shape[0])])["val"]
+    ref = _eval_rdm2_xc_probe(ao0, mo_core, mo_act, d1, d2_chem)
+    return mo_core, mo_act, d1, d2_chem, ref, max(1.0, float(np.max(np.abs(ref))))
 
 
 def verify_electronic_symmetry(
@@ -493,10 +511,10 @@ def verify_electronic_symmetry(
         sl = slice(g * n_probe, (g + 1) * n_probe)
         err_g = max(float(np.max(np.abs(trn_f[k][sl] - ref_f[k]))) / sc for k, sc in scales.items())
         if err_g <= tol_density and rdm_probe is not None:
-            mo_act, d2_chem, rdm_ref, rdm_scale = rdm_probe
+            mo_core, mo_act, d1_act, d2_chem, rdm_ref, rdm_scale = rdm_probe
             n_rp = min(_MAX_RDM_PROBES, n_probe)
-            phi_g = bas.eval_ao(all_pts[g * n_probe : g * n_probe + n_rp])["val"] @ mo_act
-            rdm_g = np.einsum("ip,iq,jr,js,pqrs->ij", phi_g, phi_g, phi_g, phi_g, d2_chem)
+            ao_g = bas.eval_ao(all_pts[g * n_probe : g * n_probe + n_rp])["val"]
+            rdm_g = _eval_rdm2_xc_probe(ao_g, mo_core, mo_act, d1_act, d2_chem)
             err_g = max(err_g, float(np.max(np.abs(rdm_g - rdm_ref))) / rdm_scale)
         asym[g] = err_g
         if err_g <= tol_density:

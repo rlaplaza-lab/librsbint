@@ -27,7 +27,7 @@ def _rotated_methane_atom_str(angle_deg: float = 17.0) -> str:
     rc = coords @ rmat.T
     elems = ["C", "H", "H", "H", "H"]
     return "; ".join(
-        f"{e} {p[0]:.10f} {p[1]:.10f} {p[2]:.10f}" for e, p in zip(elems, rc, strict=True)
+        f"{e} {p[0]:.15f} {p[1]:.15f} {p[2]:.15f}" for e, p in zip(elems, rc, strict=True)
     )
 
 

@@ -41,11 +41,11 @@ GRID_QUALITY_PRESETS: dict[str, dict[str, int | float]] = {
         "rule_order": 4,
     },
     "tight": {
-        "atol": 1e-6,
-        "rtol": 1e-7,
-        "max_depth": 9,
-        "max_points": 500_000,
-        "rule_order": 5,
+        "atol": 1e-7,
+        "rtol": 1e-8,
+        "max_depth": 8,
+        "max_points": 300_000,
+        "rule_order": 6,
     },
 }
 

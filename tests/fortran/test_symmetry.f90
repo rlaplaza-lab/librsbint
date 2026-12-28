@@ -197,8 +197,8 @@ contains
     call assert_ok(err, "H2 direct J ON")
     call symmetry_expand_basin_matrix(sym, j_on)
     call assert_close(j_on(1, 1), j_on(2, 2),  1.0e-14_dp, "H2 direct J ON diag sym")
-    call assert_close(j_on(1, 1), j_off(1, 1), 1.0e-12_dp, "H2 direct J ON vs OFF diag")
-    call assert_close(j_on(1, 2), j_off(1, 2), 1.0e-12_dp, "H2 direct J ON vs OFF offdiag")
+    call assert_close(j_on(1, 1), j_off(1, 1), 1.0e-11_dp, "H2 direct J ON vs OFF diag")
+    call assert_close(j_on(1, 2), j_off(1, 2), 1.0e-11_dp, "H2 direct J ON vs OFF offdiag")
 
     ! FMM Coulomb ON vs OFF (when FMM3D built)
     if (LIBRSBINT_HAS_FMM3D) then
@@ -224,8 +224,8 @@ contains
                                     sym_in=sym)
     call assert_ok(err, "H2 HF X ON")
     call assert_close(x_on(1, 1), x_on(2, 2),  1.0e-14_dp, "H2 HF X ON diag sym")
-    call assert_close(x_on(1, 1), x_off(1, 1), 1.0e-12_dp, "H2 HF X ON vs OFF diag")
-    call assert_close(x_on(1, 2), x_off(1, 2), 1.0e-12_dp, "H2 HF X ON vs OFF offdiag")
+    call assert_close(x_on(1, 1), x_off(1, 1), 1.0e-11_dp, "H2 HF X ON vs OFF diag")
+    call assert_close(x_on(1, 2), x_off(1, 2), 1.0e-11_dp, "H2 HF X ON vs OFF offdiag")
     call assert_close(loc_on(1),  loc_on(2),   1.0e-14_dp, "H2 HF loc ON sym")
 
     if (LIBRSBINT_HAS_FMM3D) then

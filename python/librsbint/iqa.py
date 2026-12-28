@@ -344,37 +344,20 @@ def run_iqa(
 
     owns_grid = grid is None
     if owns_grid:
-        active_grid = (
-            Grid.build(
-                system,
-                basis,
-                st,
-                part,
-                quality=quality,
-                atol=atol,
-                max_depth=max_depth,
-                max_points=max_points,
-                rule_order=rule_order,
-                cutcell_mode=cutcell_mode,
-                rule_family=rule_family,
-                use_beta_spheres=use_beta_spheres,
-                use_tail_frusta=use_tail_frusta,
-            )
-            if quality is not None
-            else Grid.build(
-                system,
-                basis,
-                st,
-                part,
-                atol=1e-4 if atol is None else atol,
-                max_depth=5 if max_depth is None else max_depth,
-                max_points=60000 if max_points is None else max_points,
-                rule_order=4 if rule_order is None else rule_order,
-                cutcell_mode=cutcell_mode,
-                rule_family=rule_family,
-                use_beta_spheres=use_beta_spheres,
-                use_tail_frusta=use_tail_frusta,
-            )
+        active_grid = Grid.build(
+            system,
+            basis,
+            st,
+            part,
+            quality=quality,
+            atol=atol,
+            max_depth=max_depth,
+            max_points=max_points,
+            rule_order=rule_order,
+            cutcell_mode=cutcell_mode,
+            rule_family=rule_family,
+            use_beta_spheres=use_beta_spheres,
+            use_tail_frusta=use_tail_frusta,
         )
     else:
         assert grid is not None

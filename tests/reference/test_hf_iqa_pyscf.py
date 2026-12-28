@@ -195,7 +195,7 @@ def test_default_grid_energy_and_symmetry_accuracy(h2_sto3g_rhf, h2o_sto3g_rhf, 
 
 
 def test_deeper_grid_1e6_eh_accuracy(he_sto3g_rhf, h2_sto3g_rhf, pyscf_components):
-    """Deeper octree + order-5 GL + tail frusta recovers exact PySCF energies within 1e-6 Eh."""
+    """Deeper octree + order-6 GL + tail frusta recovers exact PySCF energies within 1e-6 Eh."""
     for label, (mol, mf) in (("He", he_sto3g_rhf), ("H2", h2_sto3g_rhf)):
         ref = pyscf_components(mol, mf)
         with (
@@ -203,12 +203,12 @@ def test_deeper_grid_1e6_eh_accuracy(he_sto3g_rhf, h2_sto3g_rhf, pyscf_component
             wf.partition("aim", ngrid_axis=9) as qtaim,
             wf.grid(
                 qtaim,
-                atol=1e-6,
-                rtol=1e-7,
+                atol=1e-7,
+                rtol=1e-8,
                 init_level=2,
                 max_depth=8,
-                max_points=120000,
-                rule_order=5,
+                max_points=180000,
+                rule_order=6,
                 use_tail_frusta=True,
             ) as grid,
         ):
