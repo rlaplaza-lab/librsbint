@@ -40,8 +40,9 @@ def test_h2o_elf_basin_integration_silvi_and_qtaim_intersection(tmp_path, h2o_63
             elf.populations[i] for i, t in enumerate(elf.synaptic_types) if t == "monosynaptic"
         ]
         core_pop = next(elf.populations[i] for i, t in enumerate(elf.synaptic_types) if t == "core")
-        assert abs(oh_pops[0] - oh_pops[1]) < 2e-2
-        assert abs(lp_pops[0] - lp_pops[1]) < 2e-2
+        assert elf.metadata["symmetry_used"] is True
+        assert abs(oh_pops[0] - oh_pops[1]) < 1e-13
+        assert abs(lp_pops[0] - lp_pops[1]) < 1e-13
         assert 1.90 < core_pop < 2.50
         assert 1.2 < oh_pops[0] < 1.9
         assert 2.1 < lp_pops[0] < 2.8
@@ -95,6 +96,7 @@ def test_ethylene_elf_eight_basins_and_double_bond():
         cc_pops = [
             elf.populations[i] for i, t in enumerate(elf.synaptic_types) if t == "disynaptic"
         ]
-        assert abs(cc_pops[0] - cc_pops[1]) < 2e-2
+        assert elf.metadata["symmetry_used"] is True
+        assert abs(cc_pops[0] - cc_pops[1]) < 1e-13
         assert 3.0 < sum(cc_pops) < 4.3
         assert abs(float(np.sum(elf.populations)) - 16.0) < 0.6

@@ -176,8 +176,10 @@ def test_critical_points_and_advanced_options_h2() -> None:
                 use_analytic_rowsum=True,
                 isdf_mode="off",
             )
+            assert res.metadata["symmetry_used"] is True
+            assert abs(float(res.populations[0] - res.populations[1])) < 1e-13
             assert np.isclose(np.sum(res.populations), 2.0, atol=2e-2)
-            assert abs(res.diagnostics["assembly_residual"]) < 1e-10
+            assert abs(res.diagnostics["assembly_residual"]) < 1e-13
 
         # Invalid option values must raise ValueError cleanly
         with pytest.raises(ValueError, match="cutcell_mode"):

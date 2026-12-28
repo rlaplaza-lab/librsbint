@@ -399,11 +399,6 @@ def run_iqa(
             unmapped_basins=unmapped_basins,
         )
 
-        mo_c = (
-            wf_obj._data.get("electronic", {}).get("mo_coeff_alpha")
-            if wf_obj is not None and hasattr(wf_obj, "_data")
-            else None
-        )
         active_bsym = resolve_basin_symmetry(
             system,
             part,
@@ -417,7 +412,6 @@ def run_iqa(
             dm2_mo=d2,
             n_core=n_core,
             rdm_ordering=rdm_ordering,
-            mo_coeff_alpha=mo_c,
         )
         if grouped and bg_obj is not None and active_bsym is not None:
             active_bsym = adapt_basin_symmetry_for_groups(active_bsym, bg_obj)

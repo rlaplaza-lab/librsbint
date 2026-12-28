@@ -6,7 +6,7 @@ module librsbint_config
   real(dp),     parameter, public :: DEFAULT_QUAD_ATOL       = 1.0e-5_dp
   real(dp),     parameter, public :: DEFAULT_QUAD_RTOL       = 1.0e-6_dp
   integer(i32), parameter, public :: DEFAULT_QUAD_INIT_LEVEL = 2_i32
-  integer(i32), parameter, public :: DEFAULT_QUAD_MAX_DEPTH  = 7_i32
+  integer(i32), parameter, public :: DEFAULT_QUAD_MAX_DEPTH  = 8_i32
   integer(i64), parameter, public :: DEFAULT_QUAD_MAX_POINTS = 500000_i64
   integer(i32), parameter, public :: DEFAULT_QUAD_RULE_ORDER = 4_i32
 

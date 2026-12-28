@@ -38,6 +38,9 @@ def test_he_and_h2_direct_coulomb_vs_pyscf(he_sto3g_rhf, h2_sto3g_rhf, pyscf_com
         assert np.isclose(j[0, 0], j[1, 1], atol=1e-4)
         assert np.isclose(res["e_hartree"], res["e_hartree_intra"].sum() + j[0, 1], atol=1e-13)
         assert abs(res["e_hartree"] - eh_h2) < 1e-4
+        res_sym = lr.direct_coulomb(g, wf.basis, wf.state, symmetry=qtaim.symmetry(wf))
+        assert np.isclose(res_sym["j_matrix"][0, 0], res_sym["j_matrix"][1, 1], atol=1e-13)
+        assert abs(res_sym["e_hartree"] - eh_h2) < 1e-4
 
 
 @pytest.mark.usefixtures("require_fmm3d")

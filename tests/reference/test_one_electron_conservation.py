@@ -41,15 +41,15 @@ def test_h2_qtaim_1e_conservation_and_symmetry(h2_sto3g_rhf, pyscf_components):
     ):
         res = lr.integrate_1e(grid, qtaim, wf.system, wf.basis, wf.state, duffy_order=6)
         assert len(res["basin_ids"]) == 2
-        assert np.isclose(res["populations"][0], res["populations"][1], atol=1e-4)
+        assert np.isclose(res["populations"][0], res["populations"][1], atol=1e-13)
         assert np.isclose(res["populations"][0], 1.0, atol=1e-4)
-        assert np.isclose(res["kinetic_tau"][0], res["kinetic_tau"][1], atol=1e-4)
+        assert np.isclose(res["kinetic_tau"][0], res["kinetic_tau"][1], atol=1e-13)
         assert np.allclose(res["kinetic_tau"], res["kinetic_lap"], atol=1e-3)
         assert abs(res["populations"].sum() - ref["n_elec"]) < 1e-4
         assert abs(res["kinetic_tau"].sum() - ref["T"]) < 1e-4
         assert abs(res["v_en"].sum() - ref["V_en"]) < 1e-4
-        assert np.isclose(res["v_en"][0, 0], res["v_en"][1, 1], atol=1e-4)
-        assert np.isclose(res["v_en"][0, 1], res["v_en"][1, 0], atol=1e-4)
+        assert np.isclose(res["v_en"][0, 0], res["v_en"][1, 1], atol=1e-13)
+        assert np.isclose(res["v_en"][0, 1], res["v_en"][1, 0], atol=1e-13)
         assert res["tail_electrons"] < 1e-5
 
 

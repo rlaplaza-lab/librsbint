@@ -37,7 +37,7 @@ GRID_QUALITY_PRESETS: dict[str, dict[str, int | float]] = {
         "atol": 1e-5,
         "rtol": 1e-6,
         "max_depth": 8,
-        "max_points": 200_000,
+        "max_points": 300_000,
         "rule_order": 4,
     },
     "tight": {
@@ -125,25 +125,18 @@ class Grid(_OwnedHandle):
                 f"Unknown rule_family {rule_family!r}; expected 'tensor_gl' or 'minimal'"
             )
 
-        if quality is not None:
-            qkey = quality.strip().lower()
-            if qkey not in GRID_QUALITY_PRESETS:
-                raise ValueError(
-                    f"Unknown grid quality preset {quality!r}; choose from "
-                    f"{sorted(GRID_QUALITY_PRESETS)}"
-                )
-            preset = GRID_QUALITY_PRESETS[qkey]
-            r_atol = float(preset["atol"]) if atol is None else float(atol)
-            r_rtol = float(preset["rtol"]) if rtol is None else float(rtol)
-            r_depth = int(preset["max_depth"]) if max_depth is None else int(max_depth)
-            r_pts = int(preset["max_points"]) if max_points is None else int(max_points)
-            r_ord = int(preset["rule_order"]) if rule_order is None else int(rule_order)
-        else:
-            r_atol = 1e-5 if atol is None else float(atol)
-            r_rtol = 1e-6 if rtol is None else float(rtol)
-            r_depth = 8 if max_depth is None else int(max_depth)
-            r_pts = 300000 if max_points is None else int(max_points)
-            r_ord = 4 if rule_order is None else int(rule_order)
+        qkey = "standard" if quality is None else quality.strip().lower()
+        if qkey not in GRID_QUALITY_PRESETS:
+            raise ValueError(
+                f"Unknown grid quality preset {quality!r}; choose from "
+                f"{sorted(GRID_QUALITY_PRESETS)}"
+            )
+        preset = GRID_QUALITY_PRESETS[qkey]
+        r_atol = float(preset["atol"]) if atol is None else float(atol)
+        r_rtol = float(preset["rtol"]) if rtol is None else float(rtol)
+        r_depth = int(preset["max_depth"]) if max_depth is None else int(max_depth)
+        r_pts = int(preset["max_points"]) if max_points is None else int(max_points)
+        r_ord = int(preset["rule_order"]) if rule_order is None else int(rule_order)
 
         ffi, lib = get_ffi_and_lib()
         check_status(

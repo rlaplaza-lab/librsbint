@@ -72,7 +72,7 @@ def test_hf_iqa_reconstruction_and_fmm_consistency(
         aud = res.audit(expected_electrons=ref["n_elec"], reference_e_total=ref["E_tot"])
 
         assert res.all_nuclei_assigned is True
-        assert aud["assembly_residual"] < 1e-12
+        assert aud["assembly_residual"] < 1e-13
         assert aud["max_j_asymmetry"] < 1e-7
         assert aud["max_x_asymmetry"] < 1e-7
         assert aud["max_deloc_sum_err"] < 1e-4

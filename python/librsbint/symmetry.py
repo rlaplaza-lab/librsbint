@@ -489,69 +489,52 @@ def verify_electronic_symmetry(
             0.0,
         )
 
-    probes = _build_probe_points(system, base_sym)
-    n_probe = int(probes.shape[0])
-    check_elf = field.strip().lower() not in ("aim", "qtaim", "rho")
-    all_pts = np.vstack([base_sym.apply_operation(g, probes) for g in range(n_ops)])
-    ref_f = st.eval_fields(bas, probes, tau=check_elf, elf=check_elf)
-    trn_f = st.eval_fields(bas, all_pts, tau=check_elf, elf=check_elf)
-
-    scales = {
-        "rho_alpha": max(1.0, float(np.max(np.abs(ref_f["rho_alpha"])))),
-        "rho_beta": max(1.0, float(np.max(np.abs(ref_f["rho_beta"])))),
-    }
-    if check_elf and "tau" in ref_f:
-        scales["tau"] = max(1.0, float(np.max(np.abs(ref_f["tau"]))))
-        scales["elf"] = 1.0
-
     mo_c = mo_coeff_alpha
     if mo_c is None:
         mo_c = getattr(st, "mo_coeff_alpha", None)
     if mo_c is None and hasattr(wf_or_system, "_data"):
         mo_c = wf_or_system._data.get("electronic", {}).get("mo_coeff_alpha")
+
+    asym = np.zeros(n_ops, dtype=np.float64)
     if dm2_mo is not None and mo_c is None:
         # Cannot verify 2-RDM symmetry without MO coefficients; downgrade safely to C1
-        id_idx = _find_identity_index(base_sym.operations_bohr)
-        keep_id = np.array([id_idx], dtype=np.int32)
-        atom_perms = np.ascontiguousarray(base_sym.atom_permutations[keep_id], dtype=np.int32)
-        atom_orbits = _compute_orbits(atom_perms, int(atom_perms.shape[1]))
-        return (
-            replace(
-                base_sym,
-                active_subgroup="C1",
-                electronic_point_group="C1",
-                order=1,
-                is_infinite=False,
-                operations_bohr=np.ascontiguousarray(
-                    base_sym.operations_bohr[keep_id], dtype=np.float64
-                ),
-                atom_permutations=atom_perms,
-                atom_orbits=atom_orbits,
-                atom_representatives=tuple(orb[0] for orb in atom_orbits),
-            ),
-            keep_id,
-            0.0,
+        closed = [_find_identity_index(base_sym.operations_bohr)]
+    else:
+        probes = _build_probe_points(system, base_sym)
+        n_probe = int(probes.shape[0])
+        check_elf = field.strip().lower() not in ("aim", "qtaim", "rho")
+        all_pts = np.vstack([base_sym.apply_operation(g, probes) for g in range(n_ops)])
+        ref_f = st.eval_fields(bas, probes, tau=check_elf, elf=check_elf)
+        trn_f = st.eval_fields(bas, all_pts, tau=check_elf, elf=check_elf)
+
+        scales = {
+            "rho_alpha": max(1.0, float(np.max(np.abs(ref_f["rho_alpha"])))),
+            "rho_beta": max(1.0, float(np.max(np.abs(ref_f["rho_beta"])))),
+        }
+        if check_elf and "tau" in ref_f:
+            scales["tau"] = max(1.0, float(np.max(np.abs(ref_f["tau"]))))
+            scales["elf"] = 1.0
+
+        rdm_probe = _prepare_rdm2_probe(bas, probes, dm1_mo, dm2_mo, n_core, rdm_ordering, mo_c)
+        kept: list[int] = []
+        for g in range(n_ops):
+            sl = slice(g * n_probe, (g + 1) * n_probe)
+            err_g = max(
+                float(np.max(np.abs(trn_f[k][sl] - ref_f[k]))) / sc for k, sc in scales.items()
+            )
+            if err_g <= tol_density and rdm_probe is not None:
+                mo_core, mo_act, d1_act, d2_chem, rdm_ref, rdm_scale = rdm_probe
+                n_rp = min(_MAX_RDM_PROBES, n_probe)
+                ao_g = bas.eval_ao(all_pts[g * n_probe : g * n_probe + n_rp])["val"]
+                rdm_g = _eval_rdm2_xc_probe(ao_g, mo_core, mo_act, d1_act, d2_chem)
+                err_g = max(err_g, float(np.max(np.abs(rdm_g - rdm_ref))) / rdm_scale)
+            asym[g] = err_g
+            if err_g <= tol_density:
+                kept.append(g)
+
+        closed = _filter_closed_subgroup(
+            base_sym.operations_bohr, kept, perms=base_sym.atom_permutations
         )
-    rdm_probe = _prepare_rdm2_probe(bas, probes, dm1_mo, dm2_mo, n_core, rdm_ordering, mo_c)
-
-    kept: list[int] = []
-    asym = np.zeros(n_ops, dtype=np.float64)
-    for g in range(n_ops):
-        sl = slice(g * n_probe, (g + 1) * n_probe)
-        err_g = max(float(np.max(np.abs(trn_f[k][sl] - ref_f[k]))) / sc for k, sc in scales.items())
-        if err_g <= tol_density and rdm_probe is not None:
-            mo_core, mo_act, d1_act, d2_chem, rdm_ref, rdm_scale = rdm_probe
-            n_rp = min(_MAX_RDM_PROBES, n_probe)
-            ao_g = bas.eval_ao(all_pts[g * n_probe : g * n_probe + n_rp])["val"]
-            rdm_g = _eval_rdm2_xc_probe(ao_g, mo_core, mo_act, d1_act, d2_chem)
-            err_g = max(err_g, float(np.max(np.abs(rdm_g - rdm_ref))) / rdm_scale)
-        asym[g] = err_g
-        if err_g <= tol_density:
-            kept.append(g)
-
-    closed = _filter_closed_subgroup(
-        base_sym.operations_bohr, kept, perms=base_sym.atom_permutations
-    )
     keep_arr = np.asarray(closed, dtype=np.int32)
     atom_perms = np.ascontiguousarray(base_sym.atom_permutations[keep_arr], dtype=np.int32)
     atom_orbits = _compute_orbits(atom_perms, int(atom_perms.shape[1]))
@@ -636,9 +619,6 @@ def analyze_basin_symmetry(
     labels = tuple(partition.basin_labels(system, b_ids))
 
     if verify_electronic:
-        mo_c = mo_coeff_alpha
-        if mo_c is None and hasattr(wf_or_system, "_data"):
-            mo_c = wf_or_system._data.get("electronic", {}).get("mo_coeff_alpha")
         el_sym, _, max_asym = verify_electronic_symmetry(
             system,
             bas,
@@ -651,7 +631,7 @@ def analyze_basin_symmetry(
             dm2_mo=dm2_mo,
             n_core=n_core,
             rdm_ordering=rdm_ordering,
-            mo_coeff_alpha=mo_c,
+            mo_coeff_alpha=mo_coeff_alpha,
         )
     else:
         el_sym = analyze_symmetry(system, tol_bohr=tol_bohr) if sym is None else sym
