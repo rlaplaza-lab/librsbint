@@ -209,6 +209,7 @@ def test_deeper_grid_1e6_eh_accuracy(he_sto3g_rhf, h2_sto3g_rhf, pyscf_component
                 max_depth=8,
                 max_points=180000,
                 rule_order=6,
+                use_beta_spheres=(label == "He"),
                 use_tail_frusta=True,
             ) as grid,
         ):
