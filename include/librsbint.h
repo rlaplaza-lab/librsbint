@@ -21,11 +21,12 @@ extern "C" {
 #define LIBRSBINT_ERR_INTERNAL     9
 
 /* Feature bitmask returned by librsbint_features() */
-#define LIBRSBINT_FEAT_OPENMP (1 << 0)
-#define LIBRSBINT_FEAT_MPI    (1 << 1)
-#define LIBRSBINT_FEAT_HDF5   (1 << 2)
-#define LIBRSBINT_FEAT_FMM3D  (1 << 3)
-#define LIBRSBINT_FEAT_LIBXC  (1 << 4)
+#define LIBRSBINT_FEAT_OPENMP  (1 << 0)
+#define LIBRSBINT_FEAT_MPI     (1 << 1)
+#define LIBRSBINT_FEAT_HDF5    (1 << 2)
+#define LIBRSBINT_FEAT_FMM3D   (1 << 3)
+#define LIBRSBINT_FEAT_LIBXC   (1 << 4)
+#define LIBRSBINT_FEAT_MOLSYMM (1 << 5)
 
 /* Opaque handle type */
 typedef int64_t librsbint_handle_t;
@@ -485,6 +486,32 @@ int32_t librsbint_set_basin_groups(
     const int64_t *raw_basin_ids,     /* sorted raw basin IDs */
     const int32_t *raw_to_group,      /* 1-based group slot in 1..n_groups for each raw basin */
     int32_t n_groups                  /* number of logical fragment groups; <=0 clears grouping */
+);
+
+/* Point-group symmetry via linked libmolsymm (LIBRSBINT_ERR_NOT_BUILT if built without libmolsymm) */
+int32_t librsbint_system_symmetry(
+    librsbint_handle_t sys_handle,
+    double tol_bohr,
+    char *pg_buf,
+    int32_t pg_buf_len,
+    int32_t *out_order,
+    int32_t *out_symmetry_number,
+    int32_t *out_n_ops,
+    int32_t *out_n_atom_orbits,
+    int32_t *atom_is_rep              /* optional length natom (1=rep, 0=non-rep) or NULL */
+);
+
+/* Set or clear active basin/atom symmetry group action for symmetry-reduced 1e & 2e integration.
+   Pass n_ops <= 0 or nb <= 0 (or NULL pointers) to clear. Permutations are 1-based. */
+int32_t librsbint_set_basin_symmetry(
+    int32_t nb,
+    int32_t natom,
+    int32_t n_ops,
+    const int64_t *basin_ids,         /* length nb */
+    const int32_t *basin_perm,        /* (n_ops, nb) C-order, 1-based */
+    const int32_t *atom_perm,         /* (n_ops, natom) C-order, 1-based */
+    const double *op_rot,             /* (n_ops, 3, 3) C-order input-frame R_g */
+    const double *origin_bohr         /* length 3 */
 );
 
 int32_t librsbint_run_cas_rdm2_iqa(

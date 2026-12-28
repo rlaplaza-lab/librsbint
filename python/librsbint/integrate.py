@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -18,6 +18,9 @@ from ._ffi import _OwnedHandle, check_status, features, get_ffi_and_lib
 from .basins import Partition, _unpack_wf_and_partition, _unpack_wf_or_sbs
 from .model import ElectronicState, GaussianBasis
 from .results import _FluctuationMixin, compute_population_fluctuations, format_delocalization_table
+
+if TYPE_CHECKING:
+    from .symmetry import BasinSymmetry
 
 CUTCELL_MODE_MAP: dict[str, int] = {"off": 0, "implicit": 1, "all": 2}
 RULE_FAMILY_MAP: dict[str, int] = {"tensor_gl": 0, "minimal": 1}
@@ -200,10 +203,27 @@ def integrate_1e(
     state: ElectronicState | None = None,
     *,
     duffy_order: int = 6,
+    use_symmetry: bool = True,
+    symmetry: BasinSymmetry | None = None,
+    symmetry_tol: float = 2e-3,
+    symmetry_density_tol: float = 1e-5,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float]:
     """Integrate 1e observables (N_A, T_A(tau), T_A(lap), V_en(A,K), dipoles) + tail audit."""
+    from .symmetry import active_basin_symmetry, resolve_basin_symmetry
+
     system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
+    bsym = resolve_basin_symmetry(
+        system,
+        partition,
+        bas,
+        st,
+        use_symmetry=use_symmetry,
+        symmetry=symmetry,
+        tol_bohr=symmetry_tol,
+        tol_density=symmetry_density_tol,
+    )
+
     ffi, lib = get_ffi_and_lib()
     natom = system.natom
     out_nb = ffi.new("int32_t *")
@@ -217,27 +237,28 @@ def integrate_1e(
     unass = ffi.new("double *")
     tail = ffi.new("double *")
 
-    check_status(
-        lib.librsbint_integrate_1e(
-            grid.handle,
-            partition.handle,
-            system.handle,
-            bas.handle,
-            st.handle,
-            int(duffy_order),
-            int(max_basins),
-            out_nb,
-            ffi.from_buffer("int64_t *", bids),
-            ffi.from_buffer("double *", pa),
-            ffi.from_buffer("double *", pb),
-            ffi.from_buffer("double *", kt),
-            ffi.from_buffer("double *", kl),
-            ffi.from_buffer("double *", ven),
-            ffi.from_buffer("double *", dip),
-            unass,
-            tail,
+    with active_basin_symmetry(bsym if (use_symmetry or symmetry is not None) else None):
+        check_status(
+            lib.librsbint_integrate_1e(
+                grid.handle,
+                partition.handle,
+                system.handle,
+                bas.handle,
+                st.handle,
+                int(duffy_order),
+                int(max_basins),
+                out_nb,
+                ffi.from_buffer("int64_t *", bids),
+                ffi.from_buffer("double *", pa),
+                ffi.from_buffer("double *", pb),
+                ffi.from_buffer("double *", kt),
+                ffi.from_buffer("double *", kl),
+                ffi.from_buffer("double *", ven),
+                ffi.from_buffer("double *", dip),
+                unass,
+                tail,
+            )
         )
-    )
     nb = _check_max_basins(int(out_nb[0]), max_basins, "integrate_1e")
     return {
         "basin_ids": bids[:nb].copy(),
@@ -261,9 +282,12 @@ def coulomb_matrix(
     backend: str = "auto",
     eps_fmm: float = 1e-7,
     use_multipoles: bool = True,
+    symmetry: BasinSymmetry | None = None,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float | str | bool]:
     """Compute basin Coulomb matrix J_AB using ``'auto'``, ``'direct'``, or ``'fmm'`` backend."""
+    from .symmetry import active_basin_symmetry
+
     ffi, lib = get_ffi_and_lib()
     resolved = resolve_backend(backend)
     b_map = {"direct": 0, "fmm": 1}
@@ -275,20 +299,21 @@ def coulomb_matrix(
     j_buf = np.zeros((max_basins, max_basins), dtype=np.float64)
     e_h = ffi.new("double *")
 
-    check_status(
-        lib.librsbint_coulomb_matrix(
-            grid.handle,
-            basis.handle,
-            state.handle,
-            b_map[resolved],
-            float(eps_fmm),
-            int(max_basins),
-            out_nb,
-            ffi.from_buffer("int64_t *", bids),
-            ffi.from_buffer("double *", j_buf),
-            e_h,
+    with active_basin_symmetry(symmetry):
+        check_status(
+            lib.librsbint_coulomb_matrix(
+                grid.handle,
+                basis.handle,
+                state.handle,
+                b_map[resolved],
+                float(eps_fmm),
+                int(max_basins),
+                out_nb,
+                ffi.from_buffer("int64_t *", bids),
+                ffi.from_buffer("double *", j_buf),
+                e_h,
+            )
         )
-    )
     nb = _check_max_basins(int(out_nb[0]), max_basins, "coulomb_matrix")
     j_mat = j_buf[:nb, :nb].copy()
     return {
@@ -307,10 +332,13 @@ def direct_coulomb(
     basis: GaussianBasis,
     state: ElectronicState,
     *,
+    symmetry: BasinSymmetry | None = None,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float | str | bool]:
     """Compute classical basin Coulomb matrix J_AB using continuous-cell direct reference solver."""
-    return coulomb_matrix(grid, basis, state, backend="direct", max_basins=max_basins)
+    return coulomb_matrix(
+        grid, basis, state, backend="direct", symmetry=symmetry, max_basins=max_basins
+    )
 
 
 def basin_overlaps(
@@ -319,9 +347,12 @@ def basin_overlaps(
     state: ElectronicState,
     *,
     rho_vol_cut: float = 1e-3,
+    symmetry: BasinSymmetry | None = None,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray]:
     """Compute localization indices lambda(A), delocalization delta(A,B), and basin volumes."""
+    from .symmetry import active_basin_symmetry
+
     ffi, lib = get_ffi_and_lib()
     out_nb = ffi.new("int32_t *")
     bids = np.empty(max_basins, dtype=np.int64)
@@ -329,20 +360,21 @@ def basin_overlaps(
     deloc = np.zeros((max_basins, max_basins), dtype=np.float64)
     vols = np.zeros(max_basins, dtype=np.float64)
 
-    check_status(
-        lib.librsbint_basin_overlaps(
-            grid.handle,
-            basis.handle,
-            state.handle,
-            float(rho_vol_cut),
-            int(max_basins),
-            out_nb,
-            ffi.from_buffer("int64_t *", bids),
-            ffi.from_buffer("double *", loc),
-            ffi.from_buffer("double *", deloc),
-            ffi.from_buffer("double *", vols),
+    with active_basin_symmetry(symmetry):
+        check_status(
+            lib.librsbint_basin_overlaps(
+                grid.handle,
+                basis.handle,
+                state.handle,
+                float(rho_vol_cut),
+                int(max_basins),
+                out_nb,
+                ffi.from_buffer("int64_t *", bids),
+                ffi.from_buffer("double *", loc),
+                ffi.from_buffer("double *", deloc),
+                ffi.from_buffer("double *", vols),
+            )
         )
-    )
     nb = _check_max_basins(int(out_nb[0]), max_basins, "basin_overlaps")
     return {
         "basin_ids": bids[:nb].copy(),
@@ -455,11 +487,27 @@ def integrate_basins(
     rule_order: int | None = None,
     duffy_order: int = 6,
     rho_vol_cut: float = 1e-3,
+    use_symmetry: bool = True,
+    symmetry: BasinSymmetry | None = None,
+    symmetry_tol: float = 2e-3,
+    symmetry_density_tol: float = 1e-5,
     max_basins: int = 256,
 ) -> BasinResults:
     """Integrate 1e observables, delocalization indices, and covariances on any partition."""
-    _, system, bas, st, part = _unpack_wf_and_partition(
+    from .symmetry import resolve_basin_symmetry, symmetry_metadata
+
+    _wf_obj, system, bas, st, part = _unpack_wf_and_partition(
         wf_or_system, basis_or_partition, state, partition, caller="integrate_basins"
+    )
+    active_bsym = resolve_basin_symmetry(
+        system,
+        part,
+        bas,
+        st,
+        use_symmetry=use_symmetry,
+        symmetry=symmetry,
+        tol_bohr=symmetry_tol,
+        tol_density=symmetry_density_tol,
     )
 
     owns_grid = grid is None
@@ -490,14 +538,27 @@ def integrate_basins(
             bas,
             st,
             duffy_order=duffy_order,
+            use_symmetry=active_bsym is not None,
+            symmetry=active_bsym,
             max_basins=max_basins,
         )
-        ovlp = basin_overlaps(active_grid, bas, st, rho_vol_cut=rho_vol_cut, max_basins=max_basins)
+        ovlp = basin_overlaps(
+            active_grid,
+            bas,
+            st,
+            rho_vol_cut=rho_vol_cut,
+            symmetry=active_bsym,
+            max_basins=max_basins,
+        )
 
         bids = np.asarray(res1e["basin_ids"], dtype=np.int64)
         loc_aligned, deloc_aligned, vol_aligned = align_basin_overlaps(bids, ovlp)
         labels = part.basin_labels(system, bids)
         ginfo = active_grid.info()
+        meta: dict[str, Any] = {
+            "rho_vol_cut": float(rho_vol_cut),
+            **symmetry_metadata(active_bsym, int(bids.size)),
+        }
         return BasinResults(
             partition_kind=part.kind,
             basin_ids=bids.copy(),
@@ -520,7 +581,7 @@ def integrate_basins(
                 "est_err_smooth": float(ginfo["est_err_smooth"]),
                 "est_err_geometry": float(ginfo["est_err_geometry"]),
             },
-            metadata={"rho_vol_cut": float(rho_vol_cut)},
+            metadata=meta,
         )
     finally:
         if owns_grid:

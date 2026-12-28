@@ -104,6 +104,28 @@ class Wavefunction:
 
         return Partition.from_field(self, field, **kwargs)
 
+    def symmetry(
+        self,
+        *,
+        tol_bohr: float = 2e-3,
+        tol_density: float = 1e-5,
+        verify_electronic: bool = True,
+        subgroup: str | None = None,
+    ) -> Any:
+        """Analyze molecular and (optionally) electronic symmetry via ``libmolsymm``."""
+        from .symmetry import analyze_symmetry, verify_electronic_symmetry
+
+        info = analyze_symmetry(self.system, tol_bohr=tol_bohr, subgroup=subgroup)
+        if not verify_electronic:
+            return info
+        el_info, _, _ = verify_electronic_symmetry(
+            self,
+            sym=info,
+            tol_bohr=tol_bohr,
+            tol_density=tol_density,
+        )
+        return el_info
+
     def describe_partition(self, partition: Any, **kwargs: Any) -> Any:
         """Inspect discovered basins in ``partition`` (IDs, labels, coords, optional 1e stats)."""
         return partition.describe(self, **kwargs)

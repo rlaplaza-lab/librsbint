@@ -520,6 +520,7 @@ class Results(_FluctuationMixin):
         *,
         expected_electrons: float | None = None,
         reference_e_total: float | None = None,
+        symmetry: Any | None = None,
     ) -> dict[str, float]:
         """Compute conservation, symmetry, gauge, and delocalization sum-rule audits."""
         nb = self.basin_ids.size
@@ -552,7 +553,17 @@ class Results(_FluctuationMixin):
             out["electrons_err"] = abs(out["total_electrons"] - float(expected_electrons))
         if reference_e_total is not None:
             out["ref_energy_diff"] = abs(out["total_e_components"] - float(reference_e_total))
+        if symmetry is not None:
+            from .symmetry import audit_results_symmetry
+
+            out.update(audit_results_symmetry(self, symmetry))
         return out
+
+    def symmetrize(self, symmetry: Any) -> Results:
+        """Return a new :class:`Results` averaged over ``libmolsymm`` basin/pair symmetry orbits."""
+        from .symmetry import symmetrize_results
+
+        return symmetrize_results(self, symmetry)
 
     def summary_table(self, *, units: str = "hartree") -> str:
         """Format a human-readable summary table of basin populations and IQA energies."""

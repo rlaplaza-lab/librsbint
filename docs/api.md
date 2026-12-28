@@ -184,7 +184,8 @@ All NumPy arrays stored on `Results` are strictly in **atomic units** (bohr, Har
 | `res.interaction_table(min_abs_e=0.0, units="hartree")` | `str` | Sorted pairwise interaction table |
 | `res.group(groups, unmapped="error")` | `Results` | Exact post-hoc fragment regrouping without re-integrating |
 | `res.coarsen("aim" \| "elf")` | `dict[str, ndarray]` | Exact projection of `aim+elf` results onto a parent partition axis |
-| `res.audit(expected_electrons=..., reference_e_total=...)` | `dict[str, float]` | Conservation, symmetry, kinetic-gauge, and delocalization audits |
+| `res.audit(expected_electrons=..., reference_e_total=..., symmetry=...)` | `dict[str, float]` | Conservation, point-group orbit symmetry, kinetic-gauge, and delocalization audits |
+| `res.symmetrize(symmetry)` | `Results` | Post-hoc orbit-averaging across `libmolsymm` basin and pair symmetry orbits |
 | `res.to_hdf5(path)` / `Results.from_hdf5(path)` | `Path` / `Results` | Atomic HDF5 archive write and full reload for offline analysis |
 
 ---
@@ -278,3 +279,30 @@ Localization indices $\lambda(A)$, delocalization indices $\delta(A,B)$, populat
 - **From any IQA `Results`** (including post-hoc `res.group(...)`): access `res.loc_idx`, `res.deloc_matrix`, `res.variance`, `res.relative_fluctuation`, `res.covariance_matrix`, and `print(res.delocalization_table())`.
 - **Fast 1e-only integration (no 2e IQA)**: `wf.integrate_basins(part, quality="standard")` (or `lr.integrate_basins(...)`) returns a `BasinResults` object with populations, volumes, $T_A$, $\lambda(A)$, $\delta(A,B)$, $\sigma^2$, $\lambda_F$, `covariance_matrix`, `summary_table()`, `delocalization_table()`, and `to_hdf5(path)` for any partition.
 - **ELF synaptic convenience wrapper**: `lr.integrate_elf(...)` / `wf.integrate_elf(...)` wraps ELF basin integration with core/valence/lone-pair synaptic classification (`classify_elf_basins`) and optional QTAIM $\cap$ ELF bond polarity decomposition (`include_qtaim_intersection=True`).
+
+### Point-Group Symmetry (`libmolsymm`) & Symmetry-Reduced IQA
+
+All point-group detection, symmetry operations, subgroups, atom-orbit fragmentation, coordinate symmetrization, and continuous symmetry measures delegate to [`libmolsymm`](https://github.com/rlaplaza-lab/libmolsymm) (required in Python; optional CMake dependency `-DMOLSYMM_ROOT=...` for native Fortran/C builds):
+
+```python
+with lr.load("c6h6.fchk") as wf, wf.partition("aim") as part:
+    sym = wf.symmetry()              # libmolsymm detection + electronic density verification
+    bsym = part.symmetry(wf)         # verified basin & pair symmetry orbits
+    print(sym.summary(), bsym.orbit_labels(), f"speedup={bsym.speedup_factor:.1f}x")
+
+    # Symmetry reduction is ON by default (use_symmetry=True), reducing 1e & 2e work to 1 basin per orbit:
+    res = wf.run_iqa(part, method="hf")
+    print(res.audit(symmetry=bsym))  # exact H-invariance (< 1e-12)
+
+    # Opt out when diagnosing raw octree discretization asymmetry:
+    res_raw = wf.run_iqa(part, method="hf", use_symmetry=False)
+    res_avg = res_raw.symmetrize(bsym)
+```
+
+Key entry points:
+- `System.point_group`, `System.symmetry(tol_bohr=2e-3, subgroup=None)` (`lr.analyze_symmetry`)
+- `Wavefunction.symmetry(tol_bohr=2e-3, tol_density=1e-5, verify_electronic=True)` (`lr.verify_electronic_symmetry`)
+- `Partition.symmetry(wf, ...)` (`lr.analyze_basin_symmetry`) returning `BasinSymmetry` (`basin_orbits`, `basin_representatives`, `pair_orbits`, `speedup_factor`)
+- `lr.symmetrize_geometry(...)`, `lr.continuous_symmetry_measure(...)` (`libmolsymm >= 3.3`), `Results.audit(symmetry=...)`, `Results.symmetrize(symmetry)`
+- Default-on `use_symmetry=True` (with safe automatic fallback for $C_1$, broken-symmetry spin/2-RDM states, implicit domains, or symmetry-breaking `basin_groups`) on `run_iqa`, `integrate_basins`, `integrate_elf`, and `integrate_1e`.
+- Native C ABI: `LIBRSBINT_FEAT_MOLSYMM`, `librsbint_system_symmetry(...)`, and `librsbint_set_basin_symmetry(...)`.

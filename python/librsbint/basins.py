@@ -1184,6 +1184,31 @@ class Partition(_OwnedHandle):
             diagnostics=diag,
         )
 
+    def symmetry(
+        self,
+        wf_or_system: Any,
+        basis: GaussianBasis | None = None,
+        state: ElectronicState | None = None,
+        *,
+        tol_bohr: float = 2e-3,
+        tol_density: float = 1e-5,
+        tol_basin_bohr: float = 0.20,
+        verify_electronic: bool = True,
+    ) -> Any:
+        """Analyze verified point-group symmetry and basin orbits via ``libmolsymm``."""
+        from .symmetry import analyze_basin_symmetry
+
+        return analyze_basin_symmetry(
+            wf_or_system,
+            self,
+            basis,
+            state,
+            tol_bohr=tol_bohr,
+            tol_density=tol_density,
+            tol_basin_bohr=tol_basin_bohr,
+            verify_electronic=verify_electronic,
+        )
+
     def critical_points(
         self,
         *,

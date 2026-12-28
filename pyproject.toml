@@ -37,6 +37,7 @@ dependencies = [
     "scipy>=1.10",
     "h5py>=3.8",
     "cffi>=1.15",
+    "libmolsymm>=3.2",
 ]
 
 [project.urls]

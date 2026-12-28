@@ -83,7 +83,8 @@ def test_hf_iqa_reconstruction_and_fmm_consistency(
             assert np.allclose(res.x_matrix, -0.5 * res.j_matrix, atol=1e-6)
 
         if lr.features()["fmm3d"] and label in ("He", "H2"):
-            x_dir = lr.hf_exchange(grid, wf.basis, wf.state, backend="direct")
+            bsym = qtaim.symmetry(wf) if res.metadata.get("symmetry_used") else None
+            x_dir = lr.hf_exchange(grid, wf.basis, wf.state, backend="direct", symmetry=bsym)
             assert np.max(np.abs(res.x_matrix - x_dir["x_matrix"])) < 1e-6
 
         res_h5 = tmp_path / f"{label}_results.h5"

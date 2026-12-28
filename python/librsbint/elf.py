@@ -231,13 +231,30 @@ def integrate_elf(
     functional: str | None = None,
     include_qtaim_intersection: bool = False,
     qtaim_ngrid_axis: int = 9,
+    use_symmetry: bool = True,
+    symmetry: Any | None = None,
+    symmetry_tol: float = 2e-3,
+    symmetry_density_tol: float = 1e-5,
     max_basins: int = 256,
 ) -> ELFResults:
     """Integrate 1e properties, delocalization/covariance, and synaptic labels on ELF basins."""
+    from .symmetry import resolve_basin_symmetry, symmetry_metadata
+
     system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
     owns_part = partition is None
     elf_part = Partition.elf(system, bas, st, ngrid_axis=ngrid_axis) if owns_part else partition
     assert elf_part is not None
+
+    active_bsym = resolve_basin_symmetry(
+        system,
+        elf_part,
+        bas,
+        st,
+        use_symmetry=use_symmetry,
+        symmetry=symmetry,
+        tol_bohr=symmetry_tol,
+        tol_density=symmetry_density_tol,
+    )
 
     owns_grid = grid is None
     active_grid: Grid | None = None
@@ -279,9 +296,18 @@ def integrate_elf(
             bas,
             st,
             duffy_order=duffy_order,
+            use_symmetry=active_bsym is not None,
+            symmetry=active_bsym,
             max_basins=max_basins,
         )
-        ovlp = basin_overlaps(active_grid, bas, st, rho_vol_cut=rho_vol_cut, max_basins=max_basins)
+        ovlp = basin_overlaps(
+            active_grid,
+            bas,
+            st,
+            rho_vol_cut=rho_vol_cut,
+            symmetry=active_bsym,
+            max_basins=max_basins,
+        )
 
         bids = np.asarray(res1e["basin_ids"], dtype=np.int64)
         nb = bids.size
@@ -318,6 +344,8 @@ def integrate_elf(
                 eps_fmm=eps_fmm,
                 duffy_order=duffy_order,
                 nuclear_policy="separate",
+                use_symmetry=active_bsym is not None,
+                symmetry=active_bsym,
                 max_basins=max_basins,
             )
 
@@ -357,6 +385,11 @@ def integrate_elf(
                     qtaim_elf.setdefault(lbl, {})[int(q_id)] = float(pop)
 
         ginfo = active_grid.info()
+        elf_meta: dict[str, Any] = {
+            "rho_vol_cut": float(rho_vol_cut),
+            "ngrid_axis": int(ngrid_axis),
+            **symmetry_metadata(active_bsym, int(bids.size)),
+        }
         return ELFResults(
             basin_ids=bids.copy(),
             labels=labels,
@@ -383,7 +416,7 @@ def integrate_elf(
             },
             iqa=iqa_res,
             qtaim_elf_populations=qtaim_elf,
-            metadata={"rho_vol_cut": float(rho_vol_cut), "ngrid_axis": int(ngrid_axis)},
+            metadata=elf_meta,
         )
     finally:
         if owns_grid and active_grid is not None:

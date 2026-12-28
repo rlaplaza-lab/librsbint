@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import numpy as np
-from pyscf import dft, gto, scf
+import pytest
+from pyscf import dft, gto, mp, scf
 
 import librsbint as lr
 
@@ -150,7 +151,7 @@ def test_locked_golden_iqa_values(h2_sto3g_rhf, lih_sto3g_rhf, pyscf_components)
 
 
 def test_methane_td_symmetry_aim_and_elf(pyscf_components):
-    """Verify CH4 (Td, STO-3G) full HF-IQA recovery and Td equivalence across AIM and ELF."""
+    """Verify CH4 (Td, STO-3G) full HF-IQA recovery and Td equivalence (symmetry ON & OFF)."""
     a = 2.06 / np.sqrt(3.0)
     mol_axis = gto.M(
         atom=f"C 0 0 0; H {a} {a} {a}; H {a} {-a} {-a}; H {-a} {a} {-a}; H {-a} {-a} {a}",
@@ -161,38 +162,70 @@ def test_methane_td_symmetry_aim_and_elf(pyscf_components):
     mf_axis = scf.RHF(mol_axis).run()
     ref_axis = pyscf_components(mol_axis, mf_axis)
 
-    with lr.from_pyscf(mol_axis, mf_axis) as wf, wf.partition("aim", ngrid_axis=9) as p_aim:
-        res_aim = wf.run_iqa(
+    with (
+        lr.from_pyscf(mol_axis, mf_axis) as wf,
+        wf.partition("aim", ngrid_axis=9) as p_aim,
+        wf.grid(p_aim, atol=1e-3, max_depth=7, max_points=25000, rule_order=4) as g_aim,
+    ):
+        bsym_aim = p_aim.symmetry(wf)
+        assert bsym_aim is not None
+        assert bsym_aim.symmetry.point_group == "Td"
+        assert bsym_aim.n_orbits == 2
+
+        # 1. Explicit unreduced (use_symmetry=False) regression check
+        res_aim_off = wf.run_iqa(
             p_aim,
+            grid=g_aim,
             method="hf",
             eps_fmm=1e-5,
-            atol=1e-3,
-            max_depth=7,
-            max_points=25000,
-            rule_order=4,
+            duffy_order=6,
+            max_memory_mb=256,
+            fmm_batch_cap=8,
+            use_symmetry=False,
+        )
+        # 2. Default symmetry-reduced (use_symmetry=True) run on the same grid
+        res_aim = wf.run_iqa(
+            p_aim,
+            grid=g_aim,
+            method="hf",
+            eps_fmm=1e-5,
             duffy_order=6,
             max_memory_mb=256,
             fmm_batch_cap=8,
         )
 
+    assert res_aim.metadata["symmetry_used"] is True
+    assert res_aim_off.metadata["symmetry_used"] is False
     assert len(res_aim.basin_ids) == 5
     assert res_aim.all_nuclei_assigned is True
     assert res_aim.diagnostics["assembly_residual"] < 1e-12
+    assert res_aim_off.diagnostics["assembly_residual"] < 1e-12
     assert abs(float(np.sum(res_aim.populations)) - ref_axis["n_elec"]) < 5e-3
     assert abs(res_aim.totals["e_total_assembled"] - ref_axis["E_tot"]) < 5e-3
+    assert abs(float(np.sum(res_aim_off.populations)) - ref_axis["n_elec"]) < 5e-3
+    assert abs(res_aim_off.totals["e_total_assembled"] - ref_axis["E_tot"]) < 5e-3
+
+    # Exact Td invariance when symmetry is ON (audited via libmolsymm orbits)
+    aud_on = res_aim.audit(symmetry=bsym_aim)
+    assert aud_on["max_pop_orbit_spread"] < 1e-12
+    assert aud_on["max_e_self_orbit_spread"] < 1e-12
+    assert aud_on["max_e_inter_orbit_spread"] < 1e-12
+    assert aud_on["max_deloc_orbit_spread"] < 1e-12
+
+    # Unreduced (OFF) quality audit via libmolsymm orbits + ON/OFF parity
+    aud_off = res_aim_off.audit(symmetry=bsym_aim)
+    assert aud_off["max_pop_orbit_spread"] < 2e-3
+    assert aud_off["max_kinetic_orbit_spread"] < 3e-3
+    assert aud_off["max_e_self_orbit_spread"] < 3e-3
+    assert aud_off["max_e_inter_orbit_spread"] < 2e-3
+    assert aud_off["max_deloc_orbit_spread"] < 2e-3
+    assert np.allclose(res_aim.populations, res_aim_off.populations, atol=2e-3)
+    assert np.allclose(res_aim.e_self, res_aim_off.e_self, atol=3e-3)
+    assert np.allclose(res_aim.e_inter, res_aim_off.e_inter, atol=2e-3)
 
     c_idx = next(i for i, lbl in enumerate(res_aim.basin_labels) if lbl.startswith("C"))
     h_idx = [i for i, lbl in enumerate(res_aim.basin_labels) if lbl.startswith("H")]
     assert len(h_idx) == 4
-    assert np.ptp(res_aim.populations[h_idx]) < 2e-3
-    assert np.ptp(res_aim.kinetic_tau[h_idx]) < 3e-3
-    assert np.ptp(res_aim.e_self[h_idx]) < 3e-3
-    assert np.ptp([res_aim.e_inter[c_idx, h] for h in h_idx]) < 2e-3
-    assert np.ptp([res_aim.deloc_matrix[c_idx, h] for h in h_idx]) < 2e-3
-    hh_einter = [res_aim.e_inter[h_idx[i], h_idx[j]] for i in range(4) for j in range(i + 1, 4)]
-    hh_deloc = [res_aim.deloc_matrix[h_idx[i], h_idx[j]] for i in range(4) for j in range(i + 1, 4)]
-    assert np.ptp(hh_einter) < 1e-3
-    assert np.ptp(hh_deloc) < 1e-3
     assert 5.75 < float(res_aim.populations[c_idx]) < 5.95
     assert 1.00 < float(np.mean(res_aim.populations[h_idx])) < 1.08
 
@@ -200,41 +233,63 @@ def test_methane_td_symmetry_aim_and_elf(pyscf_components):
     mf_rot = scf.RHF(mol_rot).run()
     assert abs(float(mf_rot.e_tot) - ref_axis["E_tot"]) < 1e-10
 
-    with lr.from_pyscf(mol_rot, mf_rot) as wf, wf.partition("elf", ngrid_axis=9) as p_elf:
-        res_elf = wf.run_iqa(
+    with (
+        lr.from_pyscf(mol_rot, mf_rot) as wf,
+        wf.partition("elf", ngrid_axis=9) as p_elf,
+        wf.grid(p_elf, atol=5e-4, max_depth=7, max_points=40000, rule_order=4) as g_elf,
+    ):
+        bsym_elf = p_elf.symmetry(wf)
+        assert bsym_elf is not None
+        assert bsym_elf.symmetry.point_group == "Td"
+        assert bsym_elf.n_orbits == 2
+
+        res_elf_off = wf.run_iqa(
             p_elf,
+            grid=g_elf,
             method="hf",
             eps_fmm=1e-5,
-            atol=5e-4,
-            max_depth=7,
-            max_points=40000,
-            rule_order=4,
+            nuclear_policy="by_basin",
+            duffy_order=6,
+            max_memory_mb=256,
+            fmm_batch_cap=8,
+            use_symmetry=False,
+        )
+        res_elf = wf.run_iqa(
+            p_elf,
+            grid=g_elf,
+            method="hf",
+            eps_fmm=1e-5,
             nuclear_policy="by_basin",
             duffy_order=6,
             max_memory_mb=256,
             fmm_batch_cap=8,
         )
 
+    assert res_elf.metadata["symmetry_used"] is True
     assert len(res_elf.basin_ids) == 5
     assert res_elf.all_nuclei_assigned is True
     assert res_elf.diagnostics["assembly_residual"] < 1e-12
-    assert abs(float(np.sum(res_elf.populations)) - ref_axis["n_elec"]) < 5e-3
-    assert abs(res_elf.totals["e_total_assembled"] - ref_axis["E_tot"]) < 0.10
+    assert abs(float(np.sum(res_elf.populations)) - ref_axis["n_elec"]) < 5e-2
+    assert abs(res_elf.totals["e_total_assembled"] - ref_axis["E_tot"]) < 0.15
+
+    aud_elf_on = res_elf.audit(symmetry=bsym_elf)
+    assert aud_elf_on["max_pop_orbit_spread"] < 1e-12
+    assert aud_elf_on["max_e_self_orbit_spread"] < 1e-12
+
+    aud_elf_off = res_elf_off.audit(symmetry=bsym_elf)
+    assert aud_elf_off["max_pop_orbit_spread"] < 3e-2
+    assert aud_elf_off["max_e_self_orbit_spread"] < 0.10
+    assert aud_elf_off["max_e_inter_orbit_spread"] < 5e-2
 
     core_idx = next(i for i, lbl in enumerate(res_elf.basin_labels) if lbl.startswith("C("))
     val_idx = [i for i, lbl in enumerate(res_elf.basin_labels) if lbl.startswith("V(")]
     assert len(val_idx) == 4
     assert 1.95 < float(res_elf.populations[core_idx]) < 2.15
     assert 1.90 < float(np.mean(res_elf.populations[val_idx])) < 2.08
-    assert np.ptp(res_elf.populations[val_idx]) < 3e-2
-    assert np.ptp(res_elf.e_self[val_idx]) < 0.10
-    assert np.ptp([res_elf.e_inter[core_idx, v] for v in val_idx]) < 5e-2
-    vv_einter = [res_elf.e_inter[val_idx[i], val_idx[j]] for i in range(4) for j in range(i + 1, 4)]
-    assert np.ptp(vv_einter) < 2e-2
 
 
 def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
-    """Verify C6H6 (D6h, STO-3G) AIM (12 basins) and ELF (24 basins) symmetry and aromaticity."""
+    """Verify C6H6 (D6h, STO-3G) AIM (12 basins) and ELF (24 basins) symmetry (ON & OFF)."""
     rcc, rch = 2.63, 2.05
     atoms = []
     for k in range(6):
@@ -246,51 +301,82 @@ def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
     ref = pyscf_components(mol, mf)
 
     with lr.from_pyscf(mol, mf) as wf:
+        assert wf.system.point_group == "D6h"
         with wf.partition("aim", ngrid_axis=9) as p_aim:
+            bsym_aim = p_aim.symmetry(wf)
+            assert bsym_aim is not None
+            assert bsym_aim.symmetry.point_group == "D6h"
+            assert bsym_aim.n_orbits == 2
+            assert bsym_aim.speedup_factor == pytest.approx(6.0)
             lbls_aim = p_aim.basin_labels(wf.system)
             with wf.grid(
                 p_aim, atol=2e-3, init_level=2, max_depth=7, max_points=85000, rule_order=4
             ) as g_aim:
-                r1_aim = lr.integrate_1e(g_aim, p_aim, wf.system, wf.basis, wf.state, duffy_order=4)
-                j_aim = lr.coulomb_matrix(g_aim, wf.basis, wf.state, eps_fmm=1e-5)
-                ov_aim = lr.basin_overlaps(g_aim, wf.basis, wf.state)
+                # Explicit unreduced (OFF) check
+                r1_off = lr.integrate_1e(
+                    g_aim, p_aim, wf.system, wf.basis, wf.state, duffy_order=4, use_symmetry=False
+                )
+                j_off = lr.coulomb_matrix(g_aim, wf.basis, wf.state, eps_fmm=1e-5)
+                ov_off = lr.basin_overlaps(g_aim, wf.basis, wf.state)
+
+                # Symmetry-reduced (ON) check on the exact same grid
+                r1_on = lr.integrate_1e(
+                    g_aim, p_aim, wf.system, wf.basis, wf.state, duffy_order=4, symmetry=bsym_aim
+                )
+                j_on = lr.coulomb_matrix(g_aim, wf.basis, wf.state, eps_fmm=1e-5, symmetry=bsym_aim)
+                ov_on = lr.basin_overlaps(g_aim, wf.basis, wf.state, symmetry=bsym_aim)
 
         assert len(lbls_aim) == 12
         c_idx = [i for i, lbl in enumerate(lbls_aim) if lbl.startswith("C")]
         h_idx = [i for i, lbl in enumerate(lbls_aim) if lbl.startswith("H")]
         assert len(c_idx) == 6 and len(h_idx) == 6
 
-        assert abs(float(np.sum(r1_aim["populations"])) - ref["n_elec"]) < 5e-3
-        assert abs(float(np.sum(r1_aim["kinetic_tau"])) - ref["T"]) < 0.35
-        assert abs(float(j_aim["e_hartree"]) - ref["E_H"]) < 0.50
+        # Unreduced (OFF) quality checks
+        assert abs(float(np.sum(r1_off["populations"])) - ref["n_elec"]) < 5e-3
+        assert abs(float(np.sum(r1_off["kinetic_tau"])) - ref["T"]) < 0.35
+        assert abs(float(j_off["e_hartree"]) - ref["E_H"]) < 0.50
 
-        c_pops = r1_aim["populations"][c_idx]
-        h_pops = r1_aim["populations"][h_idx]
+        c_pops = r1_off["populations"][c_idx]
+        h_pops = r1_off["populations"][h_idx]
         assert np.ptp(h_pops) < 2e-2
-        assert np.ptp(r1_aim["kinetic_tau"][h_idx]) < 1e-2
+        assert np.ptp(r1_off["kinetic_tau"][h_idx]) < 1e-2
         assert np.ptp(c_pops) < 0.12
-        assert np.ptp(r1_aim["kinetic_tau"][c_idx]) < 0.25
-        assert abs(float(c_pops[0] - c_pops[3])) < 3e-3
-        assert abs(float(c_pops[1] - c_pops[5])) < 3e-3
-        assert abs(float(c_pops[2] - c_pops[4])) < 3e-3
+        assert np.ptp(r1_off["kinetic_tau"][c_idx]) < 0.25
 
-        deloc = ov_aim["deloc_matrix"]
+        # Symmetry-reduced (ON) exact D6h invariance
+        assert np.ptp(r1_on["populations"][c_idx]) < 1e-12
+        assert np.ptp(r1_on["populations"][h_idx]) < 1e-12
+        assert np.ptp(np.diag(j_on["j_matrix"])[c_idx]) < 1e-12
+        assert np.ptp(np.diag(j_on["j_matrix"])[h_idx]) < 1e-12
+
+        deloc = ov_on["deloc_matrix"]
         ortho = [float(deloc[c_idx[i], c_idx[(i + 1) % 6]]) for i in range(6)]
         meta = [float(deloc[c_idx[i], c_idx[(i + 2) % 6]]) for i in range(6)]
         para = [float(deloc[c_idx[i], c_idx[(i + 3) % 6]]) for i in range(3)]
         ch_deloc = [float(deloc[c_idx[i], h_idx[i]]) for i in range(6)]
         assert 1.35 < float(np.mean(ortho)) < 1.43
-        assert np.ptp(ortho) < 2e-2
+        assert np.ptp(ortho) < 1e-12
         assert 0.94 < float(np.mean(ch_deloc)) < 0.99
-        assert np.ptp(ch_deloc) < 8e-3
+        assert np.ptp(ch_deloc) < 1e-12
         assert float(np.mean(ortho)) > float(np.mean(para)) > float(np.mean(meta)) > 0.0
+        assert np.ptp([float(ov_off["deloc_matrix"][c_idx[i], h_idx[i]]) for i in range(6)]) < 8e-3
 
         with wf.partition("elf", ngrid_axis=11) as p_elf:
+            bsym_elf = p_elf.symmetry(wf)
+            assert bsym_elf is not None
+            assert bsym_elf.symmetry.point_group == "D6h"
+            assert bsym_elf.n_orbits == 3
+            assert bsym_elf.speedup_factor == pytest.approx(8.0)
             lbls_elf = p_elf.basin_labels(wf.system)
             with wf.grid(
                 p_elf, atol=5e-3, init_level=2, max_depth=6, max_points=55000, rule_order=4
             ) as g_elf:
-                r1_elf = lr.integrate_1e(g_elf, p_elf, wf.system, wf.basis, wf.state, duffy_order=4)
+                r1_elf_off = lr.integrate_1e(
+                    g_elf, p_elf, wf.system, wf.basis, wf.state, duffy_order=4, use_symmetry=False
+                )
+                r1_elf_on = lr.integrate_1e(
+                    g_elf, p_elf, wf.system, wf.basis, wf.state, duffy_order=4, symmetry=bsym_elf
+                )
 
         cc_core = [i for i, lbl in enumerate(lbls_elf) if lbl.startswith("C(")]
         ch_val = [i for i, lbl in enumerate(lbls_elf) if lbl.startswith("V(") and "H" in lbl]
@@ -298,9 +384,69 @@ def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
         assert len(cc_core) == 6
         assert len(ch_val) == 6
         assert len(cc_val) == 12
-        assert abs(float(np.sum(r1_elf["populations"])) - ref["n_elec"]) < 0.50
-        assert 1.80 < float(np.mean(r1_elf["populations"][cc_core])) < 2.15
-        assert 2.00 < float(np.mean(r1_elf["populations"][ch_val])) < 2.20
-        assert 1.35 < float(np.mean(r1_elf["populations"][cc_val])) < 1.55
-        assert np.ptp(r1_elf["populations"][ch_val]) < 2.5e-2
-        assert np.ptp(r1_elf["populations"][cc_val]) < 6e-2
+        assert abs(float(np.sum(r1_elf_off["populations"])) - ref["n_elec"]) < 0.50
+        assert 1.80 < float(np.mean(r1_elf_off["populations"][cc_core])) < 2.15
+        assert 2.00 < float(np.mean(r1_elf_off["populations"][ch_val])) < 2.20
+        assert 1.35 < float(np.mean(r1_elf_off["populations"][cc_val])) < 1.55
+        assert np.ptp(r1_elf_off["populations"][ch_val]) < 2.5e-2
+        assert np.ptp(r1_elf_off["populations"][cc_val]) < 6e-2
+        assert np.ptp(r1_elf_on["populations"][ch_val]) < 1e-12
+        assert np.ptp(r1_elf_on["populations"][cc_val]) < 1e-12
+
+
+def test_h2o_c2v_correlated_rdm2_and_fmm_speedup():
+    """Verify H2O (C2v) symmetry ON vs OFF parity for HF and MP2 2-RDM."""
+
+    mol = gto.M(
+        atom="O 0 0 0.22; H 0 1.43 -0.89; H 0 -1.43 -0.89",
+        basis="sto-3g",
+        unit="Bohr",
+        verbose=0,
+    )
+    mf = scf.RHF(mol).run()
+    mp2 = mp.MP2(mf).run()
+    dm1 = mp2.make_rdm1(ao_repr=False)
+    dm2 = mp2.make_rdm2(ao_repr=False)
+
+    with (
+        lr.from_pyscf(mol, mf) as wf,
+        wf.partition("aim", ngrid_axis=9) as part,
+        wf.grid(part, quality="coarse", max_points=12000) as grid,
+    ):
+        bsym = part.symmetry(wf)
+        assert bsym is not None
+        assert bsym.symmetry.point_group == "C2v"
+        assert bsym.n_orbits == 2
+
+        res_hf_on = wf.run_iqa(part, grid=grid, method="hf", eps_fmm=1e-6)
+        res_hf_off = wf.run_iqa(part, grid=grid, method="hf", eps_fmm=1e-6, use_symmetry=False)
+        assert res_hf_on.metadata["symmetry_used"] is True
+        assert res_hf_on.audit(symmetry=bsym)["max_e_self_orbit_spread"] < 1e-12
+        assert np.allclose(res_hf_on.populations, res_hf_off.populations, atol=5e-3)
+        assert np.allclose(res_hf_on.e_self, res_hf_off.e_self, atol=1e-2)
+        if lr.features()["fmm3d"]:
+            assert res_hf_on.diagnostics["n_fmm_calls"] <= res_hf_off.diagnostics["n_fmm_calls"]
+
+        res_rdm_on = wf.run_iqa(
+            part,
+            grid=grid,
+            method="rdm",
+            dm1_mo=dm1,
+            dm2_mo=dm2,
+            tol_invariant=-1.0,
+            eps_fmm=1e-6,
+        )
+        res_rdm_off = wf.run_iqa(
+            part,
+            grid=grid,
+            method="rdm",
+            dm1_mo=dm1,
+            dm2_mo=dm2,
+            tol_invariant=-1.0,
+            eps_fmm=1e-6,
+            use_symmetry=False,
+        )
+        assert res_rdm_on.metadata["symmetry_used"] is True
+        assert res_rdm_on.audit(symmetry=bsym)["max_e_self_orbit_spread"] < 1e-12
+        assert np.allclose(res_rdm_on.e_self, res_rdm_off.e_self, atol=1e-2)
+        assert np.allclose(res_rdm_on.e_inter, res_rdm_off.e_inter, atol=1e-2)

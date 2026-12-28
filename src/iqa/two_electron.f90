@@ -6,6 +6,8 @@ module librsbint_two_electron
   use librsbint_orbitals,         only: electronic_state_t
   use librsbint_density,          only: eval_density_batch
   use librsbint_adaptive,         only: quadrature_t
+  use librsbint_symmetry,         only: basin_symmetry_t, symmetry_matches_basins, &
+                                        symmetry_expand_basin_matrix
   use librsbint_nearfield,        only: nearfield_kernel_t, nearfield_kernel_init, &
                                         nearfield_graph_t, nearfield_graph_build
   use librsbint_analytic_potential, only: eval_analytic_esp_batch
@@ -31,7 +33,7 @@ contains
                                      backend, eps_fmm, perf, localize_mos, eps_screen, &
                                      max_mem_mb, fmm_batch_cap, slot_of_pt_in, mpi_ctx, &
                                      screen_report, use_multipoles, use_analytic_rowsum, &
-                                     isdf_mode, isdf_rank_factor)
+                                     isdf_mode, isdf_rank_factor, sym_in)
     type(quadrature_t),       intent(in)    :: quad
     type(gaussian_basis_t),   intent(in)    :: basis
     type(electronic_state_t), intent(in)    :: state
@@ -48,15 +50,18 @@ contains
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(screening_report_t), intent(out),   optional :: screen_report
+    type(basin_symmetry_t),   intent(in),    optional :: sym_in
 
     type(nearfield_kernel_t), target :: kern
     type(nearfield_graph_t),  target :: graph
-    real(dp),     allocatable :: rho_tot(:), ra(:), rb(:), v_esp(:), row_tot(:)
+    real(dp),     allocatable :: rho_tot(:), ra(:), rb(:), row_tot(:), x_sub(:,:), v_sub(:)
     integer(i32), allocatable :: slot_loc(:)
-    integer(i64) :: q, q0, q1, mem_mb
+    integer(i64), allocatable :: rep_idx(:)
+    logical,      allocatable :: active_b(:)
+    integer(i64) :: q, q0, q1, mem_mb, n_sub, idx_r
     integer(i32) :: bk, b_cap, ic, npts_c, sa, a, b
     real(dp) :: eps, escreen, t0, t1, off_sum
-    logical :: do_loc, do_rowsum
+    logical :: do_loc, do_rowsum, use_sym
 
     j_matrix  = 0.0_dp
     x_matrix  = 0.0_dp
@@ -99,42 +104,93 @@ contains
     !$omp end parallel
 
     ! 2. Classical Coulomb J_AB
+    use_sym = .false.
+    if (present(sym_in)) use_sym = symmetry_matches_basins(sym_in, nb, basin_ids)
+
     t0 = wall_time_sec()
     if (bk == COULOMB_BACKEND_DIRECT) then
-      call compute_direct_coulomb_matrix(quad, rho_tot, rho_tot, basin_ids, nb, j_matrix, err, &
-                                         kern_in=kern, slot_of_pt_in=slot_of_pt_in)
+      if (use_sym) then
+        call compute_direct_coulomb_matrix(quad, rho_tot, rho_tot, basin_ids, nb, j_matrix, err, &
+                                           kern_in=kern, slot_of_pt_in=slot_of_pt_in, &
+                                           src_basin_mask=sym_in%is_rep_basin)
+      else
+        call compute_direct_coulomb_matrix(quad, rho_tot, rho_tot, basin_ids, nb, j_matrix, err, &
+                                           kern_in=kern, slot_of_pt_in=slot_of_pt_in)
+      end if
     else if (bk == COULOMB_BACKEND_FMM) then
-      call compute_fmm_coulomb_matrix(quad, rho_tot, rho_tot, basin_ids, nb, j_matrix, err, &
-                                      eps_fmm=eps, kern_in=kern, graph_in=graph, &
-                                      max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
-                                      slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
-                                      use_multipoles=use_multipoles)
+      if (use_sym) then
+        call compute_fmm_coulomb_matrix(quad, rho_tot, rho_tot, basin_ids, nb, j_matrix, err, &
+                                        eps_fmm=eps, kern_in=kern, graph_in=graph, &
+                                        max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                        slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
+                                        use_multipoles=use_multipoles, &
+                                        src_basin_mask=sym_in%is_rep_basin)
+      else
+        call compute_fmm_coulomb_matrix(quad, rho_tot, rho_tot, basin_ids, nb, j_matrix, err, &
+                                        eps_fmm=eps, kern_in=kern, graph_in=graph, &
+                                        max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                        slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
+                                        use_multipoles=use_multipoles)
+      end if
     else
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid Coulomb backend")
     end if
     if (err%is_ok() .and. do_rowsum) then
       ! Exact analytic Gaussian ESP row-sum identity: J_AA = int_A rho * V_tot^analytic - sum_{B/=A} J_AB
-      allocate(v_esp(quad%nq), row_tot(nb), slot_loc(quad%nq))
+      allocate(row_tot(nb), slot_loc(quad%nq), active_b(nb))
       if (present(slot_of_pt_in)) then
         slot_loc = slot_of_pt_in(1:quad%nq)
       else
         call build_point_slot_map(quad%nq, quad%basin_id, quad%status, nb, basin_ids, slot_loc)
       end if
-      call eval_analytic_esp_batch(basis, state, quad%x(:, 1:quad%nq), v_esp)
-      row_tot = 0.0_dp
+      if (use_sym) then
+        active_b = sym_in%is_rep_basin(1:nb)
+      else
+        active_b = .true.
+      end if
+
+      n_sub = 0_i64
       do q = 1_i64, quad%nq
         sa = slot_loc(q)
-        if (sa > 0_i32 .and. sa <= nb) row_tot(sa) = row_tot(sa) + quad%w(q) * rho_tot(q) * v_esp(q)
+        if (sa > 0_i32 .and. sa <= nb) then
+          if (active_b(sa)) n_sub = n_sub + 1_i64
+        end if
       end do
-      do a = 1_i32, nb
-        off_sum = 0.0_dp
-        do b = 1_i32, nb
-          if (b /= a) off_sum = off_sum + j_matrix(a, b)
+
+      row_tot = 0.0_dp
+      if (n_sub > 0_i64) then
+        allocate(x_sub(3, n_sub), v_sub(n_sub), rep_idx(n_sub))
+        idx_r = 0_i64
+        do q = 1_i64, quad%nq
+          sa = slot_loc(q)
+          if (sa > 0_i32 .and. sa <= nb) then
+            if (active_b(sa)) then
+              idx_r = idx_r + 1_i64
+              rep_idx(idx_r)  = q
+              x_sub(:, idx_r) = quad%x(:, q)
+            end if
+          end if
         end do
-        j_matrix(a, a) = row_tot(a) - off_sum
+        call eval_analytic_esp_batch(basis, state, x_sub, v_sub)
+        do idx_r = 1_i64, n_sub
+          q  = rep_idx(idx_r)
+          sa = slot_loc(q)
+          row_tot(sa) = row_tot(sa) + quad%w(q) * rho_tot(q) * v_sub(idx_r)
+        end do
+        deallocate(x_sub, v_sub, rep_idx)
+      end if
+
+      do b = 1_i32, nb
+        if (.not. active_b(b)) cycle
+        off_sum = 0.0_dp
+        do a = 1_i32, nb
+          if (a /= b) off_sum = off_sum + j_matrix(a, b)
+        end do
+        j_matrix(b, b) = row_tot(b) - off_sum
       end do
-      deallocate(v_esp, row_tot, slot_loc)
+      deallocate(row_tot, slot_loc, active_b)
     end if
+    if (err%is_ok() .and. use_sym) call symmetry_expand_basin_matrix(sym_in, j_matrix)
     deallocate(rho_tot)
     if (.not. err%is_ok()) return
     t1 = wall_time_sec()
@@ -147,7 +203,8 @@ contains
                                     screen_report=screen_report, localize_mos=do_loc, &
                                     max_mem_mb=mem_mb, slot_of_pt_in=slot_of_pt_in, &
                                     mpi_ctx=mpi_ctx, loc_idx_out=loc_idx, deloc_mat_out=deloc_mat, &
-                                    isdf_mode=isdf_mode, isdf_rank_factor=isdf_rank_factor)
+                                    isdf_mode=isdf_mode, isdf_rank_factor=isdf_rank_factor, &
+                                    sym_in=sym_in)
   end subroutine compute_hf_two_electron
 
 end module librsbint_two_electron

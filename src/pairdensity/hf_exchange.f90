@@ -7,6 +7,8 @@ module librsbint_exchange_hf
   use librsbint_basis,            only: gaussian_basis_t
   use librsbint_orbitals,         only: electronic_state_t
   use librsbint_adaptive,         only: quadrature_t
+  use librsbint_symmetry,         only: basin_symmetry_t, symmetry_matches_basins, &
+                                        symmetry_expand_basin_vector, symmetry_expand_basin_matrix
   use librsbint_nearfield,        only: nearfield_kernel_t, nearfield_kernel_init, &
                                         nearfield_graph_t, nearfield_graph_build
   use librsbint_coulomb_direct,   only: compute_direct_coulomb_matrix
@@ -39,7 +41,7 @@ contains
                                                backend, eps_fmm, kern_in, graph_in, &
                                                eps_screen, max_batch_nd, max_mem_mb, &
                                                slot_of_pt_in, mpi_ctx, perf, screen_report, &
-                                               isdf_mode, isdf_rank_factor)
+                                               isdf_mode, isdf_rank_factor, src_basin_mask)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: n_occ, nb
     real(dp),                 intent(in)    :: mo_vals(quad%nq, n_occ), occ_vals(n_occ), spin_fac
@@ -55,6 +57,7 @@ contains
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(perf_counters_t),    intent(inout), optional :: perf
     type(screening_report_t), intent(out),   optional :: screen_report
+    logical,                  intent(in),    optional :: src_basin_mask(:)
 
     type(nearfield_kernel_t), target  :: local_kern
     type(nearfield_kernel_t), pointer :: kern_ptr
@@ -92,7 +95,8 @@ contains
     if (use_isdf) then
       call compute_hf_exchange_isdf(quad, n_occ, mo_vals, occ_vals, spin_fac, rfac, &
                                     basin_ids, nb, x_matrix, err, backend=bk, eps_fmm=eps, &
-                                    kern_in=kern_in, graph_in=graph_in, slot_of_pt_in=slot_of_pt_in)
+                                    kern_in=kern_in, graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
+                                    src_basin_mask=src_basin_mask)
       if (present(screen_report)) then
         srep%n_total = (n_occ * (n_occ + 1_i32)) / 2_i32
         srep%n_kept  = srep%n_total
@@ -293,7 +297,7 @@ contains
       if (bk == COULOMB_BACKEND_DIRECT) then
         call compute_direct_coulomb_matrix(quad, p_buf, p_buf, basin_ids, nb, j_pair, err, &
                                            kern_in=kern_ptr, charge_screen_tol=c_tol, &
-                                           slot_of_pt_in=slot_of_pt)
+                                           slot_of_pt_in=slot_of_pt, src_basin_mask=src_basin_mask)
         if (.not. err%is_ok()) exit
         x_local = x_local + act_w(k) * j_pair
       else
@@ -302,7 +306,8 @@ contains
                                              eps_fmm=eps, basin_rel_tol=b_rel_tol, &
                                              kern_in=kern_ptr, graph_in=graph_ptr, &
                                              do_nearfield=.true., max_batch_nd=b_cap, &
-                                             max_mem_mb=mem_mb, perf=perf)
+                                             max_mem_mb=mem_mb, perf=perf, &
+                                             src_basin_mask=src_basin_mask)
         if (.not. err%is_ok()) exit
       end if
     end do
@@ -341,7 +346,8 @@ contains
                                               w_batch(1:n_cur), basin_ids, nb, x_local, err, &
                                               eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
                                               max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
-                                              slot_of_pt_in=slot_of_pt, basin_rel_tol=b_rel_tol)
+                                              slot_of_pt_in=slot_of_pt, basin_rel_tol=b_rel_tol, &
+                                              src_basin_mask=src_basin_mask)
           if (.not. err%is_ok()) exit
           e0 = e1 + 1_i32
         end do
@@ -372,7 +378,8 @@ contains
                                         backend, eps_fmm, kern_in, graph_in, allow_fractional, &
                                         pair_batch_size, perf, eps_screen, screen_report, &
                                         localize_mos, max_mem_mb, slot_of_pt_in, mpi_ctx, &
-                                        loc_idx_out, deloc_mat_out, isdf_mode, isdf_rank_factor)
+                                        loc_idx_out, deloc_mat_out, isdf_mode, isdf_rank_factor, &
+                                        sym_in)
     type(quadrature_t),       intent(in)    :: quad
     type(gaussian_basis_t),   intent(in)    :: basis
     type(electronic_state_t), intent(in)    :: state
@@ -391,6 +398,7 @@ contains
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     real(dp),                 intent(out),   optional :: loc_idx_out(nb), deloc_mat_out(nb, nb)
+    type(basin_symmetry_t),   intent(in),    optional :: sym_in
 
     type(nearfield_kernel_t), target  :: local_kern
     type(nearfield_kernel_t), pointer :: kern_ptr
@@ -400,7 +408,7 @@ contains
     integer(i64) :: mem_mb
     real(dp), allocatable :: c_occ(:,:), c_loc(:,:), mo_vals(:,:), occ_vals(:)
     real(dp) :: spin_fac, eps, escreen, t0, t1, tl0, tl1
-    logical :: do_loc, can_loc
+    logical :: do_loc, can_loc, use_sym
     type(screening_report_t) :: srep_spin, srep_tot
 
     x_matrix = 0.0_dp
@@ -442,6 +450,8 @@ contains
 
     n_spins  = merge(1_i32, 2_i32, state%is_restricted)
     spin_fac = merge(2.0_dp, 1.0_dp, state%is_restricted)
+    use_sym  = .false.
+    if (present(sym_in)) use_sym = symmetry_matches_basins(sym_in, nb, basin_ids)
 
     do spin = 1_i32, n_spins
       call collect_occupied_mo_coeffs(state, spin, n_occ, c_occ, occ_vals, err, &
@@ -475,15 +485,28 @@ contains
         if (.not. err%is_ok()) then; deallocate(mo_vals, occ_vals); return; end if
       end if
 
-      call compute_hf_exchange_from_orbitals(quad, n_occ, mo_vals, occ_vals, spin_fac, &
-                                             basin_ids, nb, x_matrix, err, &
-                                             backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
-                                             graph_in=graph_ptr, &
-                                             eps_screen=escreen / real(n_spins, dp), &
-                                             max_batch_nd=b_cap, max_mem_mb=mem_mb, &
-                                             slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
-                                             perf=perf, screen_report=srep_spin, &
-                                             isdf_mode=isdf_mode, isdf_rank_factor=isdf_rank_factor)
+      if (use_sym) then
+        call compute_hf_exchange_from_orbitals(quad, n_occ, mo_vals, occ_vals, spin_fac, &
+                                               basin_ids, nb, x_matrix, err, &
+                                               backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
+                                               graph_in=graph_ptr, &
+                                               eps_screen=escreen / real(n_spins, dp), &
+                                               max_batch_nd=b_cap, max_mem_mb=mem_mb, &
+                                               slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
+                                               perf=perf, screen_report=srep_spin, &
+                                               isdf_mode=isdf_mode, isdf_rank_factor=isdf_rank_factor, &
+                                               src_basin_mask=sym_in%is_rep_basin)
+      else
+        call compute_hf_exchange_from_orbitals(quad, n_occ, mo_vals, occ_vals, spin_fac, &
+                                               basin_ids, nb, x_matrix, err, &
+                                               backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
+                                               graph_in=graph_ptr, &
+                                               eps_screen=escreen / real(n_spins, dp), &
+                                               max_batch_nd=b_cap, max_mem_mb=mem_mb, &
+                                               slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
+                                               perf=perf, screen_report=srep_spin, &
+                                               isdf_mode=isdf_mode, isdf_rank_factor=isdf_rank_factor)
+      end if
       deallocate(mo_vals, occ_vals)
       if (.not. err%is_ok()) return
 
@@ -495,7 +518,13 @@ contains
       srep_tot%discarded_energy_bound = srep_tot%discarded_energy_bound + srep_spin%discarded_energy_bound
     end do
 
-    x_matrix = 0.5_dp * (x_matrix + transpose(x_matrix))
+    if (use_sym) then
+      call symmetry_expand_basin_matrix(sym_in, x_matrix)
+      if (present(loc_idx_out))   call symmetry_expand_basin_vector(sym_in, loc_idx_out)
+      if (present(deloc_mat_out)) call symmetry_expand_basin_matrix(sym_in, deloc_mat_out)
+    else
+      x_matrix = 0.5_dp * (x_matrix + transpose(x_matrix))
+    end if
 
     t1 = wall_time_sec()
     if (present(perf)) perf%t_exchange = perf%t_exchange + (t1 - t0)

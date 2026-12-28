@@ -55,6 +55,10 @@ module librsbint_c_api
                                       assemble_rdm2_iqa
   use librsbint_timers,         only: perf_counters_t, wall_time_sec, peak_rss_mb
   use librsbint_labels,     only: CLASS_OK
+  use librsbint_molsymm_adapter, only: molsymm_info_t, molsymm_analyze_system, molsymm_info_clear
+  use librsbint_symmetry,        only: basin_symmetry_t, symmetry_init, symmetry_clear, &
+                                       symmetry_matches_basins, symmetry_expand_basin_vector, &
+                                       symmetry_expand_basin_matrix
   implicit none
   private
 
@@ -73,6 +77,7 @@ module librsbint_c_api
   type(mpi_context_t)    :: global_mpi_ctx
   type(runtime_config_t) :: global_cfg
   type(perf_counters_t)  :: last_perf
+  type(basin_symmetry_t) :: global_sym
   logical                :: lib_initialized = .false.
   logical                :: has_basin_groups = .false.
   integer(i32)           :: grp_n_raw = 0_i32, grp_n_groups = 0_i32
@@ -96,7 +101,7 @@ module librsbint_c_api
             c_hf_exchange, c_run_hf_iqa, c_libxc_version, c_run_dft_iqa, c_run_rdm2_iqa, &
             c_basin_overlaps, c_set_iqa_options, c_set_advanced_options, &
             c_find_critical_points, c_get_last_perf, c_set_basin_groups, &
-            c_run_cas_rdm2_iqa
+            c_run_cas_rdm2_iqa, c_system_symmetry, c_set_basin_symmetry
 
 contains
 
@@ -294,6 +299,7 @@ contains
     has_basin_groups = .false.
     grp_n_raw        = 0_i32
     grp_n_groups     = 0_i32
+    call symmetry_clear(global_sym)
     if (lib_initialized) then
       call handle_registry_shutdown()
       call mpi_ctx_finalize(global_mpi_ctx, err)
@@ -321,8 +327,9 @@ contains
     if (LIBRSBINT_HAS_OPENMP) mask = ior(mask, 1_c_int32_t)
     if (LIBRSBINT_HAS_MPI)    mask = ior(mask, 2_c_int32_t)
     if (LIBRSBINT_HAS_HDF5)   mask = ior(mask, 4_c_int32_t)
-    if (LIBRSBINT_HAS_FMM3D)  mask = ior(mask, 8_c_int32_t)
-    if (LIBRSBINT_HAS_LIBXC)  mask = ior(mask, 16_c_int32_t)
+    if (LIBRSBINT_HAS_FMM3D)   mask = ior(mask, 8_c_int32_t)
+    if (LIBRSBINT_HAS_LIBXC)   mask = ior(mask, 16_c_int32_t)
+    if (LIBRSBINT_HAS_MOLSYMM) mask = ior(mask, 32_c_int32_t)
     rc = LIBRSBINT_OK
   end function librsbint_features
 
@@ -1263,7 +1270,8 @@ contains
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     call integrate_one_electron(q, part, bas, st, sys%natom, sys%nuclear_charges, sys%coords, &
-                                res, err, duffy_order=int(duffy_order, i32), mpi_ctx=global_mpi_ctx)
+                                res, err, duffy_order=int(duffy_order, i32), mpi_ctx=global_mpi_ctx, &
+                                sym_in=global_sym)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     out_nbasins = int(res%nbasins, c_int32_t)
@@ -1337,19 +1345,8 @@ contains
 
     allocate(rho_tot(q%nq), j_loc(nb, nb))
     call eval_rho_tot_omp(q, bas, st, rho_tot)
-
-    if (backend == 0_c_int32_t) then
-      call compute_direct_coulomb_matrix(q, rho_tot, rho_tot, uniq_ids(1:nb), nb, j_loc, err)
-    else if (backend == 1_c_int32_t) then
-      call compute_fmm_coulomb_matrix(q, rho_tot, rho_tot, uniq_ids(1:nb), nb, j_loc, err, &
-                                      eps_fmm=real(eps_fmm, dp), &
-                                      max_batch_nd=global_cfg%fmm_batch_cap, &
-                                      max_mem_mb=global_cfg%max_memory_mb, &
-                                      mpi_ctx=global_mpi_ctx, &
-                                      use_multipoles=global_cfg%use_multipole_farfield)
-    else
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown Coulomb backend (expected 0=direct or 1=fmm)")
-    end if
+    call dispatch_coulomb_with_sym(q, rho_tot, uniq_ids(1:nb), nb, int(backend, i32), &
+                                   real(eps_fmm, dp), j_loc, err)
     deallocate(rho_tot)
     if (.not. err%is_ok()) then
       deallocate(uniq_ids, j_loc); rc = fail_rc(err); return
@@ -1413,7 +1410,8 @@ contains
                                     mpi_ctx=global_mpi_ctx, &
                                     loc_idx_out=loc_loc, deloc_mat_out=deloc_loc, &
                                     isdf_mode=global_cfg%isdf_mode, &
-                                    isdf_rank_factor=global_cfg%isdf_rank_factor)
+                                    isdf_rank_factor=global_cfg%isdf_rank_factor, &
+                                    sym_in=global_sym)
     if (.not. err%is_ok()) then
       deallocate(uniq_ids, x_loc, loc_loc, deloc_loc); rc = fail_rc(err); return
     end if
@@ -1497,6 +1495,12 @@ contains
           if (slot > 0_i32) vol_loc(slot) = vol_loc(slot) + q%w(iq)
         end if
       end do
+    end if
+
+    if (symmetry_matches_basins(global_sym, nb, uniq_ids)) then
+      call symmetry_expand_basin_vector(global_sym, loc_loc)
+      call symmetry_expand_basin_matrix(global_sym, deloc_loc)
+      call symmetry_expand_basin_vector(global_sym, vol_loc)
     end if
 
     ncopy = min(nb, int(max_basins, i32))
@@ -1639,7 +1643,8 @@ contains
                                  use_multipoles=global_cfg%use_multipole_farfield, &
                                  use_analytic_rowsum=global_cfg%use_analytic_rowsum, &
                                  isdf_mode=global_cfg%isdf_mode, &
-                                 isdf_rank_factor=global_cfg%isdf_rank_factor)
+                                 isdf_rank_factor=global_cfg%isdf_rank_factor, &
+                                 sym_in=global_sym)
     deallocate(slot_map)
     if (.not. err%is_ok()) then
       deallocate(j_loc, x_loc, loc_loc, deloc_loc); rc = fail_rc(err); return
@@ -1797,7 +1802,8 @@ contains
                                  use_multipoles=global_cfg%use_multipole_farfield, &
                                  use_analytic_rowsum=global_cfg%use_analytic_rowsum, &
                                  isdf_mode=global_cfg%isdf_mode, &
-                                 isdf_rank_factor=global_cfg%isdf_rank_factor)
+                                 isdf_rank_factor=global_cfg%isdf_rank_factor, &
+                                 sym_in=global_sym)
     if (.not. err%is_ok()) then
       call xc_functional_destroy(xc)
       deallocate(slot_map, j_loc, x_loc, loc_loc, deloc_loc, exc_loc)
@@ -1806,7 +1812,7 @@ contains
 
     txc0 = wall_time_sec()
     call integrate_semilocal_xc(q, bas, st, xc, res1e%basin_ids(1:nb), nb, exc_loc, exc_tot, err, &
-                                slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx)
+                                slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, sym_in=global_sym)
     perf%t_xc = wall_time_sec() - txc0
     deallocate(slot_map)
     if (.not. err%is_ok()) then
@@ -1974,17 +1980,9 @@ contains
     call eval_rho_tot_omp(q, bas, st, rho_tot)
 
     tc0 = wall_time_sec()
-    if (backend == 0_c_int32_t) then
-      call compute_direct_coulomb_matrix(q, rho_tot, rho_tot, res1e%basin_ids(1:nb), nb, j_loc, err, &
-                                         kern_in=kern, slot_of_pt_in=slot_map)
-    else
-      call compute_fmm_coulomb_matrix(q, rho_tot, rho_tot, res1e%basin_ids(1:nb), nb, j_loc, err, &
-                                      eps_fmm=real(eps_fmm, dp), kern_in=kern, graph_in=graph, &
-                                      max_batch_nd=global_cfg%fmm_batch_cap, &
-                                      max_mem_mb=global_cfg%max_memory_mb, perf=perf, &
-                                      slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, &
-                                      use_multipoles=global_cfg%use_multipole_farfield)
-    end if
+    call dispatch_coulomb_with_sym(q, rho_tot, res1e%basin_ids(1:nb), nb, int(backend, i32), &
+                                   real(eps_fmm, dp), j_loc, err, &
+                                   kern_in=kern, graph_in=graph, slot_of_pt_in=slot_map, perf=perf)
     perf%t_coulomb = wall_time_sec() - tc0
     deallocate(rho_tot)
     if (.not. err%is_ok()) then
@@ -2004,7 +2002,8 @@ contains
                                         fmm_batch_cap=global_cfg%fmm_batch_cap, &
                                         slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
                                         isdf_mode=global_cfg%isdf_mode, &
-                                        isdf_rank_factor=global_cfg%isdf_rank_factor)
+                                        isdf_rank_factor=global_cfg%isdf_rank_factor, &
+                                        sym_in=global_sym)
       else
         call compute_cas_rdm2_xc_matrix(q, bas, st, int(n_core, i32), n, dm1_f, dm2_f, &
                                         int(ordering, i32), real(eig_tol, dp), real(tol_invariant, dp), &
@@ -2016,7 +2015,8 @@ contains
                                         fmm_batch_cap=global_cfg%fmm_batch_cap, &
                                         slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
                                         isdf_mode=global_cfg%isdf_mode, &
-                                        isdf_rank_factor=global_cfg%isdf_rank_factor)
+                                        isdf_rank_factor=global_cfg%isdf_rank_factor, &
+                                        sym_in=global_sym)
       end if
       deallocate(dm1_f, dm2_f)
       out_factor_rank = int(rank_out, c_int32_t)
@@ -2027,13 +2027,15 @@ contains
                                        kern_in=kern, graph_in=graph, &
                                        max_batch_factors=global_cfg%fmm_batch_cap, &
                                        max_mem_mb=global_cfg%max_memory_mb, &
-                                       slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf)
+                                       slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
+                                       sym_in=global_sym)
       else
         call compute_rdm2_basin_matrix(q, bas, st, factors, res1e%basin_ids(1:nb), nb, wxc_loc, err, &
                                        backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
                                        kern_in=kern, max_batch_factors=global_cfg%fmm_batch_cap, &
                                        max_mem_mb=global_cfg%max_memory_mb, &
-                                       slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf)
+                                       slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
+                                       sym_in=global_sym)
       end if
     end if
     deallocate(slot_map)
@@ -2195,10 +2197,12 @@ contains
                                   res1e, err, duffy_order=duffy_order, &
                                   raw_basin_ids_in=grp_raw_ids(1:grp_n_raw), &
                                   raw_to_group_in=grp_raw_to_group(1:grp_n_raw), &
-                                  n_groups_in=grp_n_groups, mpi_ctx=global_mpi_ctx)
+                                  n_groups_in=grp_n_groups, mpi_ctx=global_mpi_ctx, &
+                                  sym_in=global_sym)
     else
       call integrate_one_electron(q, part, bas, st, sys%natom, sys%nuclear_charges, sys%coords, &
-                                  res1e, err, duffy_order=duffy_order, mpi_ctx=global_mpi_ctx)
+                                  res1e, err, duffy_order=duffy_order, mpi_ctx=global_mpi_ctx, &
+                                  sym_in=global_sym)
     end if
   end subroutine run_one_electron_with_groups
 
@@ -2237,6 +2241,54 @@ contains
       end do
     end do
   end subroutine unpack_rdm12_c
+
+  subroutine dispatch_coulomb_with_sym(q, rho_tot, basin_ids, nb, backend, eps_fmm, j_loc, err, &
+                                       kern_in, graph_in, slot_of_pt_in, perf)
+    type(quadrature_t),       intent(in)    :: q
+    real(dp),                 intent(in)    :: rho_tot(:)
+    integer(i32),             intent(in)    :: nb, backend
+    integer(i64),             intent(in)    :: basin_ids(nb)
+    real(dp),                 intent(in)    :: eps_fmm
+    real(dp),                 intent(out)   :: j_loc(nb, nb)
+    type(error_t),            intent(inout) :: err
+    type(nearfield_kernel_t), target, intent(in), optional :: kern_in
+    type(nearfield_graph_t),  target, intent(in), optional :: graph_in
+    integer(i32),             intent(in), optional :: slot_of_pt_in(:)
+    type(perf_counters_t),    intent(inout), optional :: perf
+    logical :: use_sym
+
+    use_sym = symmetry_matches_basins(global_sym, nb, basin_ids)
+    if (backend == 0_i32) then
+      if (use_sym) then
+        call compute_direct_coulomb_matrix(q, rho_tot, rho_tot, basin_ids, nb, j_loc, err, &
+                                           kern_in=kern_in, slot_of_pt_in=slot_of_pt_in, &
+                                           src_basin_mask=global_sym%is_rep_basin)
+      else
+        call compute_direct_coulomb_matrix(q, rho_tot, rho_tot, basin_ids, nb, j_loc, err, &
+                                           kern_in=kern_in, slot_of_pt_in=slot_of_pt_in)
+      end if
+    else if (backend == 1_i32) then
+      if (use_sym) then
+        call compute_fmm_coulomb_matrix(q, rho_tot, rho_tot, basin_ids, nb, j_loc, err, &
+                                        eps_fmm=eps_fmm, kern_in=kern_in, graph_in=graph_in, &
+                                        max_batch_nd=global_cfg%fmm_batch_cap, &
+                                        max_mem_mb=global_cfg%max_memory_mb, perf=perf, &
+                                        slot_of_pt_in=slot_of_pt_in, mpi_ctx=global_mpi_ctx, &
+                                        use_multipoles=global_cfg%use_multipole_farfield, &
+                                        src_basin_mask=global_sym%is_rep_basin)
+      else
+        call compute_fmm_coulomb_matrix(q, rho_tot, rho_tot, basin_ids, nb, j_loc, err, &
+                                        eps_fmm=eps_fmm, kern_in=kern_in, graph_in=graph_in, &
+                                        max_batch_nd=global_cfg%fmm_batch_cap, &
+                                        max_mem_mb=global_cfg%max_memory_mb, perf=perf, &
+                                        slot_of_pt_in=slot_of_pt_in, mpi_ctx=global_mpi_ctx, &
+                                        use_multipoles=global_cfg%use_multipole_farfield)
+      end if
+    else
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown Coulomb backend (expected 0=direct or 1=fmm)")
+    end if
+    if (err%is_ok() .and. use_sym) call symmetry_expand_basin_matrix(global_sym, j_loc)
+  end subroutine dispatch_coulomb_with_sym
 
   subroutine build_point_slot_map_grouped(q, basin_ids, nb, slot_map)
     type(quadrature_t), intent(in)  :: q
@@ -2450,5 +2502,134 @@ contains
     has_basin_groups = .true.
     rc = LIBRSBINT_OK
   end function c_set_basin_groups
+
+  integer(c_int32_t) function c_system_symmetry(sys_handle, tol_bohr, pg_buf, pg_buf_len, &
+      out_order, out_symmetry_number, out_n_ops, out_n_atom_orbits, atom_is_rep_ptr) &
+      bind(C, name="librsbint_system_symmetry") result(rc)
+    integer(c_int64_t), value, intent(in) :: sys_handle
+    real(c_double),     value, intent(in) :: tol_bohr
+    character(kind=c_char),    intent(out) :: pg_buf(*)
+    integer(c_int32_t), value, intent(in) :: pg_buf_len
+    integer(c_int32_t),        intent(out) :: out_order, out_symmetry_number
+    integer(c_int32_t),        intent(out) :: out_n_ops, out_n_atom_orbits
+    type(c_ptr),        value, intent(in) :: atom_is_rep_ptr
+
+    type(c_ptr) :: sp
+    type(system_t), pointer :: sys
+    type(molsymm_info_t) :: info
+    type(error_t) :: err
+    integer(c_int32_t), pointer :: rep_out(:)
+    integer(i32) :: i
+
+    call clear_last_error()
+    out_order           = 1_c_int32_t
+    out_symmetry_number = 1_c_int32_t
+    out_n_ops           = 0_c_int32_t
+    out_n_atom_orbits   = 0_c_int32_t
+    if (pg_buf_len <= 0_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "pg_buf_len must be positive")
+      rc = fail_rc(err); return
+    end if
+    call copy_f_to_c_str("C1", pg_buf, pg_buf_len)
+
+    call handle_lookup(int(sys_handle, i64), HANDLE_KIND_SYSTEM, sp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(sp, sys)
+
+    call molsymm_analyze_system(sys%natom, sys%atomic_numbers, sys%coords, &
+                                real(tol_bohr, dp), info, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+
+    call copy_f_to_c_str(trim(info%point_group), pg_buf, pg_buf_len)
+    out_order           = int(info%order, c_int32_t)
+    out_symmetry_number = int(info%symmetry_number, c_int32_t)
+    out_n_ops           = int(info%n_ops, c_int32_t)
+    out_n_atom_orbits   = int(info%n_atom_orbits, c_int32_t)
+
+    if (c_associated(atom_is_rep_ptr) .and. allocated(info%atom_is_rep) .and. sys%natom > 0_i32) then
+      call c_f_pointer(atom_is_rep_ptr, rep_out, [int(sys%natom)])
+      do i = 1_i32, sys%natom
+        rep_out(i) = merge(1_c_int32_t, 0_c_int32_t, info%atom_is_rep(i))
+      end do
+    end if
+
+    call molsymm_info_clear(info)
+    rc = LIBRSBINT_OK
+  end function c_system_symmetry
+
+  integer(c_int32_t) function c_set_basin_symmetry(nb, natom, n_ops, basin_ids_ptr, &
+      basin_perm_ptr, atom_perm_ptr, op_rot_ptr, origin_ptr) &
+      bind(C, name="librsbint_set_basin_symmetry") result(rc)
+    integer(c_int32_t), value, intent(in) :: nb, natom, n_ops
+    type(c_ptr),        value, intent(in) :: basin_ids_ptr, basin_perm_ptr
+    type(c_ptr),        value, intent(in) :: atom_perm_ptr, op_rot_ptr, origin_ptr
+
+    integer(c_int64_t), pointer :: bids_c(:)
+    integer(c_int32_t), pointer :: bperm_c(:), aperm_c(:)
+    real(c_double),     pointer :: rot_c(:), orig_c(:)
+    integer(i64), allocatable :: bids_f(:)
+    integer(i32), allocatable :: bperm_f(:,:), aperm_f(:,:)
+    real(dp),     allocatable :: rot_f(:,:,:)
+    real(dp) :: orig_f(3)
+    integer(i32) :: g, a, k, r, c, nb_f, nat_f, nops_f
+    type(error_t) :: err
+
+    call clear_last_error()
+    call symmetry_clear(global_sym)
+
+    if (nb <= 0_c_int32_t .or. n_ops <= 0_c_int32_t .or. &
+        .not. c_associated(basin_ids_ptr) .or. .not. c_associated(basin_perm_ptr) .or. &
+        .not. c_associated(op_rot_ptr) .or. .not. c_associated(origin_ptr)) then
+      rc = LIBRSBINT_OK
+      return
+    end if
+    if (natom < 0_c_int32_t .or. (natom > 0_c_int32_t .and. .not. c_associated(atom_perm_ptr))) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid atom_perm in librsbint_set_basin_symmetry")
+      rc = fail_rc(err); return
+    end if
+
+    nb_f   = int(nb, i32)
+    nat_f  = int(natom, i32)
+    nops_f = int(n_ops, i32)
+
+    call c_f_pointer(basin_ids_ptr,  bids_c,  [int(nb_f)])
+    call c_f_pointer(basin_perm_ptr, bperm_c, [int(nops_f * nb_f)])
+    call c_f_pointer(op_rot_ptr,     rot_c,   [int(nops_f * 9_i32)])
+    call c_f_pointer(origin_ptr,     orig_c,  [3])
+
+    allocate(bids_f(nb_f), bperm_f(nb_f, nops_f), aperm_f(max(1_i32, nat_f), nops_f), &
+             rot_f(3, 3, nops_f))
+    do a = 1_i32, nb_f
+      bids_f(a) = int(bids_c(a), i64)
+    end do
+    do g = 1_i32, nops_f
+      do a = 1_i32, nb_f
+        bperm_f(a, g) = int(bperm_c((g - 1_i32) * nb_f + a), i32)
+      end do
+      do r = 1_i32, 3_i32
+        do c = 1_i32, 3_i32
+          rot_f(r, c, g) = real(rot_c((g - 1_i32) * 9_i32 + (r - 1_i32) * 3_i32 + c), dp)
+        end do
+      end do
+    end do
+
+    aperm_f = 1_i32
+    if (nat_f > 0_i32) then
+      call c_f_pointer(atom_perm_ptr, aperm_c, [int(nops_f * nat_f)])
+      do g = 1_i32, nops_f
+        do k = 1_i32, nat_f
+          aperm_f(k, g) = int(aperm_c((g - 1_i32) * nat_f + k), i32)
+        end do
+      end do
+    end if
+    orig_f(1) = real(orig_c(1), dp)
+    orig_f(2) = real(orig_c(2), dp)
+    orig_f(3) = real(orig_c(3), dp)
+
+    call symmetry_init(nb_f, nat_f, nops_f, bids_f, bperm_f, aperm_f, rot_f, orig_f, global_sym, err)
+    deallocate(bids_f, bperm_f, aperm_f, rot_f)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    rc = LIBRSBINT_OK
+  end function c_set_basin_symmetry
 
 end module librsbint_c_api

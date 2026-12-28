@@ -14,6 +14,7 @@ module librsbint_one_electron
   use librsbint_gauss_rules, only: gauss_legendre_01, box_duffy_point_rule
   use librsbint_tail_frusta, only: build_exterior_frusta_rule
   use librsbint_adaptive,    only: quadrature_t
+  use librsbint_symmetry,    only: basin_symmetry_t, symmetry_matches_basins, symmetry_expand_1e
   use librsbint_omp_utils,   only: omp_max_threads_safe, omp_thread_num_safe
   use librsbint_mpi_context, only: mpi_context_t, mpi_allreduce_sum_1d_dp, &
                                    mpi_allreduce_sum_2d_dp, mpi_allreduce_sum_scalar_dp, &
@@ -182,7 +183,7 @@ contains
   ! dipoles, and singularity-corrected electron-nuclear attraction V_en(A, K).
   subroutine integrate_one_electron(quad, part, basis, state, natom, nuc_charges, nuc_coords, &
                                     res, err, duffy_order, raw_basin_ids_in, raw_to_group_in, &
-                                    n_groups_in, mpi_ctx)
+                                    n_groups_in, mpi_ctx, sym_in)
     type(quadrature_t),       intent(in)  :: quad
     type(partition_t),        intent(in)  :: part
     type(gaussian_basis_t),   intent(in)  :: basis
@@ -195,6 +196,7 @@ contains
     integer(i64),             intent(in), optional :: raw_basin_ids_in(:)
     integer(i32),             intent(in), optional :: raw_to_group_in(:), n_groups_in
     type(mpi_context_t),      intent(in), optional :: mpi_ctx
+    type(basin_symmetry_t),   intent(in), optional :: sym_in
 
     integer(i32) :: nb, nb_raw, nt, tid, ic, k, q_loc, npts_c, max_npts_c, slot, dord, n_duffy
     integer(i32) :: rank, nprocs, raw_slot, err_loc, err_glob
@@ -206,9 +208,9 @@ contains
     real(dp), allocatable :: dpts(:,:), dwts(:), dra(:), drb(:), dconfs(:)
     integer(i64), allocatable :: lookup_ids(:), dbids(:)
     integer(i32), allocatable :: lookup_map(:), slot_c(:), dsts(:)
-    logical,      allocatable :: nuc_has_beta(:)
+    logical,      allocatable :: nuc_has_beta(:), is_rep(:)
     real(dp) :: b_ctr(3)
-    logical :: near_nuc, any_err, use_groups
+    logical :: near_nuc, any_err, use_groups, use_sym, cell_needed
     type(error_t) :: local_err, first_err, sync_err
 
     dord = 6_i32; if (present(duffy_order)) dord = duffy_order
@@ -274,6 +276,15 @@ contains
       end if
     end do
 
+    use_sym = .false.
+    if (present(sym_in)) use_sym = symmetry_matches_basins(sym_in, nb, res%basin_ids)
+    allocate(is_rep(max(1_i32, nb)))
+    if (use_sym) then
+      is_rep(1:nb) = sym_in%is_rep_basin(1:nb)
+    else
+      is_rep = .true.
+    end if
+
     nt = omp_max_threads_safe()
     allocate(pa_tl(nb, nt), pb_tl(nb, nt), kt_tl(nb, nt), kl_tl(nb, nt), &
              dip_tl(3, nb, nt), ven_tl(nb, natom, nt), unass_tl(nt))
@@ -284,11 +295,11 @@ contains
 
     !$omp parallel default(none) &
     !$omp shared(quad, part, basis, state, natom, nuc_charges, nuc_coords, nuc_has_beta, nb, nb_raw, dord, &
-    !$omp        lookup_ids, lookup_map, rank, nprocs, max_npts_c, &
+    !$omp        lookup_ids, lookup_map, is_rep, use_sym, rank, nprocs, max_npts_c, &
     !$omp        pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, ven_tl, unass_tl, any_err, first_err) &
     !$omp private(tid, ic, q0, q1, idx_g, npts_c, ra, rb, ta, tb, la, lb, slot_c, q_loc, &
     !$omp         raw_slot, slot, w_q, rho_tot, tau_tot, lap_tot, k_tot, k, dist, r_cut, &
-    !$omp         near_nuc, n_duffy, dpts, dwts, dra, drb, dbids, dconfs, dsts, local_err)
+    !$omp         near_nuc, cell_needed, n_duffy, dpts, dwts, dra, drb, dbids, dconfs, dsts, local_err)
     tid = omp_thread_num_safe() + 1_i32
     call local_err%clear()
     allocate(ra(max_npts_c), rb(max_npts_c), ta(max_npts_c), tb(max_npts_c), &
@@ -299,6 +310,36 @@ contains
       q0 = quad%cell_offsets(ic); q1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       npts_c = int(q1 - q0 + 1_i64, i32)
       if (npts_c <= 0_i32) cycle
+
+      ! Skip cells containing no representative-orbit basin points (and no ambiguous boundary points)
+      if (use_sym) then
+        cell_needed = .false.
+        if (quad%cells(ic)%state == CELL_STATE_INTERIOR .and. quad%cells(ic)%basin_id > 0_i64) then
+          raw_slot = find_basin_slot(nb_raw, lookup_ids, quad%cells(ic)%basin_id)
+          if (raw_slot > 0_i32) then
+            slot = lookup_map(raw_slot)
+            if (slot > 0_i32 .and. slot <= nb) cell_needed = is_rep(slot)
+          end if
+        else
+          do q_loc = 1_i32, npts_c
+            idx_g = q0 + int(q_loc - 1_i32, i64)
+            if (quad%status(idx_g) == CLASS_OK .and. quad%basin_id(idx_g) > 0_i64) then
+              raw_slot = find_basin_slot(nb_raw, lookup_ids, quad%basin_id(idx_g))
+              if (raw_slot > 0_i32) then
+                slot = lookup_map(raw_slot)
+                if (slot > 0_i32 .and. slot <= nb) then
+                  if (is_rep(slot)) then
+                    cell_needed = .true.; exit
+                  end if
+                end if
+              end if
+            else if (quad%basin_id(idx_g) == BASIN_AMBIGUOUS) then
+              cell_needed = .true.; exit
+            end if
+          end do
+        end if
+        if (.not. cell_needed) cycle
+      end if
 
       call eval_density_batch(basis, state, quad%x(:, q0:q1), ra(1:npts_c), rb(1:npts_c), &
                               tau_a=ta(1:npts_c), tau_b=tb(1:npts_c), &
@@ -318,11 +359,15 @@ contains
           raw_slot = find_basin_slot(nb_raw, lookup_ids, quad%basin_id(idx_g))
           if (raw_slot > 0_i32) slot = lookup_map(raw_slot)
           if (slot > 0_i32 .and. slot <= nb) then
-            pa_tl(slot, tid)     = pa_tl(slot, tid)     + w_q * ra(q_loc)
-            pb_tl(slot, tid)     = pb_tl(slot, tid)     + w_q * rb(q_loc)
-            kt_tl(slot, tid)     = kt_tl(slot, tid)     + w_q * tau_tot
-            kl_tl(slot, tid)     = kl_tl(slot, tid)     + w_q * k_tot
-            dip_tl(:, slot, tid) = dip_tl(:, slot, tid) + w_q * rho_tot * quad%x(:, idx_g)
+            if (is_rep(slot)) then
+              pa_tl(slot, tid)     = pa_tl(slot, tid)     + w_q * ra(q_loc)
+              pb_tl(slot, tid)     = pb_tl(slot, tid)     + w_q * rb(q_loc)
+              kt_tl(slot, tid)     = kt_tl(slot, tid)     + w_q * tau_tot
+              kl_tl(slot, tid)     = kl_tl(slot, tid)     + w_q * k_tot
+              dip_tl(:, slot, tid) = dip_tl(:, slot, tid) + w_q * rho_tot * quad%x(:, idx_g)
+            else
+              slot = 0_i32
+            end if
           else
             slot = 0_i32
           end if
@@ -371,8 +416,10 @@ contains
               if (raw_slot > 0_i32) then
                 slot = lookup_map(raw_slot)
                 if (slot > 0_i32 .and. slot <= nb) then
-                  ven_tl(slot, k, tid) = ven_tl(slot, k, tid) - &
-                    nuc_charges(k) * dwts(q_loc) * (dra(q_loc) + drb(q_loc)) / dist
+                  if (is_rep(slot)) then
+                    ven_tl(slot, k, tid) = ven_tl(slot, k, tid) - &
+                      nuc_charges(k) * dwts(q_loc) * (dra(q_loc) + drb(q_loc)) / dist
+                  end if
                 end if
               end if
             end do
@@ -407,7 +454,8 @@ contains
       res%v_en                 = res%v_en                 + ven_tl(:, :, tid)
       res%unassigned_electrons = res%unassigned_electrons + unass_tl(tid)
     end do
-    deallocate(pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, ven_tl, unass_tl, lookup_ids, lookup_map, nuc_has_beta)
+    deallocate(pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, ven_tl, unass_tl, lookup_ids, lookup_map, &
+               nuc_has_beta, is_rep)
 
     if (any_err) then
       err = first_err
@@ -435,6 +483,11 @@ contains
       res%unassigned_electrons = unass_glob
     else if (.not. err%is_ok()) then
       return
+    end if
+
+    if (use_sym) then
+      call symmetry_expand_1e(sym_in, res%pop_alpha, res%pop_beta, &
+                              res%kinetic_tau, res%kinetic_lap, res%dipoles, res%v_en)
     end if
 
     res%populations       = res%pop_alpha + res%pop_beta

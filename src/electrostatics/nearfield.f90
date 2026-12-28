@@ -14,6 +14,7 @@ module librsbint_nearfield
                                        beta_sphere_ext_coulomb_diff_mat, beta_sphere_ext_coulomb_diff_batch
   use librsbint_adaptive,        only: quadrature_t
   use librsbint_omp_utils,   only: omp_max_threads_safe, omp_thread_num_safe
+  use librsbint_symmetry,        only: symmetry_build_cell_rep_mask
   implicit none
   private
 
@@ -575,7 +576,7 @@ contains
   end subroutine accum_cube_pair_multibasin_batch
 
   subroutine eval_nearfield_diff_single(kern, graph, quad, f_vals, g_vals, slot_of_pt, &
-                                        cell_active, nb, j_diff, rank_in, nprocs_in)
+                                        cell_active, nb, j_diff, rank_in, nprocs_in, src_basin_mask)
     type(nearfield_kernel_t), intent(in)    :: kern
     type(nearfield_graph_t),  intent(in)    :: graph
     type(quadrature_t),       intent(in)    :: quad
@@ -584,11 +585,13 @@ contains
     logical,                  intent(in)    :: cell_active(:)
     real(dp),                 intent(inout) :: j_diff(nb, nb)
     integer(i32),             intent(in), optional :: rank_in, nprocs_in
+    logical,                  intent(in), optional :: src_basin_mask(:)
 
     integer(i32) :: nt, tid, ip, ic, jc, oid, neg_o, kind_id, sa, sb, n, d, rank, nprocs, ib, ie, n_ext
     integer(i64) :: p0, p1, q0, q1, i, b0, b1, e0, e1
     real(dp) :: h, h5, val, wi, b_ctr(3), b_rad
     real(dp), allocatable :: j_tl(:,:,:), fa_p(:), gb_p(:), fb_p(:), ga_p(:), f_eff(:), g_eff(:)
+    logical,  allocatable :: cell_has_rep(:)
     logical :: both_int, has_pou
 
     rank   = 0_i32; if (present(rank_in))   rank   = rank_in
@@ -597,7 +600,9 @@ contains
     n  = kern%npts
     nt = max(1_i32, omp_max_threads_safe())
     has_pou = allocated(quad%pou_w)
-    allocate(j_tl(nb, nb, nt), f_eff(quad%nq), g_eff(quad%nq))
+    allocate(j_tl(nb, nb, nt), f_eff(quad%nq), g_eff(quad%nq), cell_has_rep(quad%ncells))
+    call symmetry_build_cell_rep_mask(quad%ncells, quad%cell_offsets, slot_of_pt, nb, &
+                                      cell_has_rep, src_basin_mask)
     j_tl = 0.0_dp
     if (has_pou) then
       f_eff = f_vals(1:quad%nq) * quad%pou_w(1:quad%nq)
@@ -608,7 +613,7 @@ contains
     end if
 
     !$omp parallel default(none) &
-    !$omp shared(kern, graph, quad, f_eff, g_eff, slot_of_pt, cell_active, j_tl, n, rank, nprocs) &
+    !$omp shared(kern, graph, quad, f_eff, g_eff, slot_of_pt, cell_active, cell_has_rep, j_tl, n, rank, nprocs) &
     !$omp private(tid, ip, ic, jc, oid, neg_o, kind_id, p0, p1, q0, q1, sa, sb, h, h5, d, val, &
     !$omp         fa_p, gb_p, fb_p, ga_p, both_int)
     tid = omp_thread_num_safe() + 1_i32
@@ -617,6 +622,7 @@ contains
     do ip = rank + 1_i32, graph%n_same_int, nprocs
       ic = graph%int_ic(ip); jc = graph%int_jc(ip)
       if (.not. cell_active(ic) .or. .not. cell_active(jc)) cycle
+      if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
 
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
@@ -690,13 +696,13 @@ contains
     !$omp end parallel
 
     !$omp parallel default(none) &
-    !$omp shared(kern, graph, quad, f_vals, g_vals, f_eff, g_eff, slot_of_pt, cell_active, j_tl, rank, nprocs) &
+    !$omp shared(kern, graph, quad, f_vals, g_vals, f_eff, g_eff, slot_of_pt, cell_active, cell_has_rep, j_tl, rank, nprocs) &
     !$omp private(tid, ip, ic, jc, p0, p1, q0, q1, i, sa, sb, wi, val, ib, ie, b0, b1, e0, e1, n_ext, b_ctr, b_rad)
     tid = omp_thread_num_safe() + 1_i32
     !$omp do schedule(dynamic, 4)
     do ip = rank + 1_i32, graph%n_nonint_self, nprocs
       ic = graph%nonint_cells(ip)
-      if (.not. cell_active(ic)) cycle
+      if (.not. cell_active(ic) .or. .not. cell_has_rep(ic)) cycle
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .and. &
           int(p1 - p0 + 1_i64, i32) == BETA_NPTS .and. kern%beta_kern%ready) then
@@ -724,6 +730,7 @@ contains
     do ip = rank + 1_i32, graph%n_gen_pairs, nprocs
       ic = graph%gen_ic(ip); jc = graph%gen_jc(ip)
       if (ic == jc .or. .not. cell_active(ic) .or. .not. cell_active(jc)) cycle
+      if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
 
       if ((quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .neqv. &
            quad%cells(jc)%cell_kind == CELL_KIND_BETA_SPHERE) .and. kern%beta_kern%ready) then
@@ -771,13 +778,13 @@ contains
     do tid = 1_i32, nt
       j_diff = j_diff + j_tl(:, :, tid)
     end do
-    deallocate(j_tl, f_eff, g_eff)
+    deallocate(j_tl, f_eff, g_eff, cell_has_rep)
   end subroutine eval_nearfield_diff_single
 
   ! Batched fused (continuous - discrete) near-field correction for K symmetric pair densities:
   ! Exploits symmetry I(ic, jc; p_k, p_k) == I(jc, ic; p_k, p_k) to halve DGEMM work!
   subroutine eval_nearfield_diff_batch(kern, graph, quad, n_pairs, pair_vals, pair_w, &
-                                       cell_active_mask, slot_of_pt, nb, out_mat)
+                                       cell_active_mask, slot_of_pt, nb, out_mat, src_basin_mask)
     type(nearfield_kernel_t), intent(in)    :: kern
     type(nearfield_graph_t),  intent(in)    :: graph
     type(quadrature_t),       intent(in)    :: quad
@@ -786,6 +793,7 @@ contains
     logical,                  intent(in)    :: cell_active_mask(quad%ncells, n_pairs)
     integer(i32),             intent(in)    :: slot_of_pt(:)
     real(dp),                 intent(inout) :: out_mat(nb, nb)
+    logical,                  intent(in), optional :: src_basin_mask(:)
 
     integer(i32) :: nt, tid, ip, ic, jc, oid, kind_id, sa, sb, n, d, k, k_act, ib, ie, n_ext
     integer(i64) :: p0, p1, q0, q1, i, b0, b1, e0, e1
@@ -793,17 +801,20 @@ contains
     real(dp), allocatable :: j_tl(:,:,:), f_mat(:,:), g_mat(:,:), h_mat(:,:), w_act(:)
     real(dp), allocatable :: fb_mat(:,:), fe_mat(:,:), fa_c(:), gb_c(:)
     integer(i32), allocatable :: k_list(:)
+    logical,      allocatable :: cell_has_rep(:)
     logical :: both_int, has_pou
 
     if (n_pairs <= 0_i32 .or. nb <= 0_i32) return
     n  = kern%npts
     nt = max(1_i32, omp_max_threads_safe())
     has_pou = allocated(quad%pou_w)
-    allocate(j_tl(nb, nb, nt))
+    allocate(j_tl(nb, nb, nt), cell_has_rep(quad%ncells))
+    call symmetry_build_cell_rep_mask(quad%ncells, quad%cell_offsets, slot_of_pt, nb, &
+                                      cell_has_rep, src_basin_mask)
     j_tl = 0.0_dp
 
     !$omp parallel default(none) &
-    !$omp shared(kern, graph, quad, n_pairs, pair_vals, pair_w, cell_active_mask, slot_of_pt, j_tl, n, has_pou) &
+    !$omp shared(kern, graph, quad, n_pairs, pair_vals, pair_w, cell_active_mask, cell_has_rep, slot_of_pt, j_tl, n, has_pou) &
     !$omp private(tid, ip, ic, jc, oid, kind_id, p0, p1, q0, q1, sa, sb, h, h5, d, k, k_act, &
     !$omp         acc, f_mat, g_mat, h_mat, w_act, k_list, both_int)
     tid = omp_thread_num_safe() + 1_i32
@@ -812,6 +823,7 @@ contains
     !$omp do schedule(dynamic, 32)
     do ip = 1_i32, graph%n_same_int
       ic = graph%int_ic(ip); jc = graph%int_jc(ip)
+      if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
       k_act = 0_i32
       do k = 1_i32, n_pairs
         if (cell_active_mask(ic, k) .and. cell_active_mask(jc, k)) then
@@ -935,7 +947,7 @@ contains
     !$omp end parallel
 
     !$omp parallel default(none) &
-    !$omp shared(kern, graph, quad, n_pairs, pair_vals, pair_w, cell_active_mask, slot_of_pt, j_tl, has_pou, n) &
+    !$omp shared(kern, graph, quad, n_pairs, pair_vals, pair_w, cell_active_mask, cell_has_rep, slot_of_pt, j_tl, has_pou, n) &
     !$omp private(tid, ip, ic, jc, p0, p1, q0, q1, i, sa, sb, wi, k, k_act, term, d12, d21, &
     !$omp         ib, ie, b0, b1, e0, e1, n_ext, b_ctr, b_rad, fb_mat, fe_mat, w_act, k_list, fa_c, gb_c)
     tid = omp_thread_num_safe() + 1_i32
@@ -943,6 +955,7 @@ contains
     !$omp do schedule(dynamic, 4)
     do ip = 1_i32, graph%n_nonint_self
       ic = graph%nonint_cells(ip)
+      if (.not. cell_has_rep(ic)) cycle
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .and. &
           int(p1 - p0 + 1_i64, i32) == BETA_NPTS .and. kern%beta_kern%ready) then
@@ -989,6 +1002,7 @@ contains
     do ip = 1_i32, graph%n_gen_pairs
       ic = graph%gen_ic(ip); jc = graph%gen_jc(ip)
       if (ic == jc) cycle
+      if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
 
       if ((quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .neqv. &
            quad%cells(jc)%cell_kind == CELL_KIND_BETA_SPHERE) .and. kern%beta_kern%ready) then
@@ -1062,7 +1076,7 @@ contains
     do tid = 1_i32, nt
       out_mat = out_mat + j_tl(:, :, tid)
     end do
-    deallocate(j_tl)
+    deallocate(j_tl, cell_has_rep)
   end subroutine eval_nearfield_diff_batch
 
   subroutine eval_discrete_pair_impl(quad, ic, jc, f_vals, g_vals, slot_of_pt, add_self_diag, j_mat)

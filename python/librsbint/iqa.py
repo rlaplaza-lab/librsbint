@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -12,6 +13,9 @@ from .basins import BasinGroups, BasinInfo, Partition, _unpack_wf_and_partition
 from .integrate import Grid, _check_max_basins, resolve_backend
 from .model import ElectronicState, GaussianBasis, System
 from .results import Results
+
+if TYPE_CHECKING:
+    from .symmetry import BasinSymmetry
 
 BACKEND_MAP = {"direct": 0, "fmm": 1}
 NUCLEAR_POLICY_MAP = {"separate": 0, "by_basin": 1, "auto": 1}
@@ -70,7 +74,7 @@ def _fetch_last_perf(ffi: Any, lib: Any) -> dict[str, float]:
 
 def _apply_basin_groups(
     ffi: Any, lib: Any, bg: BasinGroups
-) -> tuple[bool, list[str], dict[str, list[int]]]:
+) -> tuple[bool, list[str], dict[str, list[int]], BasinGroups]:
     check_status(
         lib.librsbint_set_basin_groups(
             int(bg.raw_basin_ids.size),
@@ -79,7 +83,7 @@ def _apply_basin_groups(
             int(bg.n_groups),
         )
     )
-    return True, list(bg.labels), {k: list(v) for k, v in bg.groups.items()}
+    return True, list(bg.labels), {k: list(v) for k, v in bg.groups.items()}, bg
 
 
 def _configure_basin_groups(
@@ -93,10 +97,10 @@ def _configure_basin_groups(
     partition: Partition,
     grid: Grid,
     unmapped_basins: str = "error",
-) -> tuple[bool, list[str] | None, dict[str, list[int]] | None]:
+) -> tuple[bool, list[str] | None, dict[str, list[int]] | None, BasinGroups | None]:
     if basin_groups is None:
         check_status(lib.librsbint_set_basin_groups(0, ffi.NULL, ffi.NULL, 0))
-        return False, None, None
+        return False, None, None, None
 
     if isinstance(basin_groups, BasinGroups):
         return _apply_basin_groups(ffi, lib, basin_groups)
@@ -141,9 +145,12 @@ def hf_exchange(
     fmm_batch_cap: int = 32,
     isdf_mode: str = "auto",
     isdf_rank_factor: float = 6.0,
+    symmetry: BasinSymmetry | None = None,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float | str | bool]:
     """Compute exact HF/KS exchange matrix X_AB and localization/delocalization indices."""
+    from .symmetry import active_basin_symmetry
+
     ffi, lib = get_ffi_and_lib()
     resolved_backend = resolve_backend(backend)
     isdf_key = isdf_mode.strip().lower()
@@ -171,22 +178,23 @@ def hf_exchange(
     deloc_buf = np.zeros((max_basins, max_basins), dtype=np.float64)
     e_x = ffi.new("double *")
 
-    check_status(
-        lib.librsbint_hf_exchange(
-            grid.handle,
-            basis.handle,
-            state.handle,
-            BACKEND_MAP[resolved_backend],
-            float(eps_fmm),
-            int(max_basins),
-            out_nb,
-            ffi.from_buffer("int64_t *", bids),
-            ffi.from_buffer("double *", x_buf),
-            ffi.from_buffer("double *", loc_buf),
-            ffi.from_buffer("double *", deloc_buf),
-            e_x,
+    with active_basin_symmetry(symmetry):
+        check_status(
+            lib.librsbint_hf_exchange(
+                grid.handle,
+                basis.handle,
+                state.handle,
+                BACKEND_MAP[resolved_backend],
+                float(eps_fmm),
+                int(max_basins),
+                out_nb,
+                ffi.from_buffer("int64_t *", bids),
+                ffi.from_buffer("double *", x_buf),
+                ffi.from_buffer("double *", loc_buf),
+                ffi.from_buffer("double *", deloc_buf),
+                e_x,
+            )
         )
-    )
     nb = _check_max_basins(int(out_nb[0]), max_basins, "hf_exchange")
     x_mat = x_buf[:nb, :nb].copy()
     return {
@@ -244,9 +252,20 @@ def run_iqa(
     use_analytic_rowsum: bool = False,
     isdf_mode: str = "auto",
     isdf_rank_factor: float = 6.0,
+    use_symmetry: bool = True,
+    symmetry: BasinSymmetry | None = None,
+    symmetry_tol: float = 2e-3,
+    symmetry_density_tol: float = 1e-5,
     max_basins: int = 256,
 ) -> Results:
     """Run full real-space IQA energy decomposition on ANY real-space Partition."""
+    from .symmetry import (
+        active_basin_symmetry,
+        adapt_basin_symmetry_for_groups,
+        resolve_basin_symmetry,
+        symmetry_metadata,
+    )
+
     wf_obj, system, basis, st, part = _unpack_wf_and_partition(
         wf_or_system, basis_or_partition, state, partition, caller="run_iqa"
     )
@@ -384,7 +403,7 @@ def run_iqa(
                 float(isdf_rank_factor),
             )
         )
-        grouped, group_labels, group_membership = _configure_basin_groups(
+        grouped, group_labels, group_membership, bg_obj = _configure_basin_groups(
             ffi,
             lib,
             basin_groups,
@@ -395,6 +414,29 @@ def run_iqa(
             grid=active_grid,
             unmapped_basins=unmapped_basins,
         )
+
+        mo_c = (
+            wf_obj._data.get("electronic", {}).get("mo_coeff_alpha")
+            if wf_obj is not None and hasattr(wf_obj, "_data")
+            else None
+        )
+        active_bsym = resolve_basin_symmetry(
+            system,
+            part,
+            basis,
+            st,
+            use_symmetry=use_symmetry,
+            symmetry=symmetry,
+            tol_bohr=symmetry_tol,
+            tol_density=symmetry_density_tol,
+            dm1_mo=d1,
+            dm2_mo=d2,
+            n_core=n_core,
+            rdm_ordering=rdm_ordering,
+            mo_coeff_alpha=mo_c,
+        )
+        if grouped and bg_obj is not None and active_bsym is not None:
+            active_bsym = adapt_basin_symmetry_for_groups(active_bsym, bg_obj)
 
         natom = system.natom
         out_nb = ffi.new("int32_t *")
@@ -440,6 +482,8 @@ def run_iqa(
         vxc_intra_out: np.ndarray | None = None
         w_out: np.ndarray | None = None
 
+        sym_stack = contextlib.ExitStack()
+        sym_activated = sym_stack.enter_context(active_basin_symmetry(active_bsym))
         if method_key == "rdm":
             assert d1 is not None and d2 is not None
             out_rank = ffi.new("int32_t *")
@@ -519,7 +563,10 @@ def run_iqa(
                 )
                 nb = _check_max_basins(int(out_nb[0]), max_basins, "run_iqa(hf)")
                 extra_totals = {"e_exchange": float(scalars[3])}
-                extra_meta = {"localize_mos": bool(localize_mos), "eps_screen": float(eps_screen)}
+                extra_meta = {
+                    "localize_mos": bool(localize_mos),
+                    "eps_screen": float(eps_screen),
+                }
             else:
                 assert resolved_fids is not None and resolved_fwts is not None
                 out_n_guarded = ffi.new("int32_t *")
@@ -584,6 +631,8 @@ def run_iqa(
             loc_arr = loc_buf[:nb].copy()
             deloc_arr = deloc_buf[:nb, :nb].copy()
 
+        sym_meta = symmetry_metadata(active_bsym, nb, activated=sym_activated)
+
         ginfo = active_grid.info()
         perf = _fetch_last_perf(ffi, lib)
         labels = (
@@ -641,12 +690,15 @@ def run_iqa(
                 "duffy_order": int(duffy_order),
                 "grouped_fragments": bool(grouped),
                 **({"fragment_groups": group_membership} if group_membership is not None else {}),
+                **sym_meta,
                 **extra_meta,
             },
             partition_kind=part.kind,
             basin_labels=labels,
         )
     finally:
+        if "sym_stack" in locals():
+            sym_stack.close()
         if grouped:
             lib.librsbint_set_basin_groups(0, ffi.NULL, ffi.NULL, 0)
         if owns_grid:

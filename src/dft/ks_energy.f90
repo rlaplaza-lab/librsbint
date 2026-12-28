@@ -7,6 +7,8 @@ module librsbint_ks_energy
   use librsbint_orbitals,      only: electronic_state_t
   use librsbint_density,       only: eval_density_batch
   use librsbint_adaptive,      only: quadrature_t
+  use librsbint_symmetry,      only: basin_symmetry_t, symmetry_matches_basins, &
+                                     symmetry_expand_basin_vector
   use librsbint_libxc_adapter, only: xc_functional_t, xc_eval_exc_batch
   use librsbint_omp_utils,     only: omp_max_threads_safe, omp_thread_num_safe
   use librsbint_mpi_context,   only: mpi_context_t, mpi_allreduce_sum_1d_dp, mpi_allreduce_max_i32
@@ -21,7 +23,7 @@ contains
   !   E_{xc, A}^{semi} = integral_{Omega_A} rho(r) * eps_{xc}^{semi}(r) dr
   subroutine integrate_semilocal_xc(quad, basis, state, xc, basin_ids, nb, &
                                     exc_semi_basin, exc_semi_total, err, &
-                                    slot_of_pt_in, mpi_ctx)
+                                    slot_of_pt_in, mpi_ctx, sym_in)
     type(quadrature_t),       intent(in)  :: quad
     type(gaussian_basis_t),   intent(in)  :: basis
     type(electronic_state_t), intent(in)  :: state
@@ -32,13 +34,15 @@ contains
     type(error_t),            intent(inout) :: err
     integer(i32),             intent(in), optional :: slot_of_pt_in(:)
     type(mpi_context_t),      intent(in), optional :: mpi_ctx
+    type(basin_symmetry_t),   intent(in), optional :: sym_in
 
     integer(i32) :: nt, tid, ic, npts_c, max_npts_c, q_loc, slot, rank, nprocs, err_loc, err_glob
     integer(i64) :: q0, q1, idx_g
     real(dp), allocatable :: exc_tl(:,:)
     real(dp), allocatable :: ra(:), rb(:), ga(:,:), gb(:,:), ta(:), tb(:), la(:), lb(:), eps_xc(:)
+    logical,  allocatable :: is_rep(:)
     real(dp) :: rho_tot
-    logical :: any_err, has_slots
+    logical :: any_err, has_slots, use_sym, cell_needed
     type(error_t) :: local_err, first_err, sync_err
 
     exc_semi_basin = 0.0_dp
@@ -61,6 +65,15 @@ contains
     end do
 
     has_slots = present(slot_of_pt_in)
+    use_sym = .false.
+    if (present(sym_in)) use_sym = symmetry_matches_basins(sym_in, nb, basin_ids)
+    allocate(is_rep(max(1_i32, nb)))
+    if (use_sym) then
+      is_rep(1:nb) = sym_in%is_rep_basin(1:nb)
+    else
+      is_rep = .true.
+    end if
+
     nt = max(1_i32, omp_max_threads_safe())
     allocate(exc_tl(nb, nt))
     exc_tl  = 0.0_dp
@@ -69,9 +82,9 @@ contains
 
     !$omp parallel default(none) &
     !$omp shared(quad, basis, state, xc, basin_ids, nb, exc_tl, any_err, first_err, &
-    !$omp        rank, nprocs, has_slots, slot_of_pt_in, max_npts_c) &
+    !$omp        rank, nprocs, has_slots, slot_of_pt_in, is_rep, use_sym, max_npts_c) &
     !$omp private(tid, ic, q0, q1, npts_c, ra, rb, ga, gb, ta, tb, la, lb, eps_xc, &
-    !$omp         q_loc, idx_g, slot, rho_tot, local_err)
+    !$omp         q_loc, idx_g, slot, rho_tot, cell_needed, local_err)
     tid = omp_thread_num_safe() + 1_i32
     call local_err%clear()
     allocate(ra(max_npts_c), rb(max_npts_c), eps_xc(max_npts_c))
@@ -84,6 +97,26 @@ contains
       q0 = quad%cell_offsets(ic); q1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       npts_c = int(q1 - q0 + 1_i64, i32)
       if (npts_c <= 0_i32) cycle
+
+      if (use_sym) then
+        cell_needed = .false.
+        do q_loc = 1_i32, npts_c
+          idx_g = q0 + int(q_loc - 1_i32, i64)
+          if (has_slots) then
+            slot = slot_of_pt_in(idx_g)
+          else if (quad%status(idx_g) == CLASS_OK .and. quad%basin_id(idx_g) > 0_i64) then
+            slot = find_basin_slot(nb, basin_ids, quad%basin_id(idx_g))
+          else
+            slot = 0_i32
+          end if
+          if (slot > 0_i32 .and. slot <= nb) then
+            if (is_rep(slot)) then
+              cell_needed = .true.; exit
+            end if
+          end if
+        end do
+        if (.not. cell_needed) cycle
+      end if
 
       if (xc%needs_lapl) then
         call eval_density_batch(basis, state, quad%x(:, q0:q1), ra(1:npts_c), rb(1:npts_c), &
@@ -129,8 +162,10 @@ contains
             slot = 0_i32
           end if
           if (slot > 0_i32 .and. slot <= nb) then
-            rho_tot = ra(q_loc) + rb(q_loc)
-            exc_tl(slot, tid) = exc_tl(slot, tid) + quad%w(idx_g) * rho_tot * eps_xc(q_loc)
+            if (is_rep(slot)) then
+              rho_tot = ra(q_loc) + rb(q_loc)
+              exc_tl(slot, tid) = exc_tl(slot, tid) + quad%w(idx_g) * rho_tot * eps_xc(q_loc)
+            end if
           end if
         end do
       end if
@@ -146,7 +181,7 @@ contains
     do tid = 1_i32, nt
       exc_semi_basin = exc_semi_basin + exc_tl(:, tid)
     end do
-    deallocate(exc_tl)
+    deallocate(exc_tl, is_rep)
 
     if (any_err) then
       err = first_err
@@ -168,6 +203,8 @@ contains
     else if (.not. err%is_ok()) then
       return
     end if
+
+    if (use_sym) call symmetry_expand_basin_vector(sym_in, exc_semi_basin)
 
     exc_semi_total = sum(exc_semi_basin)
     call err%clear()

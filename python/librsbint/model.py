@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from ._common import resolve_norm_mode
 from ._ffi import _OwnedHandle, check_status, get_ffi_and_lib
 from .io import read_state_hdf5
+
+if TYPE_CHECKING:
+    from .symmetry import SymmetryInfo
 
 
 class System(_OwnedHandle):
@@ -58,6 +62,7 @@ class System(_OwnedHandle):
         self.spin_mult = int(spin_mult)
         self._natom: int | None = None
         self._nuclear_repulsion: float | None = None
+        self._point_group: str | None = None
 
     @classmethod
     def from_hdf5(cls, path: str | Path) -> System:
@@ -89,6 +94,24 @@ class System(_OwnedHandle):
             check_status(lib.librsbint_system_nuclear_repulsion(h, v))
             self._nuclear_repulsion = float(v[0])
         return self._nuclear_repulsion
+
+    def symmetry(
+        self,
+        *,
+        tol_bohr: float = 2e-3,
+        subgroup: str | None = None,
+    ) -> SymmetryInfo:
+        """Analyze molecular point-group symmetry via ``libmolsymm``."""
+        from .symmetry import analyze_symmetry
+
+        return analyze_symmetry(self, tol_bohr=tol_bohr, subgroup=subgroup)
+
+    @property
+    def point_group(self) -> str:
+        """Detected Schönflies point-group label from ``libmolsymm``."""
+        if self._point_group is None:
+            self._point_group = self.symmetry().point_group
+        return self._point_group
 
 
 class GaussianBasis(_OwnedHandle):

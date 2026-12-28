@@ -9,10 +9,12 @@ option(LIBRSBINT_ENABLE_MPI "Enable MPI distributed-memory parallelism" ON)
 option(LIBRSBINT_ENABLE_HDF5 "Enable native Fortran HDF5 I/O if found" ON)
 option(LIBRSBINT_ENABLE_FMM3D "Enable FMM3D far-field Coulomb backend if found" ON)
 option(LIBRSBINT_ENABLE_LIBXC "Enable Libxc DFT functional backend if found" ON)
+option(LIBRSBINT_ENABLE_MOLSYMM "Enable libmolsymm native point-group symmetry backend if found" ON)
 option(LIBRSBINT_REQUIRE_OPENMP "Fail configure if OpenMP is not found" OFF)
 option(LIBRSBINT_REQUIRE_MPI "Fail configure if Fortran MPI is not found" OFF)
 option(LIBRSBINT_REQUIRE_FMM3D "Fail configure if FMM3D is not found" OFF)
 option(LIBRSBINT_REQUIRE_LIBXC "Fail configure if Libxc is not found" OFF)
+option(LIBRSBINT_REQUIRE_MOLSYMM "Fail configure if libmolsymm is not found" OFF)
 option(LIBRSBINT_MARCH_NATIVE "Opt-in architecture-specific flags in Release mode" OFF)
 set(LIBRSBINT_PORTABLE_ARCH "" CACHE STRING "Optional portable -march target for Release wheel builds (e.g. x86-64-v2)")
 option(LIBRSBINT_WARNINGS_AS_ERRORS "Treat Fortran compiler warnings as errors" OFF)
@@ -75,6 +77,15 @@ if(LIBRSBINT_ENABLE_LIBXC)
   endif()
 endif()
 
+# Optional libmolsymm (native C/Fortran point-group symmetry)
+set(HAVE_MOLSYMM 0)
+if(LIBRSBINT_ENABLE_MOLSYMM)
+  find_package(Molsymm)
+  if(Molsymm_FOUND)
+    set(HAVE_MOLSYMM 1)
+  endif()
+endif()
+
 if(HAVE_OPENMP EQUAL 0 AND LIBRSBINT_REQUIRE_OPENMP)
   message(FATAL_ERROR "LIBRSBINT_REQUIRE_OPENMP=ON but Fortran OpenMP was not found.")
 endif()
@@ -86,6 +97,9 @@ if(HAVE_FMM3D EQUAL 0 AND LIBRSBINT_REQUIRE_FMM3D)
 endif()
 if(HAVE_LIBXC EQUAL 0 AND LIBRSBINT_REQUIRE_LIBXC)
   message(FATAL_ERROR "LIBRSBINT_REQUIRE_LIBXC=ON but Libxc was not found. Set LIBXC_ROOT or run scripts/build_deps.sh.")
+endif()
+if(HAVE_MOLSYMM EQUAL 0 AND LIBRSBINT_REQUIRE_MOLSYMM)
+  message(FATAL_ERROR "LIBRSBINT_REQUIRE_MOLSYMM=ON but libmolsymm was not found. Set MOLSYMM_ROOT or run scripts/build_deps.sh.")
 endif()
 
 # Capture git hash if available
@@ -134,6 +148,8 @@ set(LIBRSBINT_SOURCES
   src/core/timers.f90
   src/geometry/labels.f90
   src/core/utils.f90
+  src/geometry/molsymm_adapter.f90
+  src/geometry/symmetry.f90
   src/fields/basis.f90
   src/fields/gaussian_eval.f90
   src/fields/orbitals.f90
@@ -265,6 +281,18 @@ if(HAVE_LIBXC)
   endif()
 endif()
 
+if(HAVE_MOLSYMM)
+  target_compile_definitions(rsbint PRIVATE HAVE_MOLSYMM=1)
+  target_link_libraries(rsbint PRIVATE molsymm::molsymm)
+  if(NOT Molsymm_IS_STATIC AND Molsymm_LIBRARY)
+    get_filename_component(_molsymm_lib_dir "${Molsymm_LIBRARY}" DIRECTORY)
+    set_property(TARGET rsbint APPEND PROPERTY BUILD_RPATH "${_molsymm_lib_dir}")
+    if(NOT DEFINED SKBUILD OR APPLE)
+      set_property(TARGET rsbint APPEND PROPERTY INSTALL_RPATH "${_molsymm_lib_dir}")
+    endif()
+  endif()
+endif()
+
 librsbint_apply_compiler_options(rsbint)
 
 message(STATUS "=== librsbint ${PROJECT_VERSION} Configuration ===")
@@ -275,6 +303,7 @@ message(STATUS "  MPI        : ${HAVE_MPI}")
 message(STATUS "  HDF5 (F90) : ${HAVE_HDF5}")
 message(STATUS "  FMM3D      : ${HAVE_FMM3D}")
 message(STATUS "  Libxc      : ${HAVE_LIBXC}")
+message(STATUS "  libmolsymm : ${HAVE_MOLSYMM}")
 
 if(DEFINED SKBUILD)
   install(TARGETS rsbint

@@ -12,8 +12,10 @@
 #   ARCH_FLAGS     Target arch flags (default: "" portable; set "-march=native" on HPC)
 #   FMM3D_REF      Git ref for Flatiron FMM3D (default: v2.1.0)
 #   LIBXC_VERSION  Libxc release version (default: 6.2.2)
+#   MOLSYMM_REF    Git ref for libmolsymm (default: v3.3.0)
 #   BUILD_FMM3D    1 to build FMM3D (default: 1)
 #   BUILD_LIBXC    1 to build Libxc (default: 1)
+#   BUILD_MOLSYMM  1 to build libmolsymm (default: 1)
 
 set -euo pipefail
 
@@ -39,8 +41,10 @@ CXX="${CXX:-g++}"
 ARCH_FLAGS="${ARCH_FLAGS:-}"
 FMM3D_REF="${FMM3D_REF:-v2.1.0}"
 LIBXC_VERSION="${LIBXC_VERSION:-6.2.2}"
+MOLSYMM_REF="${MOLSYMM_REF:-v3.3.0}"
 BUILD_FMM3D="${BUILD_FMM3D:-1}"
 BUILD_LIBXC="${BUILD_LIBXC:-1}"
+BUILD_MOLSYMM="${BUILD_MOLSYMM:-1}"
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/librsbint-deps.XXXXXX")"
 trap 'rm -rf "${WORK_DIR}"' EXIT
@@ -115,6 +119,32 @@ if [[ "${BUILD_LIBXC}" == "1" ]]; then
   echo "Installed Libxc -> ${PREFIX}/lib"
 fi
 
+if [[ "${BUILD_MOLSYMM}" == "1" ]]; then
+  echo "--- Building libmolsymm (${MOLSYMM_REF}) ---"
+  git clone --depth 1 --branch "${MOLSYMM_REF}" https://github.com/rlaplaza-lab/libmolsymm.git "${WORK_DIR}/libmolsymm"
+
+  CMAKE_GEN_ARGS=()
+  if command -v ninja >/dev/null 2>&1; then
+    CMAKE_GEN_ARGS=(-G Ninja)
+  fi
+  cmake -S "${WORK_DIR}/libmolsymm" -B "${WORK_DIR}/libmolsymm-build" \
+    "${CMAKE_GEN_ARGS[@]}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_COMPILER="${CXX}" \
+    -DCMAKE_CXX_FLAGS="-O3 ${ARCH_FLAGS}" \
+    -DCMAKE_INSTALL_PREFIX="${PREFIX}" \
+    -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_MACOSX_RPATH=ON \
+    -DCMAKE_INSTALL_NAME_DIR="@rpath" \
+    -DMOLSYMM_BUILD_SHARED=ON \
+    -DMOLSYMM_BUILD_PYTHON=OFF \
+    -DMOLSYMM_BUILD_FORTRAN=OFF \
+    -DMOLSYMM_BUILD_TESTS=OFF
+  cmake --build "${WORK_DIR}/libmolsymm-build" -j "${JOBS}"
+  cmake --install "${WORK_DIR}/libmolsymm-build"
+  echo "Installed libmolsymm -> ${PREFIX}/lib"
+fi
+
 echo "=== Done ==="
 echo "Configure librsbint with:"
-echo "  FMM3D_ROOT=${PREFIX} LIBXC_ROOT=${PREFIX}"
+echo "  FMM3D_ROOT=${PREFIX} LIBXC_ROOT=${PREFIX} MOLSYMM_ROOT=${PREFIX}"

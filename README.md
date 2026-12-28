@@ -103,6 +103,7 @@ librsbint_finalize();
 - **OpenMP + Hybrid MPI**: enabled by default; set `OPENBLAS_NUM_THREADS=1` alongside `OMP_NUM_THREADS`. On fat multi-core nodes (32–128 cores), run hybrid MPI+OpenMP (e.g., `mpiexec -n 8` × `OMP_NUM_THREADS=8`); see [docs/parallel.md](docs/parallel.md).
 - **Libxc** (`-DLIBXC_ROOT=...`): enables `method="dft"` (`"dft_pendas2016"`).
 - **FMM3D** (`-DFMM3D_ROOT=...`): enables fast multi-density `backend="fmm"` far-field Coulomb/exchange (`backend="auto"` uses FMM3D when built and falls back to `"direct"` otherwise).
+- **libmolsymm** (`-DMOLSYMM_ROOT=...` for native Fortran/C; installed automatically via PyPI for Python): powers all point-group detection, orbit auditing, symmetrization, and default-on symmetry-reduced 1e/2e IQA (`use_symmetry=True`).
 
 ## License
 

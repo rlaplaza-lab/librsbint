@@ -223,7 +223,7 @@ contains
   ! Exploits eigendecomposition T = sum_k eig_k v_k v_k^T so ONLY r_eff <= r single-density
   ! Coulomb solves (for f_k = zeta * v_k) are needed!
   subroutine contract_isdf_coulomb(quad, r, zeta, t_mat, scale, basin_ids, nb, out_mat, err, &
-                                   backend, eps_fmm, kern_in, graph_in, slot_of_pt_in)
+                                   backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, src_basin_mask)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: r, nb
     real(dp),                 intent(in)    :: zeta(quad%nq, r), t_mat(r, r), scale
@@ -235,6 +235,7 @@ contains
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
+    logical,                  intent(in),    optional :: src_basin_mask(:)
 
     integer(i32) :: bk, lwork, info, k, istat
     real(dp) :: eps, work_q(1), max_e
@@ -269,11 +270,12 @@ contains
                  zeta, int(quad%nq), t_sym(:, k), int(r), 0.0_dp, f_vec, int(quad%nq))
       if (bk == ISDF_BACKEND_DIRECT) then
         call compute_direct_coulomb_matrix(quad, f_vec, f_vec, basin_ids, nb, j_tmp, err, &
-                                           kern_in=kern_in, slot_of_pt_in=slot_of_pt_in)
+                                           kern_in=kern_in, slot_of_pt_in=slot_of_pt_in, &
+                                           src_basin_mask=src_basin_mask)
       else
         call compute_fmm_coulomb_matrix(quad, f_vec, f_vec, basin_ids, nb, j_tmp, err, &
                                         eps_fmm=eps, kern_in=kern_in, graph_in=graph_in, &
-                                        slot_of_pt_in=slot_of_pt_in)
+                                        slot_of_pt_in=slot_of_pt_in, src_basin_mask=src_basin_mask)
       end if
       if (.not. err%is_ok()) exit
       out_mat = out_mat + (scale * eigs(k)) * j_tmp
@@ -286,7 +288,7 @@ contains
   subroutine compute_hf_exchange_isdf(quad, n_occ, mo_vals, occ_vals, spin_fac, &
                                       rank_factor, basin_ids, nb, x_matrix, err, &
                                       backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, &
-                                      rank_used_out)
+                                      rank_used_out, src_basin_mask)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: n_occ, nb
     real(dp),                 intent(in)    :: mo_vals(quad%nq, n_occ), occ_vals(n_occ), spin_fac, rank_factor
@@ -299,6 +301,7 @@ contains
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     integer(i32),             intent(out),   optional :: rank_used_out
+    logical,                  intent(in),    optional :: src_basin_mask(:)
 
     integer(i32) :: r_req, r_out, i, mu
     integer(i64), allocatable :: idx(:)
@@ -322,10 +325,11 @@ contains
     if (present(kern_in) .and. present(graph_in) .and. present(slot_of_pt_in)) then
       call contract_isdf_coulomb(quad, r_out, zeta, t_mat, -spin_fac, basin_ids, nb, x_matrix, err, &
                                  backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                                 graph_in=graph_in, slot_of_pt_in=slot_of_pt_in)
+                                 graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
+                                 src_basin_mask=src_basin_mask)
     else
       call contract_isdf_coulomb(quad, r_out, zeta, t_mat, -spin_fac, basin_ids, nb, x_matrix, err, &
-                                 backend=backend, eps_fmm=eps_fmm)
+                                 backend=backend, eps_fmm=eps_fmm, src_basin_mask=src_basin_mask)
     end if
     deallocate(idx, zeta, mo_sub, p_mat, t_mat)
   end subroutine compute_hf_exchange_isdf
@@ -333,7 +337,8 @@ contains
   ! ISDF/THC correlated 2-RDM basin matrix W_xc(A, B) bypassing O(n_mo^6) DSYEV completely!
   !   T(mu, nu) = sum_{p,q,r,s} D2_xc(p,q,r,s) phi_p(r_mu) phi_q(r_mu) phi_r(r_nu) phi_s(r_nu)
   subroutine compute_rdm2_isdf(quad, nmo, mo_grid, d2_xc_chem, rank_factor, basin_ids, nb, w_mat, err, &
-                               backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, rank_used_out)
+                               backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, rank_used_out, &
+                               src_basin_mask)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: nmo, nb
     real(dp),                 intent(in)    :: mo_grid(quad%nq, nmo), d2_xc_chem(nmo, nmo, nmo, nmo), rank_factor
@@ -346,6 +351,7 @@ contains
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     integer(i32),             intent(out),   optional :: rank_used_out
+    logical,                  intent(in),    optional :: src_basin_mask(:)
 
     integer(i32) :: r_req, r_out, p, q, r, s, mu, n2
     integer(i64), allocatable :: idx(:)
@@ -384,10 +390,11 @@ contains
     if (present(kern_in) .and. present(graph_in) .and. present(slot_of_pt_in)) then
       call contract_isdf_coulomb(quad, r_out, zeta, t_mat, 1.0_dp, basin_ids, nb, w_mat, err, &
                                  backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                                 graph_in=graph_in, slot_of_pt_in=slot_of_pt_in)
+                                 graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
+                                 src_basin_mask=src_basin_mask)
     else
       call contract_isdf_coulomb(quad, r_out, zeta, t_mat, 1.0_dp, basin_ids, nb, w_mat, err, &
-                                 backend=backend, eps_fmm=eps_fmm)
+                                 backend=backend, eps_fmm=eps_fmm, src_basin_mask=src_basin_mask)
     end if
     deallocate(idx, zeta, t_mat)
   end subroutine compute_rdm2_isdf

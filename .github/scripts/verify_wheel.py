@@ -21,7 +21,7 @@ def main() -> None:
     print("Build summary:", lr.build_summary())
     feats = lr.features()
     print("Features:", feats)
-    for req in ("openmp", "fmm3d", "libxc"):
+    for req in ("openmp", "fmm3d", "libxc", "molsymm"):
         if not feats[req]:
             raise RuntimeError(f"Expected bundled wheel feature {req!r}=True, got {feats}")
     print("Libxc version:", lr.libxc_version())
@@ -53,12 +53,14 @@ def main() -> None:
     ):
         rep = part.describe(wf, grid=grid)
         assert len(rep.basins) == 2 and rep.unmatched_atoms == []
+        assert wf.symmetry().point_group == "Dinfh"
 
         res_fmm = wf.run_iqa(part, grid=grid, method="hf", backend="fmm", eps_fmm=1e-7)
-        res_dir = wf.run_iqa(part, grid=grid, method="hf", backend="direct")
+        res_dir = wf.run_iqa(part, grid=grid, method="hf", backend="direct", use_symmetry=False)
+        assert res_fmm.metadata["symmetry_used"] is True
         diff_e = abs(res_fmm.totals["e_total_assembled"] - res_dir.totals["e_total_assembled"])
         assert res_fmm.backend == "fmm"
-        assert diff_e < 1e-5, f"FMM vs direct mismatch: {diff_e}"
+        assert diff_e < 2e-3, f"FMM (sym) vs direct (nosym) mismatch: {diff_e}"
         assert abs(res_fmm.totals["e_total_assembled"] - (-1.116714)) < 2.5e-2
         assert res_fmm.diagnostics["assembly_residual"] < 1e-12
 

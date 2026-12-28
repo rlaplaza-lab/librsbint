@@ -7,6 +7,8 @@ module librsbint_rdm
   use librsbint_basis,            only: gaussian_basis_t
   use librsbint_orbitals,         only: electronic_state_t
   use librsbint_adaptive,         only: quadrature_t
+  use librsbint_symmetry,         only: basin_symmetry_t, symmetry_matches_basins, &
+                                        symmetry_expand_basin_matrix
   use librsbint_nearfield,        only: nearfield_kernel_t, nearfield_kernel_init, &
                                         nearfield_graph_t, nearfield_graph_build
   use librsbint_coulomb_direct,   only: compute_direct_coulomb_matrix
@@ -291,7 +293,8 @@ contains
 
   subroutine stream_factors_on_mo_grid(quad, mo_grid, factors, basin_ids, nb, w_mat, err, &
                                        backend, eps_fmm, kern_in, graph_in, &
-                                       max_batch_factors, max_mem_mb, slot_of_pt_in, mpi_ctx, perf)
+                                       max_batch_factors, max_mem_mb, slot_of_pt_in, mpi_ctx, perf, &
+                                       src_basin_mask)
     type(quadrature_t),       intent(in)    :: quad
     real(dp),                 intent(in)    :: mo_grid(:,:)
     type(rdm2_factors_t),     intent(in)    :: factors
@@ -307,6 +310,7 @@ contains
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(perf_counters_t),    intent(inout), optional :: perf
+    logical,                  intent(in),    optional :: src_basin_mask(:)
 
     type(nearfield_kernel_t), target  :: local_kern
     type(nearfield_kernel_t), pointer :: kern_ptr
@@ -411,7 +415,8 @@ contains
             do k = 1_i32, nb_k
               call compute_direct_coulomb_matrix(quad, f_batch(:, k), f_batch(:, k), basin_ids, nb, &
                                                  j_tmp, err, kern_in=kern_ptr, &
-                                                 slot_of_pt_in=slot_of_pt_in)
+                                                 slot_of_pt_in=slot_of_pt_in, &
+                                                 src_basin_mask=src_basin_mask)
               if (.not. err%is_ok()) exit
               w_loc = w_loc + lam_batch(k) * j_tmp
             end do
@@ -420,7 +425,8 @@ contains
                                                 lam_batch(1:nb_k), basin_ids, nb, w_loc, err, &
                                                 eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
                                                 max_batch_nd=bsize, max_mem_mb=mem_mb, perf=perf, &
-                                                slot_of_pt_in=slot_of_pt_in)
+                                                slot_of_pt_in=slot_of_pt_in, &
+                                                src_basin_mask=src_basin_mask)
           end if
           if (.not. err%is_ok()) exit
           k0 = k1 + 1_i32
@@ -441,13 +447,19 @@ contains
       end if
     end if
 
-    if (err%is_ok()) w_mat = w_mat + 0.5_dp * (w_loc + transpose(w_loc))
+    if (err%is_ok()) then
+      if (present(src_basin_mask)) then
+        w_mat = w_mat + w_loc
+      else
+        w_mat = w_mat + 0.5_dp * (w_loc + transpose(w_loc))
+      end if
+    end if
     deallocate(my_k, w_loc)
   end subroutine stream_factors_on_mo_grid
 
   subroutine compute_rdm2_basin_matrix(quad, basis, state, factors, basin_ids, nb, w_mat, err, &
                                        backend, eps_fmm, kern_in, graph_in, max_batch_factors, &
-                                       max_mem_mb, slot_of_pt_in, mpi_ctx, perf)
+                                       max_mem_mb, slot_of_pt_in, mpi_ctx, perf, sym_in)
     type(quadrature_t),       intent(in)    :: quad
     type(gaussian_basis_t),   intent(in)    :: basis
     type(electronic_state_t), intent(in)    :: state
@@ -464,8 +476,10 @@ contains
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(perf_counters_t),    intent(inout), optional :: perf
+    type(basin_symmetry_t),   intent(in),    optional :: sym_in
 
     real(dp), allocatable :: mo_grid(:,:)
+    logical :: use_sym
 
     w_mat = 0.0_dp
     if (nb <= 0_i32 .or. quad%nq <= 0_i64 .or. factors%rank <= 0_i32) then
@@ -484,11 +498,24 @@ contains
                                 mo_grid, err)
     if (.not. err%is_ok()) return
 
-    call stream_factors_on_mo_grid(quad, mo_grid, factors, basin_ids, nb, w_mat, err, &
-                                   backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                                   graph_in=graph_in, max_batch_factors=max_batch_factors, &
-                                   max_mem_mb=max_mem_mb, slot_of_pt_in=slot_of_pt_in, &
-                                   mpi_ctx=mpi_ctx, perf=perf)
+    use_sym = .false.
+    if (present(sym_in)) use_sym = symmetry_matches_basins(sym_in, nb, basin_ids)
+
+    if (use_sym) then
+      call stream_factors_on_mo_grid(quad, mo_grid, factors, basin_ids, nb, w_mat, err, &
+                                     backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
+                                     graph_in=graph_in, max_batch_factors=max_batch_factors, &
+                                     max_mem_mb=max_mem_mb, slot_of_pt_in=slot_of_pt_in, &
+                                     mpi_ctx=mpi_ctx, perf=perf, &
+                                     src_basin_mask=sym_in%is_rep_basin)
+      if (err%is_ok()) call symmetry_expand_basin_matrix(sym_in, w_mat)
+    else
+      call stream_factors_on_mo_grid(quad, mo_grid, factors, basin_ids, nb, w_mat, err, &
+                                     backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
+                                     graph_in=graph_in, max_batch_factors=max_batch_factors, &
+                                     max_mem_mb=max_mem_mb, slot_of_pt_in=slot_of_pt_in, &
+                                     mpi_ctx=mpi_ctx, perf=perf)
+    end if
     deallocate(mo_grid)
   end subroutine compute_rdm2_basin_matrix
 
@@ -499,7 +526,7 @@ contains
                                         w_xc, out_rank, diag_out, err, &
                                         backend, eps_fmm, kern_in, graph_in, eps_screen, &
                                         localize_core, max_mem_mb, fmm_batch_cap, slot_of_pt_in, &
-                                        mpi_ctx, perf, isdf_mode, isdf_rank_factor)
+                                        mpi_ctx, perf, isdf_mode, isdf_rank_factor, sym_in)
     type(quadrature_t),       intent(in)    :: quad
     type(gaussian_basis_t),   intent(in)    :: basis
     type(electronic_state_t), intent(in)    :: state
@@ -521,6 +548,7 @@ contains
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(perf_counters_t),    intent(inout), optional :: perf
+    type(basin_symmetry_t),   intent(in),    optional :: sym_in
 
     type(nearfield_kernel_t), target  :: local_kern
     type(nearfield_kernel_t), pointer :: kern_ptr
@@ -535,7 +563,7 @@ contains
     integer(i32) :: bk, b_cap, i, a, p, q_i, r_i, s_i, ic, lwork, info, rank, nprocs, pair_idx, istat, err_loc, err_glob
     integer(i32) :: imode, npair_act
     integer(i64) :: q, p0, p1, mem_mb
-    logical :: do_loc, use_isdf
+    logical :: do_loc, use_isdf, use_sym
     type(error_t) :: sync_err
 
     w_xc = 0.0_dp; out_rank = 0_i32
@@ -600,6 +628,8 @@ contains
 
     npair_act = n_act * (n_act + 1_i32) / 2_i32
     use_isdf  = (imode == ISDF_MODE_ON) .or. (imode == ISDF_MODE_AUTO .and. npair_act > 250_i32)
+    use_sym   = .false.
+    if (present(sym_in)) use_sym = symmetry_matches_basins(sym_in, nb, basin_ids)
 
     if (use_isdf) then
       allocate(d2_xc(n_act, n_act, n_act, n_act))
@@ -616,9 +646,16 @@ contains
           end do
         end do
       end do
-      call compute_rdm2_isdf(quad, n_act, mo_act, d2_xc, r_fac, basin_ids, nb, w_xc, err, &
-                             backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
-                             slot_of_pt_in=slot_of_pt_in, rank_used_out=out_rank)
+      if (use_sym) then
+        call compute_rdm2_isdf(quad, n_act, mo_act, d2_xc, r_fac, basin_ids, nb, w_xc, err, &
+                               backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                               slot_of_pt_in=slot_of_pt_in, rank_used_out=out_rank, &
+                               src_basin_mask=sym_in%is_rep_basin)
+      else
+        call compute_rdm2_isdf(quad, n_act, mo_act, d2_xc, r_fac, basin_ids, nb, w_xc, err, &
+                               backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                               slot_of_pt_in=slot_of_pt_in, rank_used_out=out_rank)
+      end if
       deallocate(d2_xc)
       diag_out%n_pairs_full = npair_act
       diag_out%factor_rank  = out_rank
@@ -631,16 +668,25 @@ contains
       out_rank = act_fac%rank
       diag_out = act_fac%diag
 
-      call stream_factors_on_mo_grid(quad, mo_act, act_fac, basin_ids, nb, w_xc, err, &
-                                     backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
-                                     max_batch_factors=b_cap, max_mem_mb=mem_mb, &
-                                     slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf)
+      if (use_sym) then
+        call stream_factors_on_mo_grid(quad, mo_act, act_fac, basin_ids, nb, w_xc, err, &
+                                       backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                                       max_batch_factors=b_cap, max_mem_mb=mem_mb, &
+                                       slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf, &
+                                       src_basin_mask=sym_in%is_rep_basin)
+      else
+        call stream_factors_on_mo_grid(quad, mo_act, act_fac, basin_ids, nb, w_xc, err, &
+                                       backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                                       max_batch_factors=b_cap, max_mem_mb=mem_mb, &
+                                       slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf)
+      end if
     end if
     if (.not. err%is_ok()) then
       deallocate(mo_act); return
     end if
 
     if (n_core == 0_i32) then
+      if (use_sym) call symmetry_expand_basin_matrix(sym_in, w_xc)
       deallocate(mo_act); call err%clear(); return
     end if
 
@@ -663,12 +709,22 @@ contains
       deallocate(mo_act, occ_core); return
     end if
 
-    call compute_hf_exchange_from_orbitals(quad, n_core, mo_core, occ_core, 2.0_dp, &
-                                           basin_ids, nb, w_xc, err, &
-                                           backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
-                                           graph_in=graph_ptr, eps_screen=escreen, &
-                                           max_batch_nd=b_cap, max_mem_mb=mem_mb, &
-                                           slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf)
+    if (use_sym) then
+      call compute_hf_exchange_from_orbitals(quad, n_core, mo_core, occ_core, 2.0_dp, &
+                                             basin_ids, nb, w_xc, err, &
+                                             backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
+                                             graph_in=graph_ptr, eps_screen=escreen, &
+                                             max_batch_nd=b_cap, max_mem_mb=mem_mb, &
+                                             slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf, &
+                                             src_basin_mask=sym_in%is_rep_basin)
+    else
+      call compute_hf_exchange_from_orbitals(quad, n_core, mo_core, occ_core, 2.0_dp, &
+                                             basin_ids, nb, w_xc, err, &
+                                             backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
+                                             graph_in=graph_ptr, eps_screen=escreen, &
+                                             max_batch_nd=b_cap, max_mem_mb=mem_mb, &
+                                             slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf)
+    end if
     deallocate(occ_core)
     if (.not. err%is_ok()) then
       deallocate(mo_act, mo_core); return
@@ -740,18 +796,35 @@ contains
         if (.not. any(cell_act)) cycle
 
         if (bk == COULOMB_BACKEND_DIRECT) then
-          call compute_direct_coulomb_matrix(quad, p_buf, p_buf, basin_ids, nb, j_pair, err, &
-                                             kern_in=kern_ptr, charge_screen_tol=c_tol, &
-                                             slot_of_pt_in=slot_of_pt)
+          if (use_sym) then
+            call compute_direct_coulomb_matrix(quad, p_buf, p_buf, basin_ids, nb, j_pair, err, &
+                                               kern_in=kern_ptr, charge_screen_tol=c_tol, &
+                                               slot_of_pt_in=slot_of_pt, &
+                                               src_basin_mask=sym_in%is_rep_basin)
+          else
+            call compute_direct_coulomb_matrix(quad, p_buf, p_buf, basin_ids, nb, j_pair, err, &
+                                               kern_in=kern_ptr, charge_screen_tol=c_tol, &
+                                               slot_of_pt_in=slot_of_pt)
+          end if
           if (.not. err%is_ok()) exit
           w_ca = w_ca + w_ca_fac * j_pair
         else
-          call compute_fmm_pair_sparse_coulomb(quad, p_buf, w_ca_fac, cell_act, &
-                                               slot_of_pt, nb, w_ca, err, &
-                                               eps_fmm=eps, basin_rel_tol=b_rel_tol, &
-                                               kern_in=kern_ptr, graph_in=graph_ptr, &
-                                               do_nearfield=.true., max_batch_nd=b_cap, &
-                                               max_mem_mb=mem_mb, perf=perf)
+          if (use_sym) then
+            call compute_fmm_pair_sparse_coulomb(quad, p_buf, w_ca_fac, cell_act, &
+                                                 slot_of_pt, nb, w_ca, err, &
+                                                 eps_fmm=eps, basin_rel_tol=b_rel_tol, &
+                                                 kern_in=kern_ptr, graph_in=graph_ptr, &
+                                                 do_nearfield=.true., max_batch_nd=b_cap, &
+                                                 max_mem_mb=mem_mb, perf=perf, &
+                                                 src_basin_mask=sym_in%is_rep_basin)
+          else
+            call compute_fmm_pair_sparse_coulomb(quad, p_buf, w_ca_fac, cell_act, &
+                                                 slot_of_pt, nb, w_ca, err, &
+                                                 eps_fmm=eps, basin_rel_tol=b_rel_tol, &
+                                                 kern_in=kern_ptr, graph_in=graph_ptr, &
+                                                 do_nearfield=.true., max_batch_nd=b_cap, &
+                                                 max_mem_mb=mem_mb, perf=perf)
+          end if
           if (.not. err%is_ok()) exit
         end if
       end do
@@ -771,8 +844,13 @@ contains
     end if
 
     if (err%is_ok()) then
-      w_xc = w_xc + 0.5_dp * (w_ca + transpose(w_ca))
-      w_xc = 0.5_dp * (w_xc + transpose(w_xc))
+      if (use_sym) then
+        w_xc = w_xc + w_ca
+        call symmetry_expand_basin_matrix(sym_in, w_xc)
+      else
+        w_xc = w_xc + 0.5_dp * (w_ca + transpose(w_ca))
+        w_xc = 0.5_dp * (w_xc + transpose(w_xc))
+      end if
     end if
 
     deallocate(mo_core, mo_nat, d1_eigs, slot_of_pt, p_buf, cell_act, j_pair, w_ca)

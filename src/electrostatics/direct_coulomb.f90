@@ -7,6 +7,7 @@ module librsbint_coulomb_direct
   use librsbint_nearfield, only: nearfield_kernel_t, nearfield_kernel_init, &
                                  cells_are_near, eval_nearfield_pair
   use librsbint_omp_utils, only: omp_max_threads_safe, omp_thread_num_safe
+  use librsbint_symmetry,  only: symmetry_build_cell_rep_mask
   implicit none
   private
 
@@ -19,7 +20,7 @@ contains
   ! Reference continuous-cell direct Coulomb solver:
   !   J_AB = integral_A dr1 integral_B dr2 f(r1) g(r2) / |r1 - r2|
   subroutine compute_direct_coulomb_matrix(quad, f_vals, g_vals, basin_ids, nb, j_matrix, err, &
-                                           kern_in, charge_screen_tol, slot_of_pt_in)
+                                           kern_in, charge_screen_tol, slot_of_pt_in, src_basin_mask)
     type(quadrature_t), intent(in) :: quad
     real(dp),           intent(in) :: f_vals(:), g_vals(:)
     integer(i64),       intent(in) :: basin_ids(:)
@@ -29,11 +30,12 @@ contains
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     real(dp),                 intent(in), optional :: charge_screen_tol
     integer(i32),             intent(in), optional :: slot_of_pt_in(:)
+    logical,                  intent(in), optional :: src_basin_mask(:)
 
     type(nearfield_kernel_t), target  :: local_kern
     type(nearfield_kernel_t), pointer :: kern_ptr
     integer(i32), allocatable :: slot_of_pt(:)
-    logical,      allocatable :: cell_active(:)
+    logical,      allocatable :: cell_active(:), cell_has_rep(:)
     real(dp),     allocatable :: wf(:), wg(:), j_tl(:,:,:)
     real(dp) :: ctol, max_c, dx, dy, dz, r, term
     integer(i32) :: nc, nt, tid, ic, jc, sa, sb, istat
@@ -61,7 +63,8 @@ contains
 
     nc = quad%ncells
     nt = omp_max_threads_safe()
-    allocate(slot_of_pt(quad%nq), cell_active(nc), wf(quad%nq), wg(quad%nq), j_tl(nb, nb, nt), stat=istat)
+    allocate(slot_of_pt(quad%nq), cell_active(nc), cell_has_rep(nc), wf(quad%nq), wg(quad%nq), &
+             j_tl(nb, nb, nt), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate direct Coulomb workspace")
       return
@@ -88,11 +91,13 @@ contains
       end do
       cell_active(ic) = (max_c > ctol)
     end do
+    call symmetry_build_cell_rep_mask(nc, quad%cell_offsets, slot_of_pt, nb, &
+                                      cell_has_rep, src_basin_mask)
 
     j_tl = 0.0_dp
 
     !$omp parallel default(none) &
-    !$omp shared(quad, f_vals, g_vals, wf, wg, slot_of_pt, cell_active, nc, j_tl, kern_ptr) &
+    !$omp shared(quad, f_vals, g_vals, wf, wg, slot_of_pt, cell_active, cell_has_rep, nc, j_tl, kern_ptr) &
     !$omp private(tid, ic, jc, p0, p1, q0, q1, i, j, sa, sb, dx, dy, dz, r, term)
     tid = omp_thread_num_safe() + 1_i32
     !$omp do schedule(dynamic, 2)
@@ -101,6 +106,7 @@ contains
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       do jc = ic, nc
         if (.not. cell_active(jc)) cycle
+        if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
         if (cells_are_near(quad%cells(ic), quad%cells(jc)) .or. &
             quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .or. &
             quad%cells(jc)%cell_kind == CELL_KIND_BETA_SPHERE) then
@@ -133,7 +139,7 @@ contains
       j_matrix = j_matrix + j_tl(:, :, tid)
     end do
 
-    deallocate(slot_of_pt, cell_active, wf, wg, j_tl)
+    deallocate(slot_of_pt, cell_active, cell_has_rep, wf, wg, j_tl)
     call err%clear()
   end subroutine compute_direct_coulomb_matrix
 

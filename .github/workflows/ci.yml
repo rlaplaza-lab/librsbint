@@ -28,7 +28,7 @@ jobs:
       - name: Install lint tools
         run: |
           python -m pip install --upgrade pip \
-            ruff mypy fortitude-lint numpy scipy h5py cffi pytest
+            ruff mypy fortitude-lint numpy scipy h5py cffi libmolsymm pytest
 
       - name: Check C ABI header syntax (C11 & C++20 -pedantic -Werror)
         run: |
@@ -168,7 +168,7 @@ jobs:
 
       - name: Build Flatiron FMM3D (on cache miss)
         if: steps.cache-fmm3d.outputs.cache-hit != 'true'
-        run: BUILD_LIBXC=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
+        run: BUILD_LIBXC=0 BUILD_MOLSYMM=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
 
       - name: Configure and build librsbint with FMM3D
         run: |
@@ -190,7 +190,7 @@ jobs:
           export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir build-fmm --output-on-failure --timeout 300 \
             -R "test_fmm_adapter|test_hf_exchange|test_rdm2|test_screening_lowrank"
-          python -m pip install --upgrade pip numpy scipy h5py cffi pytest pyscf
+          python -m pip install --upgrade pip numpy scipy h5py cffi libmolsymm pytest pyscf
           python -m pytest tests/reference/test_fmm_vs_direct.py -v
 
   python-test:
@@ -222,7 +222,7 @@ jobs:
 
       - name: Build Flatiron FMM3D (on cache miss)
         if: steps.cache-fmm3d.outputs.cache-hit != 'true'
-        run: BUILD_LIBXC=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
+        run: BUILD_LIBXC=0 BUILD_MOLSYMM=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
 
       - name: Build and install Python package (scikit-build-core + FMM3D + Libxc)
         run: |
@@ -270,7 +270,7 @@ jobs:
 
       - name: Build Flatiron FMM3D (on cache miss)
         if: steps.cache-fmm3d.outputs.cache-hit != 'true'
-        run: BUILD_LIBXC=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
+        run: BUILD_LIBXC=0 BUILD_MOLSYMM=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
 
       - name: Configure and build (coverage)
         run: |
@@ -293,7 +293,7 @@ jobs:
         run: |
           export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir build --output-on-failure --timeout 300
-          python -m pip install --upgrade pip numpy scipy h5py cffi pytest pyscf
+          python -m pip install --upgrade pip numpy scipy h5py cffi libmolsymm pytest pyscf
           python -m pytest tests/python tests/reference -k "not LiH and not benzene and not methane and not h2o_heavy_atom and not h2o_631g_pbe0 and not locked_golden" -q
 
       - name: Coverage report
@@ -362,6 +362,7 @@ jobs:
             -DLIBRSBINT_ENABLE_HDF5=OFF \
             -DLIBRSBINT_ENABLE_FMM3D=OFF \
             -DLIBRSBINT_ENABLE_LIBXC=OFF \
+            -DLIBRSBINT_ENABLE_MOLSYMM=OFF \
             -DLIBRSBINT_WARNINGS_AS_ERRORS=ON \
             -DLIBRSBINT_BUILD_TESTS=ON
           cmake --build build-minimal -j
