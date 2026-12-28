@@ -360,6 +360,8 @@ def symmetrize_geometry(
     tol_bohr: float = 2e-3,
 ) -> tuple[float, np.ndarray]:
     """Project molecular coordinates onto a point group via ``libmolsymm`` (bohr in/out)."""
+    if tol_bohr <= 0.0:
+        raise ValueError(f"tol_bohr must be positive, got {tol_bohr}")
     system = _extract_system(system_or_wf)
     z_list = np.asarray(system.atomic_numbers, dtype=np.int32).tolist()
     coords_ang = np.asarray(system.coords_bohr, dtype=np.float64) * BOHR_TO_ANGSTROM
@@ -427,11 +429,13 @@ def _eval_rdm2_xc_probe(
 ) -> np.ndarray:
     phi_act = ao_vals @ mo_act
     rdm = np.einsum("ip,iq,jr,js,pqrs->ij", phi_act, phi_act, phi_act, phi_act, d2_chem)
-    if mo_core is not None and d1_act is not None:
+    if mo_core is not None:
         phi_core = ao_vals @ mo_core
         d_core = phi_core @ phi_core.T
-        d_act = phi_act @ d1_act @ phi_act.T
-        rdm = rdm - 2.0 * (d_core * d_core + d_core * d_act)
+        rdm = rdm - 2.0 * (d_core * d_core)
+        if d1_act is not None:
+            d_act = phi_act @ d1_act @ phi_act.T
+            rdm = rdm - 2.0 * (d_core * d_act)
     return rdm
 
 
@@ -501,8 +505,33 @@ def verify_electronic_symmetry(
         scales["elf"] = 1.0
 
     mo_c = mo_coeff_alpha
+    if mo_c is None:
+        mo_c = getattr(st, "mo_coeff_alpha", None)
     if mo_c is None and hasattr(wf_or_system, "_data"):
         mo_c = wf_or_system._data.get("electronic", {}).get("mo_coeff_alpha")
+    if dm2_mo is not None and mo_c is None:
+        # Cannot verify 2-RDM symmetry without MO coefficients; downgrade safely to C1
+        id_idx = _find_identity_index(base_sym.operations_bohr)
+        keep_id = np.array([id_idx], dtype=np.int32)
+        atom_perms = np.ascontiguousarray(base_sym.atom_permutations[keep_id], dtype=np.int32)
+        atom_orbits = _compute_orbits(atom_perms, int(atom_perms.shape[1]))
+        return (
+            replace(
+                base_sym,
+                active_subgroup="C1",
+                electronic_point_group="C1",
+                order=1,
+                is_infinite=False,
+                operations_bohr=np.ascontiguousarray(
+                    base_sym.operations_bohr[keep_id], dtype=np.float64
+                ),
+                atom_permutations=atom_perms,
+                atom_orbits=atom_orbits,
+                atom_representatives=tuple(orb[0] for orb in atom_orbits),
+            ),
+            keep_id,
+            0.0,
+        )
     rdm_probe = _prepare_rdm2_probe(bas, probes, dm1_mo, dm2_mo, n_core, rdm_ordering, mo_c)
 
     kept: list[int] = []
@@ -758,8 +787,9 @@ def adapt_basin_symmetry_for_groups(
     raw_to_grp = np.full(int(basin_sym.basin_ids.size), -1, dtype=np.int32)
     for rid, g1 in zip(basin_groups.raw_basin_ids, basin_groups.raw_to_group, strict=True):
         slot = raw_id_to_slot.get(int(rid), -1)
-        if slot >= 0:
-            raw_to_grp[slot] = int(g1) - 1
+        if slot < 0:
+            return None
+        raw_to_grp[slot] = int(g1) - 1
     if np.any(raw_to_grp < 0):
         return None
 
@@ -1043,6 +1073,11 @@ def symmetrize_results(results: Results, basin_sym: BasinSymmetry) -> Results:
     new_totals["e_total_components"] = e_comp
 
     new_diag = dict(results.diagnostics)
+    if is_dft and "hyb_exx_frac" in results.metadata:
+        hyb = float(results.metadata["hyb_exx_frac"])
+        new_diag["dft_additivity_residual"] = abs(
+            e_xc_term - (new_totals["e_xc_semi"] + hyb * new_totals["e_exchange_ks"])
+        )
     if results.all_nuclei_assigned:
         e_self, v_cl, e_inter = _reassemble_nuclear_iqa(
             kt,

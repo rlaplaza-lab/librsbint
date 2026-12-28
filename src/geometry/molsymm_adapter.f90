@@ -254,39 +254,44 @@ contains
     integer(c_int) :: rc, nrep_c, atom_c
     integer(c_signed_char), allocatable :: mask_c(:)
     integer(i32) :: i, k
+    logical :: loaded
 
     allocate(info%atom_is_rep(natom))
     info%atom_is_rep = .true.
-    if (info%order <= 0_i32) then
+    loaded = .false.
+
+    if (info%order > 0_i32) then
+      f_ptr = c_null_ptr
+      rc = c_molsymm_make_fragmentation(a_ptr, f_ptr)
+      if (rc == 0_c_int .and. c_associated(f_ptr)) then
+        rc = c_molsymm_n_representatives(f_ptr, nrep_c)
+        if (rc == 0_c_int .and. nrep_c > 0_c_int) then
+          info%n_atom_orbits = int(nrep_c, i32)
+          allocate(info%atom_rep(info%n_atom_orbits))
+          do k = 1_i32, info%n_atom_orbits
+            rc = c_molsymm_representative_atom(f_ptr, int(k - 1_i32, c_int), atom_c)
+            info%atom_rep(k) = int(atom_c, i32) + 1_i32
+          end do
+          allocate(mask_c(natom))
+          if (c_molsymm_fragment_mask(f_ptr, mask_c) == 0_c_int) then
+            do i = 1_i32, natom
+              info%atom_is_rep(i) = (mask_c(i) /= 0_c_signed_char)
+            end do
+          end if
+          deallocate(mask_c)
+          loaded = .true.
+        end if
+        call c_molsymm_free_fragmentation(f_ptr)
+      end if
+    end if
+
+    if (.not. loaded) then
       info%n_atom_orbits = natom
       allocate(info%atom_rep(natom))
       do i = 1_i32, natom
         info%atom_rep(i) = i
       end do
-      return
     end if
-
-    f_ptr = c_null_ptr
-    rc = c_molsymm_make_fragmentation(a_ptr, f_ptr)
-    if (rc /= 0_c_int .or. .not. c_associated(f_ptr)) return
-
-    rc = c_molsymm_n_representatives(f_ptr, nrep_c)
-    if (rc == 0_c_int .and. nrep_c > 0_c_int) then
-      info%n_atom_orbits = int(nrep_c, i32)
-      allocate(info%atom_rep(info%n_atom_orbits))
-      do k = 1_i32, info%n_atom_orbits
-        rc = c_molsymm_representative_atom(f_ptr, int(k - 1_i32, c_int), atom_c)
-        info%atom_rep(k) = int(atom_c, i32) + 1_i32
-      end do
-      allocate(mask_c(natom))
-      if (c_molsymm_fragment_mask(f_ptr, mask_c) == 0_c_int) then
-        do i = 1_i32, natom
-          info%atom_is_rep(i) = (mask_c(i) /= 0_c_signed_char)
-        end do
-      end if
-      deallocate(mask_c)
-    end if
-    call c_molsymm_free_fragmentation(f_ptr)
   end subroutine load_fragmentation
 
   subroutine load_operations(a_ptr, info, err)

@@ -365,6 +365,7 @@ def run_iqa(
 
     ffi, lib = get_ffi_and_lib()
     grouped = False
+    sym_stack = contextlib.ExitStack()
     try:
         check_status(
             lib.librsbint_set_iqa_options(
@@ -465,7 +466,6 @@ def run_iqa(
         vxc_intra_out: np.ndarray | None = None
         w_out: np.ndarray | None = None
 
-        sym_stack = contextlib.ExitStack()
         sym_activated = sym_stack.enter_context(active_basin_symmetry(active_bsym))
         if method_key == "rdm":
             assert d1 is not None and d2 is not None
@@ -680,8 +680,7 @@ def run_iqa(
             basin_labels=labels,
         )
     finally:
-        if "sym_stack" in locals():
-            sym_stack.close()
+        sym_stack.close()
         if grouped:
             lib.librsbint_set_basin_groups(0, ffi.NULL, ffi.NULL, 0)
         if owns_grid:

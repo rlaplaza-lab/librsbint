@@ -237,7 +237,7 @@ def integrate_1e(
     unass = ffi.new("double *")
     tail = ffi.new("double *")
 
-    with active_basin_symmetry(bsym if (use_symmetry or symmetry is not None) else None):
+    with active_basin_symmetry(bsym):
         check_status(
             lib.librsbint_integrate_1e(
                 grid.handle,

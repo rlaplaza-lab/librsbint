@@ -269,6 +269,7 @@ class ElectronicState(_OwnedHandle):
         self.n_alpha = float(n_alpha)
         self.n_beta = float(n_beta)
         self.is_restricted = bool(is_restricted)
+        self.mo_coeff_alpha: np.ndarray | None = None
         if mo_coeff_alpha is not None and mo_occ_alpha is not None:
             try:
                 self.set_mos(
@@ -321,6 +322,7 @@ class ElectronicState(_OwnedHandle):
                 float(tol_ortho),
             )
         )
+        self.mo_coeff_alpha = ca.copy()
 
     @classmethod
     def from_hdf5(cls, path: str | Path) -> ElectronicState:

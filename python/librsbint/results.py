@@ -7,7 +7,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import h5py
 import numpy as np
@@ -22,6 +22,9 @@ from ._common import (
     write_hdf5_strings,
 )
 from .basins import BasinGroups, BasinInfo
+
+if TYPE_CHECKING:
+    from .symmetry import BasinSymmetry
 
 ENERGY_UNIT_FACTORS: dict[str, tuple[float, str]] = {
     "hartree": (1.0, "Eh"),
@@ -520,7 +523,7 @@ class Results(_FluctuationMixin):
         *,
         expected_electrons: float | None = None,
         reference_e_total: float | None = None,
-        symmetry: Any | None = None,
+        symmetry: BasinSymmetry | None = None,
     ) -> dict[str, float]:
         """Compute conservation, symmetry, gauge, and delocalization sum-rule audits."""
         nb = self.basin_ids.size
@@ -559,7 +562,7 @@ class Results(_FluctuationMixin):
             out.update(audit_results_symmetry(self, symmetry))
         return out
 
-    def symmetrize(self, symmetry: Any) -> Results:
+    def symmetrize(self, symmetry: BasinSymmetry) -> Results:
         """Return a new :class:`Results` averaged over ``libmolsymm`` basin/pair symmetry orbits."""
         from .symmetry import symmetrize_results
 

@@ -147,6 +147,51 @@ def test_symmetrize_geometry_and_csm():
             with pytest.raises(NotImplementedError, match=r"libmolsymm>=3\.3"):
                 lr.continuous_symmetry_measure(sys, "C2v")
 
+        with pytest.raises(ValueError, match="tol_bohr"):
+            lr.symmetrize_geometry(sys, tol_bohr=0.0)
+
+
+def test_rdm2_symmetry_verification_via_raw_state_and_missing_mos():
+    """Verify 2-RDM symmetry probing works with (System, Basis, State) and guards missing MOs."""
+    with _make_h2_sto3g(broken_symmetry=False) as wf:
+        assert wf.state.mo_coeff_alpha is not None
+        dm1 = np.diag([2.0, 0.0])
+        dm2_sym = np.zeros((2, 2, 2, 2), dtype=np.float64)
+        dm2_sym[0, 0, 0, 0] = 2.0
+        el_ok, _, _ = lr.verify_electronic_symmetry(
+            wf.system, wf.basis, wf.state, dm1_mo=dm1, dm2_mo=dm2_sym
+        )
+        assert el_ok.n_ops == 2
+
+        # Construct an intentionally inversion-breaking 2-RDM coupling sigma_g (0) and sigma_u (1)
+        dm2_broken = dm2_sym.copy()
+        dm2_broken[0, 1, 0, 0] = 0.5
+        dm2_broken[1, 0, 0, 0] = 0.5
+        dm2_broken[0, 0, 0, 1] = 0.5
+        dm2_broken[0, 0, 1, 0] = 0.5
+
+        el_sym, _, _ = lr.verify_electronic_symmetry(
+            wf.system, wf.basis, wf.state, dm1_mo=dm1, dm2_mo=dm2_broken
+        )
+        assert el_sym.electronic_point_group == "C1"
+        assert el_sym.n_ops == 1
+
+        # Without MO coefficients, 2-RDM symmetry cannot be verified => safe downgrade to C1
+        e = wf._data["electronic"]
+        with lr.ElectronicState(
+            e["overlap"],
+            e["dm_alpha"],
+            e["dm_beta"],
+            e["n_alpha"],
+            e["n_beta"],
+            is_restricted=True,
+        ) as st_no_mo:
+            el_nomo, _, _ = lr.verify_electronic_symmetry(
+                wf.system, wf.basis, st_no_mo, dm1_mo=dm1, dm2_mo=dm2_sym
+            )
+            assert el_nomo.electronic_point_group == "C1"
+            assert el_nomo.n_ops == 1
+
 
 def test_h2_symmetry_on_off_and_broken_symmetry():
     """Verify symmetry ON (default) vs OFF parity, audit, symmetrize, and broken-symmetry guard."""

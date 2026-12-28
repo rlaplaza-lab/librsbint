@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -21,6 +21,9 @@ from .integrate import Grid, basin_overlaps, integrate_1e
 from .iqa import run_iqa
 from .model import ElectronicState, GaussianBasis, System
 from .results import Results, _FluctuationMixin, format_delocalization_table
+
+if TYPE_CHECKING:
+    from .symmetry import BasinSymmetry
 
 
 def classify_elf_basins(
@@ -232,7 +235,7 @@ def integrate_elf(
     include_qtaim_intersection: bool = False,
     qtaim_ngrid_axis: int = 9,
     use_symmetry: bool = True,
-    symmetry: Any | None = None,
+    symmetry: BasinSymmetry | None = None,
     symmetry_tol: float = 2e-3,
     symmetry_density_tol: float = 1e-5,
     max_basins: int = 256,
@@ -245,20 +248,19 @@ def integrate_elf(
     elf_part = Partition.elf(system, bas, st, ngrid_axis=ngrid_axis) if owns_part else partition
     assert elf_part is not None
 
-    active_bsym = resolve_basin_symmetry(
-        system,
-        elf_part,
-        bas,
-        st,
-        use_symmetry=use_symmetry,
-        symmetry=symmetry,
-        tol_bohr=symmetry_tol,
-        tol_density=symmetry_density_tol,
-    )
-
     owns_grid = grid is None
     active_grid: Grid | None = None
     try:
+        active_bsym = resolve_basin_symmetry(
+            system,
+            elf_part,
+            bas,
+            st,
+            use_symmetry=use_symmetry,
+            symmetry=symmetry,
+            tol_bohr=symmetry_tol,
+            tol_density=symmetry_density_tol,
+        )
         active_grid = (
             Grid.build(
                 system,

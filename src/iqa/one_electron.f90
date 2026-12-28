@@ -337,6 +337,17 @@ contains
               cell_needed = .true.; exit
             end if
           end do
+          ! Keep non-interior cube cells inside a non-beta-sphere Duffy halo in case Duffy points hit a rep basin
+          if (.not. cell_needed .and. quad%cells(ic)%cell_kind == CELL_KIND_CUBE) then
+            r_cut = DUFFY_HALO_FRAC * quad%cells(ic)%side
+            do k = 1_i32, natom
+              if (nuc_charges(k) > 0.0_dp .and. .not. nuc_has_beta(k) .and. &
+                  all(nuc_coords(:, k) >= quad%cells(ic)%xmin - r_cut) .and. &
+                  all(nuc_coords(:, k) <= quad%cells(ic)%xmax + r_cut)) then
+                cell_needed = .true.; exit
+              end if
+            end do
+          end if
         end if
         if (.not. cell_needed) cycle
       end if

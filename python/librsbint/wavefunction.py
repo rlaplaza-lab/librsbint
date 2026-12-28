@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import contextlib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -32,6 +32,9 @@ from .adapters.psi4 import extract_psi4_data
 from .adapters.wfn import read_wfn, read_wfx
 from .io import extract_pyscf_data, read_state_hdf5, write_data_hdf5
 from .model import ElectronicState, GaussianBasis, System
+
+if TYPE_CHECKING:
+    from .symmetry import SymmetryInfo
 
 
 class Wavefunction:
@@ -111,7 +114,7 @@ class Wavefunction:
         tol_density: float = 1e-5,
         verify_electronic: bool = True,
         subgroup: str | None = None,
-    ) -> Any:
+    ) -> SymmetryInfo:
         """Analyze molecular and (optionally) electronic symmetry via ``libmolsymm``."""
         from .symmetry import analyze_symmetry, verify_electronic_symmetry
 

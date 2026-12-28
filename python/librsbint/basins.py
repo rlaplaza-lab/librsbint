@@ -8,7 +8,7 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -21,6 +21,9 @@ from ._common import (
 )
 from ._ffi import _OwnedHandle, check_status, get_ffi_and_lib
 from .model import ElectronicState, GaussianBasis, System
+
+if TYPE_CHECKING:
+    from .symmetry import BasinSymmetry
 
 CLASS_OK = 0
 
@@ -1194,7 +1197,7 @@ class Partition(_OwnedHandle):
         tol_density: float = 1e-5,
         tol_basin_bohr: float = 0.20,
         verify_electronic: bool = True,
-    ) -> Any:
+    ) -> BasinSymmetry | None:
         """Analyze verified point-group symmetry and basin orbits via ``libmolsymm``."""
         from .symmetry import analyze_basin_symmetry
 
