@@ -96,11 +96,17 @@ contains
       call compute_hf_exchange_isdf(quad, n_occ, mo_vals, occ_vals, spin_fac, rfac, &
                                     basin_ids, nb, x_matrix, err, backend=bk, eps_fmm=eps, &
                                     kern_in=kern_in, graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
-                                    src_basin_mask=src_basin_mask)
+                                    src_basin_mask=src_basin_mask, max_batch_nd=b_cap, &
+                                    max_mem_mb=mem_mb, mpi_ctx=mpi_ctx, perf=perf)
+      n_pairs = (n_occ * (n_occ + 1_i32)) / 2_i32
       if (present(screen_report)) then
-        srep%n_total = (n_occ * (n_occ + 1_i32)) / 2_i32
-        srep%n_kept  = srep%n_total
+        srep%n_total = n_pairs
+        srep%n_kept  = n_pairs
         screen_report = srep
+      end if
+      if (present(perf)) then
+        perf%n_pairs = perf%n_pairs + int(n_pairs, i64)
+        perf%n_pairs_kept = perf%n_pairs_kept + int(n_pairs, i64)
       end if
       return
     end if

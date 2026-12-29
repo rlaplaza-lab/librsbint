@@ -650,11 +650,13 @@ contains
         call compute_rdm2_isdf(quad, n_act, mo_act, d2_xc, r_fac, basin_ids, nb, w_xc, err, &
                                backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
                                slot_of_pt_in=slot_of_pt_in, rank_used_out=out_rank, &
-                               src_basin_mask=sym_in%is_rep_basin)
+                               src_basin_mask=sym_in%is_rep_basin, max_batch_nd=b_cap, &
+                               max_mem_mb=mem_mb, mpi_ctx=mpi_ctx, perf=perf)
       else
         call compute_rdm2_isdf(quad, n_act, mo_act, d2_xc, r_fac, basin_ids, nb, w_xc, err, &
                                backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
-                               slot_of_pt_in=slot_of_pt_in, rank_used_out=out_rank)
+                               slot_of_pt_in=slot_of_pt_in, rank_used_out=out_rank, &
+                               max_batch_nd=b_cap, max_mem_mb=mem_mb, mpi_ctx=mpi_ctx, perf=perf)
       end if
       deallocate(d2_xc)
       diag_out%n_pairs_full = npair_act

@@ -6,7 +6,9 @@ module librsbint_isdf
   use librsbint_adaptive,    only: quadrature_t
   use librsbint_nearfield,   only: nearfield_kernel_t, nearfield_graph_t
   use librsbint_coulomb_direct, only: compute_direct_coulomb_matrix
-  use librsbint_fmm_adapter,    only: compute_fmm_coulomb_matrix
+  use librsbint_fmm_adapter,    only: compute_fmm_pair_batch_coulomb
+  use librsbint_mpi_context,    only: mpi_context_t, mpi_allreduce_sum_2d_dp, mpi_allreduce_max_i32
+  use librsbint_timers,         only: perf_counters_t
   implicit none
   private
 
@@ -220,88 +222,184 @@ contains
   ! Evaluate symmetric auxiliary Coulomb tensor V_{AB, mu, nu} = int_A dr1 int_B dr2 zeta_mu(1) zeta_nu(2) / r12
   ! and immediately contract with any symmetric (r x r) coefficient matrix T(mu, nu):
   !   out_mat(A, B) += scale * sum_{mu, nu} T(mu, nu) * V_{AB, mu, nu}
-  ! Exploits eigendecomposition T = sum_k eig_k v_k v_k^T so ONLY r_eff <= r single-density
-  ! Coulomb solves (for f_k = zeta * v_k) are needed!
+  ! Exploits eigendecomposition T = sum_k eig_k v_k v_k^T, distributes active modes across MPI ranks,
+  ! and batches them through multi-density FMM3D + batched nearfield evaluation.
   subroutine contract_isdf_coulomb(quad, r, zeta, t_mat, scale, basin_ids, nb, out_mat, err, &
-                                   backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, src_basin_mask)
+                                   backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, src_basin_mask, &
+                                   max_batch_nd, max_mem_mb, mpi_ctx, perf)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: r, nb
     real(dp),                 intent(in)    :: zeta(quad%nq, r), t_mat(r, r), scale
     integer(i64),             intent(in)    :: basin_ids(:)
     real(dp),                 intent(inout) :: out_mat(nb, nb)
     type(error_t),            intent(inout) :: err
-    integer(i32),             intent(in),    optional :: backend
+    integer(i32),             intent(in),    optional :: backend, max_batch_nd
     real(dp),                 intent(in),    optional :: eps_fmm
+    integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     logical,                  intent(in),    optional :: src_basin_mask(:)
+    type(mpi_context_t),      intent(in),    optional :: mpi_ctx
+    type(perf_counters_t),    intent(inout), optional :: perf
 
-    integer(i32) :: bk, lwork, info, k, istat
-    real(dp) :: eps, work_q(1), max_e
+    integer(i32) :: bk, b_cap, lwork, info, k, m, istat, rank, nprocs
+    integer(i32) :: n_act, n_loc, b_sz, b0, b1, n_cur, err_loc, err_glob
+    integer(i64) :: mem_mb
+    real(dp) :: eps, work_q(1), max_e, eig_cut
+    integer(i32), allocatable :: loc_idx(:)
     real(dp), allocatable :: t_sym(:,:), eigs(:), work(:), f_vec(:), j_tmp(:,:)
+    real(dp), allocatable :: local_mat(:,:), v_batch(:,:), f_batch(:,:), w_batch(:)
+    type(error_t) :: sync_err
 
-    bk  = ISDF_BACKEND_FMM; if (present(backend)) bk  = backend
-    eps = 1.0e-7_dp;        if (present(eps_fmm)) eps = eps_fmm
+    bk     = ISDF_BACKEND_FMM; if (present(backend))      bk     = backend
+    eps    = 1.0e-7_dp;        if (present(eps_fmm))      eps    = eps_fmm
+    b_cap  = 32_i32;           if (present(max_batch_nd)) b_cap  = max(1_i32, max_batch_nd)
+    mem_mb = 4096_i64;         if (present(max_mem_mb))   mem_mb = max(64_i64, max_mem_mb)
 
-    allocate(t_sym(r, r), eigs(r), f_vec(quad%nq), j_tmp(nb, nb), stat=istat)
+    rank = 0_i32; nprocs = 1_i32
+    if (present(mpi_ctx)) then
+      if (mpi_ctx%enabled .and. mpi_ctx%nprocs > 1_i32) then
+        rank = mpi_ctx%rank; nprocs = mpi_ctx%nprocs
+      end if
+    end if
+
+    allocate(t_sym(r, r), eigs(r), local_mat(nb, nb), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF contraction workspace")
       return
     end if
+    local_mat = 0.0_dp
     t_sym = 0.5_dp * (t_mat + transpose(t_mat))
 
     lwork = -1_i32; info = 0
     call dsyev('V', 'U', int(r), t_sym, int(r), eigs, work_q, int(lwork), info)
     lwork = max(1_i32, int(work_q(1), i32))
-    allocate(work(lwork))
+    allocate(work(lwork), stat=istat)
+    if (istat /= 0) then
+      deallocate(t_sym, eigs, local_mat)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate DSYEV workspace in ISDF")
+      return
+    end if
     call dsyev('V', 'U', int(r), t_sym, int(r), eigs, work, int(lwork), info)
     deallocate(work)
     if (info /= 0) then
-      deallocate(t_sym, eigs, f_vec, j_tmp)
+      deallocate(t_sym, eigs, local_mat)
       call err%set(LIBRSBINT_ERR_INTERNAL, "DSYEV failed on ISDF coefficient matrix T")
       return
     end if
 
-    max_e = maxval(abs(eigs))
+    max_e   = maxval(abs(eigs))
+    eig_cut = 1.0e-12_dp * max(1.0_dp, max_e)
+    allocate(loc_idx(r), stat=istat)
+    if (istat /= 0) then
+      deallocate(t_sym, eigs, local_mat)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF mode index buffer")
+      return
+    end if
+
+    ! Filter active modes and cyclically distribute across MPI ranks
+    n_act = 0_i32
+    n_loc = 0_i32
     do k = 1_i32, r
-      if (abs(eigs(k)) <= 1.0e-12_dp * max(1.0_dp, max_e)) cycle
-      call dgemm('N', 'N', int(quad%nq), 1, int(r), 1.0_dp, &
-                 zeta, int(quad%nq), t_sym(:, k), int(r), 0.0_dp, f_vec, int(quad%nq))
-      if (bk == ISDF_BACKEND_DIRECT) then
-        call compute_direct_coulomb_matrix(quad, f_vec, f_vec, basin_ids, nb, j_tmp, err, &
-                                           kern_in=kern_in, slot_of_pt_in=slot_of_pt_in, &
-                                           src_basin_mask=src_basin_mask)
-      else
-        call compute_fmm_coulomb_matrix(quad, f_vec, f_vec, basin_ids, nb, j_tmp, err, &
-                                        eps_fmm=eps, kern_in=kern_in, graph_in=graph_in, &
-                                        slot_of_pt_in=slot_of_pt_in, src_basin_mask=src_basin_mask)
+      if (abs(eigs(k)) > eig_cut) then
+        if (mod(n_act, nprocs) == rank) then
+          n_loc = n_loc + 1_i32
+          loc_idx(n_loc) = k
+        end if
+        n_act = n_act + 1_i32
       end if
-      if (.not. err%is_ok()) exit
-      out_mat = out_mat + (scale * eigs(k)) * j_tmp
     end do
 
-    deallocate(t_sym, eigs, f_vec, j_tmp)
+    call err%clear()
+    if (n_loc > 0_i32) then
+      if (bk == ISDF_BACKEND_DIRECT) then
+        allocate(f_vec(quad%nq), j_tmp(nb, nb), stat=istat)
+        if (istat /= 0) then
+          call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF direct workspace")
+        else
+          do m = 1_i32, n_loc
+            k = loc_idx(m)
+            call dgemm('N', 'N', int(quad%nq), 1, int(r), 1.0_dp, &
+                       zeta, int(quad%nq), t_sym(:, k), int(r), 0.0_dp, f_vec, int(quad%nq))
+            call compute_direct_coulomb_matrix(quad, f_vec, f_vec, basin_ids, nb, j_tmp, err, &
+                                               kern_in=kern_in, slot_of_pt_in=slot_of_pt_in, &
+                                               src_basin_mask=src_basin_mask)
+            if (.not. err%is_ok()) exit
+            local_mat = local_mat + (scale * eigs(k)) * j_tmp
+          end do
+          deallocate(f_vec, j_tmp)
+        end if
+      else
+        ! Batch eigenmodes through multi-density FMM3D + batched nearfield
+        b_sz = max(1_i32, min(n_loc, max(4_i32, b_cap)))
+        allocate(v_batch(r, b_sz), f_batch(quad%nq, b_sz), w_batch(b_sz), stat=istat)
+        if (istat /= 0) then
+          call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF FMM batch workspace")
+        else
+          b0 = 1_i32
+          do while (b0 <= n_loc)
+            b1    = min(n_loc, b0 + b_sz - 1_i32)
+            n_cur = b1 - b0 + 1_i32
+            do m = 1_i32, n_cur
+              k = loc_idx(b0 + m - 1_i32)
+              v_batch(:, m) = t_sym(:, k)
+              w_batch(m)    = scale * eigs(k)
+            end do
+            call dgemm('N', 'N', int(quad%nq), int(n_cur), int(r), 1.0_dp, &
+                       zeta, int(quad%nq), v_batch(:, 1:n_cur), int(r), 0.0_dp, &
+                       f_batch(:, 1:n_cur), int(quad%nq))
+            call compute_fmm_pair_batch_coulomb(quad, n_cur, f_batch(:, 1:n_cur), w_batch(1:n_cur), &
+                                                basin_ids, nb, local_mat, err, &
+                                                eps_fmm=eps, kern_in=kern_in, graph_in=graph_in, &
+                                                max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                                slot_of_pt_in=slot_of_pt_in, &
+                                                src_basin_mask=src_basin_mask)
+            if (.not. err%is_ok()) exit
+            b0 = b1 + 1_i32
+          end do
+          deallocate(v_batch, f_batch, w_batch)
+        end if
+      end if
+    end if
+
+    if (present(mpi_ctx)) then
+      err_loc = merge(0_i32, 1_i32, err%is_ok())
+      call mpi_allreduce_max_i32(mpi_ctx, err_loc, err_glob, sync_err)
+      if (err_glob /= 0_i32) then
+        if (err%is_ok()) call err%set(LIBRSBINT_ERR_INTERNAL, "ISDF contraction failed on another MPI rank")
+      else
+        call mpi_allreduce_sum_2d_dp(mpi_ctx, local_mat, err)
+      end if
+    end if
+
+    if (err%is_ok()) out_mat = out_mat + local_mat
+
+    deallocate(t_sym, eigs, local_mat, loc_idx)
   end subroutine contract_isdf_coulomb
 
   ! O(N_occ) ISDF/THC Hartree-Fock / KS exchange matrix X_AB from spin-orbitals mo_vals(nq, n_occ).
   subroutine compute_hf_exchange_isdf(quad, n_occ, mo_vals, occ_vals, spin_fac, &
                                       rank_factor, basin_ids, nb, x_matrix, err, &
                                       backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, &
-                                      rank_used_out, src_basin_mask)
+                                      rank_used_out, src_basin_mask, max_batch_nd, max_mem_mb, &
+                                      mpi_ctx, perf)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: n_occ, nb
     real(dp),                 intent(in)    :: mo_vals(quad%nq, n_occ), occ_vals(n_occ), spin_fac, rank_factor
     integer(i64),             intent(in)    :: basin_ids(:)
     real(dp),                 intent(inout) :: x_matrix(nb, nb)
     type(error_t),            intent(inout) :: err
-    integer(i32),             intent(in),    optional :: backend
+    integer(i32),             intent(in),    optional :: backend, max_batch_nd
     real(dp),                 intent(in),    optional :: eps_fmm
+    integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     integer(i32),             intent(out),   optional :: rank_used_out
     logical,                  intent(in),    optional :: src_basin_mask(:)
+    type(mpi_context_t),      intent(in),    optional :: mpi_ctx
+    type(perf_counters_t),    intent(inout), optional :: perf
 
     integer(i32) :: r_req, r_out, i, mu
     integer(i64), allocatable :: idx(:)
@@ -322,15 +420,11 @@ contains
                mo_sub, int(r_out), mo_sub, int(r_out), 0.0_dp, p_mat, int(r_out))
     t_mat = p_mat * p_mat
 
-    if (present(kern_in) .and. present(graph_in) .and. present(slot_of_pt_in)) then
-      call contract_isdf_coulomb(quad, r_out, zeta, t_mat, -spin_fac, basin_ids, nb, x_matrix, err, &
-                                 backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                                 graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
-                                 src_basin_mask=src_basin_mask)
-    else
-      call contract_isdf_coulomb(quad, r_out, zeta, t_mat, -spin_fac, basin_ids, nb, x_matrix, err, &
-                                 backend=backend, eps_fmm=eps_fmm, src_basin_mask=src_basin_mask)
-    end if
+    call contract_isdf_coulomb(quad, r_out, zeta, t_mat, -spin_fac, basin_ids, nb, x_matrix, err, &
+                               backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
+                               graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
+                               src_basin_mask=src_basin_mask, max_batch_nd=max_batch_nd, &
+                               max_mem_mb=max_mem_mb, mpi_ctx=mpi_ctx, perf=perf)
     deallocate(idx, zeta, mo_sub, p_mat, t_mat)
   end subroutine compute_hf_exchange_isdf
 
@@ -338,20 +432,23 @@ contains
   !   T(mu, nu) = sum_{p,q,r,s} D2_xc(p,q,r,s) phi_p(r_mu) phi_q(r_mu) phi_r(r_nu) phi_s(r_nu)
   subroutine compute_rdm2_isdf(quad, nmo, mo_grid, d2_xc_chem, rank_factor, basin_ids, nb, w_mat, err, &
                                backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, rank_used_out, &
-                               src_basin_mask)
+                               src_basin_mask, max_batch_nd, max_mem_mb, mpi_ctx, perf)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: nmo, nb
     real(dp),                 intent(in)    :: mo_grid(quad%nq, nmo), d2_xc_chem(nmo, nmo, nmo, nmo), rank_factor
     integer(i64),             intent(in)    :: basin_ids(:)
     real(dp),                 intent(inout) :: w_mat(nb, nb)
     type(error_t),            intent(inout) :: err
-    integer(i32),             intent(in),    optional :: backend
+    integer(i32),             intent(in),    optional :: backend, max_batch_nd
     real(dp),                 intent(in),    optional :: eps_fmm
+    integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     integer(i32),             intent(out),   optional :: rank_used_out
     logical,                  intent(in),    optional :: src_basin_mask(:)
+    type(mpi_context_t),      intent(in),    optional :: mpi_ctx
+    type(perf_counters_t),    intent(inout), optional :: perf
 
     integer(i32) :: r_req, r_out, p, q, r, s, mu, n2
     integer(i64), allocatable :: idx(:)
@@ -387,15 +484,11 @@ contains
                phi_pair, int(n2), tmp, int(n2), 0.0_dp, t_mat, int(r_out))
     deallocate(phi_pair, d2_mat, tmp)
 
-    if (present(kern_in) .and. present(graph_in) .and. present(slot_of_pt_in)) then
-      call contract_isdf_coulomb(quad, r_out, zeta, t_mat, 1.0_dp, basin_ids, nb, w_mat, err, &
-                                 backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                                 graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
-                                 src_basin_mask=src_basin_mask)
-    else
-      call contract_isdf_coulomb(quad, r_out, zeta, t_mat, 1.0_dp, basin_ids, nb, w_mat, err, &
-                                 backend=backend, eps_fmm=eps_fmm, src_basin_mask=src_basin_mask)
-    end if
+    call contract_isdf_coulomb(quad, r_out, zeta, t_mat, 1.0_dp, basin_ids, nb, w_mat, err, &
+                               backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
+                               graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
+                               src_basin_mask=src_basin_mask, max_batch_nd=max_batch_nd, &
+                               max_mem_mb=max_mem_mb, mpi_ctx=mpi_ctx, perf=perf)
     deallocate(idx, zeta, t_mat)
   end subroutine compute_rdm2_isdf
 
