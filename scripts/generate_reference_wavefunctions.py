@@ -743,6 +743,8 @@ def _run_case(
         mf = scf.UHF(mol) if is_open else scf.RHF(mol)
         mf.conv_tol = conv_tol
         mf.kernel()
+        if not mf.converged:
+            mf = mf.newton().run()
         converged = bool(mf.converged)
         data = _extract_pyscf_standalone(mol, mf, "mf")
         comps = _compute_mean_field_components(mol, mf)
@@ -754,6 +756,8 @@ def _run_case(
         mf.grids.level = dft_grid_level
         mf.conv_tol = conv_tol
         mf.kernel()
+        if not mf.converged:
+            mf = mf.newton().run()
         converged = bool(mf.converged)
         data = _extract_pyscf_standalone(mol, mf, "mf")
         comps = _compute_mean_field_components(mol, mf)
