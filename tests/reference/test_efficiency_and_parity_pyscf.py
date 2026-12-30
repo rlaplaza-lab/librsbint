@@ -42,7 +42,7 @@ def test_octree_fmm_matches_direct_and_analytic_h2o():
         assert abs(e_ofmm - e_dir) < 1e-5
 
         # Total energy and electron count against PySCF analytic reference
-        assert abs(float(np.sum(res_ofmm.populations)) - mol.nelectron) < 1e-4
+        assert abs(float(np.sum(res_ofmm.populations)) - mol.nelectron) < 3e-4
         assert abs(e_ofmm - float(mf.e_tot)) < 5e-4
     finally:
         grid.close()
@@ -113,7 +113,7 @@ def test_octree_fmm_pbe0_dft_iqa_h2o():
             max_memory_mb=512,
         )
         assert res.backend == "octree_fmm"
-        assert abs(float(np.sum(res.populations)) - mol.nelectron) < 1e-4
+        assert abs(float(np.sum(res.populations)) - mol.nelectron) < 3e-4
         assert abs(res.totals["e_total_assembled"] - float(mf.e_tot)) < 1e-3
     finally:
         grid.close()

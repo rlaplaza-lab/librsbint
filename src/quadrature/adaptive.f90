@@ -306,7 +306,7 @@ contains
           end if
           if (nuc_st(1) /= CLASS_OK .or. nuc_bid(1) <= 0_i64) cycle
 
-          r_hi = 0.85_dp
+          r_hi = 0.70_dp
           do j = 1_i32, natom_in
             if (j == k) cycle
             d_nuc = sqrt(sum((nuc_coords(:, k) - nuc_coords(:, j))**2))

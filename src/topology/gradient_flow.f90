@@ -10,7 +10,7 @@ module librsbint_gradient_flow
   private
 
   real(dp), parameter :: GRAD_ZERO_EPS   = 1.0e-30_dp
-  real(dp), parameter :: RK23_TOL        = 2.0e-4_dp
+  real(dp), parameter :: RK23_TOL        = 5.0e-5_dp
   real(dp), parameter :: BBOX_ESCAPE_PAD = 4.0_dp
   integer(i32), parameter :: MAX_STALL_STEPS = 5_i32
 
@@ -96,7 +96,7 @@ contains
 
     rcap  = part%capture_radius
     cap2  = rcap * rcap
-    h_cap = max(part%step_max, 0.35_dp)
+    h_cap = merge(part%step_max, max(part%step_max, 0.35_dp), part%kind == PART_KIND_ELF)
 
     allocate(r(3, npts), k1(3, npts), f0(npts), p0(npts), gn(npts), h(npts), &
              bmin_pad(3, npts), bmax_pad(3, npts), &

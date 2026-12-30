@@ -472,8 +472,16 @@ contains
     real(dp),          intent(in), optional :: nuc_coords(:,:)
     real(dp),          intent(in), optional :: nuc_h_targets(:)
 
-    call classify_cells_parallel(tree%cells, tree%ncells, tree%root_min, tree%root_side, &
-                                 part, err, nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
+    if (present(nuc_coords) .and. present(nuc_h_targets)) then
+      call classify_cells_parallel(tree%cells, tree%ncells, tree%root_min, tree%root_side, &
+                                   part, err, nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
+    else if (present(nuc_coords)) then
+      call classify_cells_parallel(tree%cells, tree%ncells, tree%root_min, tree%root_side, &
+                                   part, err, nuc_coords=nuc_coords)
+    else
+      call classify_cells_parallel(tree%cells, tree%ncells, tree%root_min, tree%root_side, &
+                                   part, err)
+    end if
   end subroutine octree_classify_all
 
   ! Split every leaf with mask(i) == .true. into 8 child cubes in strict Morton order
@@ -551,9 +559,17 @@ contains
       end if
     end do
 
-    call classify_cells_parallel(next_cells, cstart, tree%root_min, tree%root_side, part, err, &
-                                 indices=new_indices, nuc_coords=nuc_coords, &
-                                 nuc_h_targets=nuc_h_targets, lut=parent_lut)
+    if (present(nuc_coords) .and. present(nuc_h_targets)) then
+      call classify_cells_parallel(next_cells, cstart, tree%root_min, tree%root_side, part, err, &
+                                   indices=new_indices, nuc_coords=nuc_coords, &
+                                   nuc_h_targets=nuc_h_targets, lut=parent_lut)
+    else if (present(nuc_coords)) then
+      call classify_cells_parallel(next_cells, cstart, tree%root_min, tree%root_side, part, err, &
+                                   indices=new_indices, nuc_coords=nuc_coords, lut=parent_lut)
+    else
+      call classify_cells_parallel(next_cells, cstart, tree%root_min, tree%root_side, part, err, &
+                                   indices=new_indices, lut=parent_lut)
+    end if
     deallocate(new_indices)
     if (.not. err%is_ok()) then
       deallocate(next_cells)

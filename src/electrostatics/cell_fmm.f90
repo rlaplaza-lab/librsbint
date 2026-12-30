@@ -1109,10 +1109,10 @@ contains
     end if
   end subroutine collect_cell_slots
 
-  ! Filter pair indices active on both cells ic and jc.
-  pure subroutine collect_active_pairs(n_pairs, mask_i, mask_j, pair_w, k_act, k_list, w_act)
-    integer(i32), intent(in)  :: n_pairs
-    logical,      intent(in)  :: mask_i(n_pairs), mask_j(n_pairs)
+  ! Filter pair indices active on both cells ic and jc (contiguous column-major access, zero temporaries).
+  pure subroutine collect_active_pairs(nc, n_pairs, ic, jc, cell_mask, pair_w, k_act, k_list, w_act)
+    integer(i32), intent(in)  :: nc, n_pairs, ic, jc
+    logical,      intent(in)  :: cell_mask(nc, n_pairs)
     real(dp),     intent(in)  :: pair_w(n_pairs)
     integer(i32), intent(out) :: k_act, k_list(n_pairs)
     real(dp),     intent(out) :: w_act(n_pairs)
@@ -1120,7 +1120,7 @@ contains
 
     k_act = 0_i32
     do k = 1_i32, n_pairs
-      if (mask_i(k) .and. mask_j(k)) then
+      if (cell_mask(ic, k) .and. cell_mask(jc, k)) then
         k_act = k_act + 1_i32
         k_list(k_act) = k
         w_act(k_act)  = pair_w(k)
@@ -2001,7 +2001,7 @@ contains
     ! =========================================================================
     t0 = wall_time_sec()
     !$omp parallel default(none) &
-    !$omp shared(kern_ptr, tree_ptr, quad, n_pairs, pair_vals, pair_w, wp, cell_mask, cell_has_rep, &
+    !$omp shared(kern_ptr, tree_ptr, quad, nc, n_pairs, pair_vals, pair_w, wp, cell_mask, cell_has_rep, &
     !$omp        slot_of_pt, j_tl, n_cube, has_pou) &
     !$omp private(tid, ip, ic, jc, oid, kind_id, k_d2, p0, p1, q0, q1, sa, sb, h, h5, inv_h, d, k, kk, &
     !$omp         k_act, acc, val1, val2, both_int, f_mat, g_mat, h_mat, w_act, k_list, fa_c, gb_c, &
@@ -2015,7 +2015,7 @@ contains
     do ip = 1_i32, tree_ptr%n_near_same
       ic = tree_ptr%near_same_ic(ip); jc = tree_ptr%near_same_jc(ip)
       if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
-      call collect_active_pairs(n_pairs, cell_mask(ic, :), cell_mask(jc, :), pair_w, k_act, k_list, w_act)
+      call collect_active_pairs(nc, n_pairs, ic, jc, cell_mask, pair_w, k_act, k_list, w_act)
       if (k_act == 0_i32) cycle
 
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
@@ -2115,7 +2115,7 @@ contains
     do ip = 1_i32, tree_ptr%n_near_beta
       ic = tree_ptr%near_beta_ib(ip); jc = tree_ptr%near_beta_ie(ip)
       if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
-      call collect_active_pairs(n_pairs, cell_mask(ic, :), cell_mask(jc, :), pair_w, k_act, k_list, w_act)
+      call collect_active_pairs(nc, n_pairs, ic, jc, cell_mask, pair_w, k_act, k_list, w_act)
       if (k_act == 0_i32) cycle
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       n_b = int(p1 - p0 + 1_i64, i32)
@@ -2161,7 +2161,7 @@ contains
     do ip = 1_i32, tree_ptr%n_near_gen
       ic = tree_ptr%near_gen_ic(ip); jc = tree_ptr%near_gen_jc(ip)
       if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
-      call collect_active_pairs(n_pairs, cell_mask(ic, :), cell_mask(jc, :), pair_w, k_act, k_list, w_act)
+      call collect_active_pairs(nc, n_pairs, ic, jc, cell_mask, pair_w, k_act, k_list, w_act)
       if (k_act == 0_i32) cycle
 
       if (tree_ptr%cell_is_intact(ic) .and. tree_ptr%cell_is_intact(jc) .and. &
@@ -2199,7 +2199,7 @@ contains
     do ip = 1_i32, tree_ptr%n_mid_d2
       ic = tree_ptr%mid_d2_ic(ip); jc = tree_ptr%mid_d2_jc(ip)
       if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
-      call collect_active_pairs(n_pairs, cell_mask(ic, :), cell_mask(jc, :), pair_w, k_act, k_list, w_act)
+      call collect_active_pairs(nc, n_pairs, ic, jc, cell_mask, pair_w, k_act, k_list, w_act)
       if (k_act == 0_i32) cycle
 
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
@@ -2244,7 +2244,7 @@ contains
     do ip = 1_i32, tree_ptr%n_mid_gen
       ic = tree_ptr%mid_gen_ic(ip); jc = tree_ptr%mid_gen_jc(ip)
       if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
-      call collect_active_pairs(n_pairs, cell_mask(ic, :), cell_mask(jc, :), pair_w, k_act, k_list, w_act)
+      call collect_active_pairs(nc, n_pairs, ic, jc, cell_mask, pair_w, k_act, k_list, w_act)
       if (k_act == 0_i32) cycle
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
