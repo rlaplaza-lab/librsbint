@@ -25,6 +25,8 @@ module librsbint_cell_fmm
 
   integer(i32), parameter :: MAX_TREE_DEPTH       = 16_i32
   integer(i32), parameter :: DEFAULT_VEC_BATCH    = 48_i32
+  integer(i32), parameter :: M2L_EDGE_BLOCK       = 16_i32
+  integer(i32), parameter :: M2L_MIN_DGEMM_NV     = 4_i32
   real(dp),     parameter :: DEFAULT_SCREEN_TOL   = 1.0e-16_dp
   real(dp),     parameter :: DIST_ZERO_TOL        = 1.0e-15_dp
 
@@ -781,12 +783,14 @@ contains
 
     integer(i32) :: nn, ll, ls, n_pos, n_full, idx, nd, ch, c_idx, l, m, j, j_hi, k, n, q_m, p_idx
     integer(i32) :: lm_p, jk_f, na, nb, e0, e1, ie, lj, v, n_av, iv, v1
+    integer(i32) :: n_tv, it, it1, n_eb, k_cap, k0, k1, kk, dgemm_thresh
     real(dp) :: dv(3), sgn_j, cr, ci, ar1, ai1
     complex(dp) :: coef
     complex(dp), allocatable :: m_full(:,:,:), l_full(:,:,:), reg(:,:), irr(:,:)
     real(dp),    allocatable :: mr(:,:,:), mi(:,:,:), irr_r(:,:), irr_i(:,:)
     real(dp),    allocatable :: lr(:,:), li(:,:), ar(:), ai(:), mr_loc(:,:), mi_loc(:,:)
-    integer(i32), allocatable :: v_act(:)
+    real(dp),    allocatable :: mr_stk(:,:), mi_stk(:,:), tr_stk(:,:), ti_stk(:,:)
+    integer(i32), allocatable :: v_act(:), t_act(:), it_act(:)
     logical,     allocatable :: src_vec_act(:,:), tgt_vec_act(:,:), node_has_m(:), node_has_t(:)
 
     nn     = tree%n_nodes
@@ -865,32 +869,50 @@ contains
     end do
     deallocate(reg, v_act)
 
-    ! 2. OpenMP-parallel race-free split-real L1-cached M2L with exact per-vector src & tgt pruning!
+    ! 2. OpenMP-parallel race-free BLAS-3 target-stacked 4-DGEMM M2L with exact per-vector pruning!
+    k_cap = merge(M2L_EDGE_BLOCK * n_full, 1_i32, nv >= M2L_MIN_DGEMM_NV)
     !$omp parallel default(none) &
-    !$omp shared(tree, nn, ll, ls, n_pos, n_full, nv, mr, mi, l_pos, &
+    !$omp shared(tree, nn, ll, ls, n_pos, n_full, nv, k_cap, mr, mi, l_pos, &
     !$omp        src_vec_act, tgt_vec_act, node_has_m, node_has_t) &
     !$omp private(na, e0, e1, ie, nb, dv, irr, irr_r, irr_i, lr, li, ar, ai, mr_loc, mi_loc, &
-    !$omp         v_act, n_av, iv, v, v1, l, m, lm_p, j, j_hi, sgn_j, lj, k, jk_f, cr, ci, &
-    !$omp         ar1, ai1)
+    !$omp         mr_stk, mi_stk, tr_stk, ti_stk, t_act, it_act, n_tv, n_av, iv, it, it1, v, v1, &
+    !$omp         n_eb, k0, k1, kk, dgemm_thresh, l, m, lm_p, j, j_hi, sgn_j, lj, k, jk_f, &
+    !$omp         cr, ci, ar1, ai1)
     allocate(irr(0:ls, -ls:ls), irr_r(0:ls, -ls:ls), irr_i(0:ls, -ls:ls), &
              lr(nv, n_pos), li(nv, n_pos), ar(nv), ai(nv), &
-             mr_loc(nv, n_full), mi_loc(nv, n_full), v_act(nv))
+             mr_loc(nv, n_full), mi_loc(nv, n_full), &
+             mr_stk(nv, k_cap), mi_stk(nv, k_cap), tr_stk(k_cap, n_pos), ti_stk(k_cap, n_pos), &
+             t_act(nv), it_act(nv))
     !$omp do schedule(dynamic, 4)
     do na = 1_i32, nn
       if (.not. node_has_t(na)) cycle
       e0 = tree%far_off(na)
       e1 = tree%far_off(na + 1_i32) - 1_i32
       if (e1 < e0) cycle
-      lr = 0.0_dp
-      li = 0.0_dp
+
+      n_tv = 0_i32
+      do v = 1_i32, nv
+        if (tgt_vec_act(v, na)) then
+          n_tv = n_tv + 1_i32
+          t_act(n_tv) = v
+        end if
+      end do
+      if (n_tv == 0_i32) cycle
+
+      lr(1:n_tv, 1:n_pos) = 0.0_dp
+      li(1:n_tv, 1:n_pos) = 0.0_dp
+      n_eb = 0_i32
+      dgemm_thresh = max(M2L_MIN_DGEMM_NV, n_tv / 3_i32)
+
       do ie = e0, e1
         nb = tree%far_src(ie)
         if (.not. node_has_m(nb)) cycle
 
         n_av = 0_i32
-        do v = 1_i32, nv
-          if (src_vec_act(v, nb) .and. tgt_vec_act(v, na)) then
-            n_av = n_av + 1_i32; v_act(n_av) = v
+        do it = 1_i32, n_tv
+          if (src_vec_act(t_act(it), nb)) then
+            n_av = n_av + 1_i32
+            it_act(n_av) = it
           end if
         end do
         if (n_av == 0_i32) cycle
@@ -900,8 +922,48 @@ contains
         irr_r =  real(irr, dp)
         irr_i = -aimag(irr)
 
-        if (n_av == 1_i32) then
-          v1 = v_act(1)
+        if (n_tv >= M2L_MIN_DGEMM_NV .and. n_av >= dgemm_thresh) then
+          k0 = n_eb * n_full + 1_i32
+          k1 = k0 + n_full - 1_i32
+          do jk_f = 1_i32, n_full
+            kk = k0 + jk_f - 1_i32
+            do it = 1_i32, n_tv
+              v = t_act(it)
+              if (src_vec_act(v, nb)) then
+                mr_stk(it, kk) = mr(v, jk_f, nb)
+                mi_stk(it, kk) = mi(v, jk_f, nb)
+              else
+                mr_stk(it, kk) = 0.0_dp
+                mi_stk(it, kk) = 0.0_dp
+              end if
+            end do
+          end do
+          tr_stk(k0:k1, 1:n_pos) = 0.0_dp
+          ti_stk(k0:k1, 1:n_pos) = 0.0_dp
+          do l = 0_i32, ll
+            j_hi = min(ll, ls - l)
+            do m = 0_i32, l
+              lm_p = flat_pos(l, m)
+              do j = 0_i32, j_hi
+                sgn_j = merge(-1.0_dp, 1.0_dp, mod(j, 2_i32) == 1_i32)
+                lj    = l + j
+                do k = -j, j
+                  kk = k0 + j*j + j + k
+                  tr_stk(kk, lm_p) = sgn_j * irr_r(lj, m + k)
+                  ti_stk(kk, lm_p) = sgn_j * irr_i(lj, m + k)
+                end do
+              end do
+            end do
+          end do
+          n_eb = n_eb + 1_i32
+          if (n_eb == M2L_EDGE_BLOCK) then
+            call m2l_flush_dgemm(n_tv, n_pos, n_eb * n_full, nv, k_cap, &
+                                 mr_stk, mi_stk, tr_stk, ti_stk, lr, li)
+            n_eb = 0_i32
+          end if
+        else if (n_av == 1_i32) then
+          it1 = it_act(1)
+          v1  = t_act(it1)
           do l = 0_i32, ll
             j_hi = min(ll, ls - l)
             do m = 0_i32, l
@@ -918,14 +980,14 @@ contains
                   ai1  = ai1 + cr * mi(v1, jk_f, nb) + ci * mr(v1, jk_f, nb)
                 end do
               end do
-              lr(v1, lm_p) = lr(v1, lm_p) + ar1
-              li(v1, lm_p) = li(v1, lm_p) + ai1
+              lr(it1, lm_p) = lr(it1, lm_p) + ar1
+              li(it1, lm_p) = li(it1, lm_p) + ai1
             end do
           end do
         else
           do jk_f = 1_i32, n_full
             do iv = 1_i32, n_av
-              v = v_act(iv)
+              v = t_act(it_act(iv))
               mr_loc(iv, jk_f) = mr(v, jk_f, nb)
               mi_loc(iv, jk_f) = mi(v, jk_f, nb)
             end do
@@ -949,18 +1011,28 @@ contains
                 end do
               end do
               do iv = 1_i32, n_av
-                v = v_act(iv)
-                lr(v, lm_p) = lr(v, lm_p) + ar(iv)
-                li(v, lm_p) = li(v, lm_p) + ai(iv)
+                it = it_act(iv)
+                lr(it, lm_p) = lr(it, lm_p) + ar(iv)
+                li(it, lm_p) = li(it, lm_p) + ai(iv)
               end do
             end do
           end do
         end if
       end do
-      l_pos(:, :, na) = cmplx(lr, li, kind=dp)
+
+      if (n_eb > 0_i32) then
+        call m2l_flush_dgemm(n_tv, n_pos, n_eb * n_full, nv, k_cap, &
+                             mr_stk, mi_stk, tr_stk, ti_stk, lr, li)
+      end if
+      do lm_p = 1_i32, n_pos
+        do it = 1_i32, n_tv
+          l_pos(t_act(it), lm_p, na) = cmplx(lr(it, lm_p), li(it, lm_p), kind=dp)
+        end do
+      end do
     end do
     !$omp end do
-    deallocate(irr, irr_r, irr_i, lr, li, ar, ai, mr_loc, mi_loc, v_act)
+    deallocate(irr, irr_r, irr_i, lr, li, ar, ai, mr_loc, mi_loc, &
+               mr_stk, mi_stk, tr_stk, ti_stk, t_act, it_act)
     !$omp end parallel
 
     ! PBC-ready root periodic M2L hook
@@ -1024,6 +1096,23 @@ contains
     end do
     deallocate(reg, v_act, m_full, l_full, mr, mi, src_vec_act, tgt_vec_act, node_has_m, node_has_t)
   end subroutine fmm_upward_m2l_downward
+
+  ! Flush a target-stacked edge block into lr/li via 4 in-place real BLAS-3 DGEMMs.
+  subroutine m2l_flush_dgemm(n_tv, n_pos, k_len, ld_v, ld_k, mr_stk, mi_stk, tr_stk, ti_stk, lr, li)
+    integer(i32), intent(in)    :: n_tv, n_pos, k_len, ld_v, ld_k
+    real(dp),     intent(in)    :: mr_stk(ld_v, ld_k), mi_stk(ld_v, ld_k)
+    real(dp),     intent(in)    :: tr_stk(ld_k, n_pos), ti_stk(ld_k, n_pos)
+    real(dp),     intent(inout) :: lr(ld_v, n_pos), li(ld_v, n_pos)
+
+    call dgemm('N', 'N', int(n_tv), int(n_pos), int(k_len),  1.0_dp, &
+               mr_stk, int(ld_v), tr_stk, int(ld_k), 1.0_dp, lr, int(ld_v))
+    call dgemm('N', 'N', int(n_tv), int(n_pos), int(k_len), -1.0_dp, &
+               mi_stk, int(ld_v), ti_stk, int(ld_k), 1.0_dp, lr, int(ld_v))
+    call dgemm('N', 'N', int(n_tv), int(n_pos), int(k_len),  1.0_dp, &
+               mr_stk, int(ld_v), ti_stk, int(ld_k), 1.0_dp, li, int(ld_v))
+    call dgemm('N', 'N', int(n_tv), int(n_pos), int(k_len),  1.0_dp, &
+               mi_stk, int(ld_v), tr_stk, int(ld_k), 1.0_dp, li, int(ld_v))
+  end subroutine m2l_flush_dgemm
 
   ! Expand m >= 0 Hermitian solid-harmonic storage into full -l..l storage (and optional split real/imag).
   pure subroutine expand_hermitian_pos_to_full(ll, nv, n_pos, n_full, n_av, v_act, &
