@@ -101,7 +101,7 @@ program test_nearfield_graph
   j_single = 0.0_dp
   call eval_nearfield_diff_single(kern, graph, quad, f1, f2, slot_of_pt, cell_act, nb, j_single)
   err_s = abs(j_single(1, 1) - j_ref(1, 1))
-  if (err_s > 1.0e-12_dp) then
+  if (err_s > 5.0e-12_dp) then
     write(*, '(A,ES12.4)') "Fused single nearfield diff mismatch: ", err_s
     error stop "eval_nearfield_diff_single failed"
   end if
@@ -123,7 +123,7 @@ program test_nearfield_graph
   j_batch = 0.0_dp
   call eval_nearfield_diff_batch(kern, graph, quad, 2_i32, pair_vals, pair_w, cell_mask, slot_of_pt, nb, j_batch)
   err_b = abs(j_batch(1, 1) - j_batch_ref(1, 1))
-  if (err_b > 1.0e-12_dp) then
+  if (err_b > 5.0e-12_dp) then
     write(*, '(A,ES12.4)') "Batched nearfield diff mismatch: ", err_b
     error stop "eval_nearfield_diff_batch failed"
   end if

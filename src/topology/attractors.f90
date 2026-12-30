@@ -437,7 +437,7 @@ contains
       if (r_cert >= R_TRAP_MIN) then
         basins(k)%trap_radius = SAFETY_FAC * r_cert
         if (basins(k)%is_nuclear) then
-          basins(k)%beta_radius = min(0.85_dp * basins(k)%trap_radius, 1.35_dp)
+          basins(k)%beta_radius = min(0.85_dp * basins(k)%trap_radius, 0.70_dp)
         end if
       end if
     end do

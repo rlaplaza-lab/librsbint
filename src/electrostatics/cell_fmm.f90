@@ -1183,9 +1183,9 @@ contains
 
   ! Exact real contraction of two Hermitian solid-harmonic expansions (m >= 0 stored):
   !   Re sum_{l, m=-l..l} M_f(l,m) * L(l,m) = sum_l [ Re(M_l0 * L_l0) + 2 sum_{m=1..l} Re(M_lm * L_lm) ]
-  pure real(dp) function contract_ml_pos(lmax, n_pos, mf_pos, l_pos) result(val)
-    integer(i32), intent(in) :: lmax, n_pos
-    complex(dp),  intent(in) :: mf_pos(n_pos), l_pos(n_pos)
+  pure real(dp) function contract_ml_pos(lmax, n_pos, nv, iv, mf_pos, l_node) result(val)
+    integer(i32), intent(in) :: lmax, n_pos, nv, iv
+    complex(dp),  intent(in) :: mf_pos(n_pos), l_node(nv, n_pos)
     integer(i32) :: l, m, idx
     real(dp) :: acc
 
@@ -1193,10 +1193,10 @@ contains
     idx = 0_i32
     do l = 0_i32, lmax
       idx = idx + 1_i32
-      acc = acc + real(mf_pos(idx) * l_pos(idx), dp)
+      acc = acc + real(mf_pos(idx) * l_node(iv, idx), dp)
       do m = 1_i32, l
         idx = idx + 1_i32
-        acc = acc + 2.0_dp * real(mf_pos(idx) * l_pos(idx), dp)
+        acc = acc + 2.0_dp * real(mf_pos(idx) * l_node(iv, idx), dp)
       end do
     end do
     val = acc
@@ -1417,7 +1417,7 @@ contains
                                          wf(p0:p1), slot_of_pt(p0:p1), tslot, mf_vec)
               do iv = 1_i32, d
                 b = my_basins(b0 + iv - 1_i32)
-                val1 = contract_ml_pos(tree_ptr%lmax, tree_ptr%n_lm_pos, mf_vec, l_pos(iv, :, nd))
+                val1 = contract_ml_pos(tree_ptr%lmax, tree_ptr%n_lm_pos, d, iv, mf_vec, l_pos(:, :, nd))
                 j_tl(sa, b, tid) = j_tl(sa, b, tid) + val1
               end do
             end do
@@ -1630,9 +1630,21 @@ contains
         call accum_cube_pair_multibasin(n_cube, tree_ptr%m_d2_invr(:, :, k_d2), inv_h, &
                                         tree_ptr%perm_d2(:, oid), wf(p0:p1), wg(q0:q1), &
                                         slot_of_pt(p0:p1), slot_of_pt(q0:q1), j_tl(:, :, tid))
-        call accum_cube_pair_multibasin(n_cube, transpose(tree_ptr%m_d2_invr(:, :, k_d2)), inv_h, &
-                                        tree_ptr%perm_d2(:, oid), wf(q0:q1), wg(p0:p1), &
-                                        slot_of_pt(q0:q1), slot_of_pt(p0:p1), j_tl(:, :, tid))
+        block
+          integer(i32) :: a_d, b_d, pa_d, pb_d, sa_d, sb_d
+          real(dp) :: f_b
+          do b_d = 1_i32, n_cube
+            pb_d = tree_ptr%perm_d2(b_d, oid); sb_d = slot_of_pt(q0 + int(pb_d - 1_i32, i64))
+            if (sb_d <= 0_i32) cycle
+            f_b = inv_h * wf(q0 + int(pb_d - 1_i32, i64))
+            do a_d = 1_i32, n_cube
+              pa_d = tree_ptr%perm_d2(a_d, oid); sa_d = slot_of_pt(p0 + int(pa_d - 1_i32, i64))
+              if (sa_d <= 0_i32) cycle
+              j_tl(sb_d, sa_d, tid) = j_tl(sb_d, sa_d, tid) + &
+                (f_b * wg(p0 + int(pa_d - 1_i32, i64))) * tree_ptr%m_d2_invr(a_d, b_d, k_d2)
+            end do
+          end do
+        end block
       end if
     end do
     !$omp end do
@@ -1939,7 +1951,7 @@ contains
 
           ! Leaf contraction: J(sa, sb) += sum_{kk=k0..k1} pair_w(kk) * Re(dot(M(sa, kk), L(sb, kk)))
           !$omp parallel default(none) &
-          !$omp shared(tree_ptr, quad, wp, pair_w, slot_of_pt, cell_mask, src_basins, b0, nbc, k0, k1, l_pos, j_tl) &
+          !$omp shared(tree_ptr, quad, wp, pair_w, slot_of_pt, cell_mask, src_basins, b0, nbc, nv, k0, k1, l_pos, j_tl) &
           !$omp private(tid, il, nd, ci, ic, p0, p1, sa, sb, b, k, kk, iv, n_uniq, iu, uniq_slots, is_single, tslot, m_cell, val1)
           tid = omp_thread_num_safe() + 1_i32
           allocate(m_cell(tree_ptr%n_lm_pos, k1 - k0 + 1_i32))
@@ -1964,7 +1976,7 @@ contains
                   do b = 1_i32, nbc
                     sb = src_basins(b0 + b - 1_i32)
                     iv = b + (k - 1_i32) * nbc
-                    val1 = contract_ml_pos(tree_ptr%lmax, tree_ptr%n_lm_pos, m_cell(:, k), l_pos(iv, :, nd))
+                    val1 = contract_ml_pos(tree_ptr%lmax, tree_ptr%n_lm_pos, nv, iv, m_cell(:, k), l_pos(:, :, nd))
                     j_tl(sa, sb, tid) = j_tl(sa, sb, tid) + pair_w(kk) * val1
                   end do
                 end do

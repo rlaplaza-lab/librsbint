@@ -306,7 +306,7 @@ contains
           end if
           if (nuc_st(1) /= CLASS_OK .or. nuc_bid(1) <= 0_i64) cycle
 
-          r_hi = 1.15_dp
+          r_hi = 0.85_dp
           do j = 1_i32, natom_in
             if (j == k) cycle
             d_nuc = sqrt(sum((nuc_coords(:, k) - nuc_coords(:, j))**2))
@@ -404,17 +404,17 @@ contains
       end do
       k_cap = int(max(1_i64, (pmax - nq_est) / (7_i64 * int(n_pts_int, i64))), i32)
 
-      ! Priority 0a: ensure octree cubes overlapping the PoU transition annulus [s0*R_beta, R_beta]
-      ! resolve chi(r/R_beta) (inner cubes with r <= s0*R_beta are already dropped via inside_beta!).
+      ! Priority 0a: ensure octree cubes overlapping the active core (0.75 * R_beta) of any PoU
+      ! beta-sphere resolve chi(r^2 / R_beta^2) before boundary refinement can starve them.
       if (iter < max_iter .and. nq_est < pmax .and. n_beta > 0_i32) then
-        rord_scale = 0.50_dp * (1.0_dp - BETA_POU_S0) * (real(rord, dp) / 4.0_dp)
+        rord_scale = 0.42_dp * (real(rord, dp) / 4.0_dp)
         max_ratio  = 0.0_dp
         do i = 1_i32, tree%ncells
           if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
           if (tree%cells(i)%level >= dmax) cycle
           do k = 1_i32, n_beta
             if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                    beta_centers(:, k), 0.90_dp * beta_radii(k)) <= 0_i32) then
+                                    beta_centers(:, k), 0.75_dp * beta_radii(k)) <= 0_i32) then
               ratio_i = tree%cells(i)%side / (rord_scale * beta_radii(k))
               if (ratio_i > 1.0_dp .and. ratio_i > max_ratio) max_ratio = ratio_i
             end if
@@ -429,7 +429,7 @@ contains
             if (tree%cells(i)%level >= dmax) cycle
             do k = 1_i32, n_beta
               if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                      beta_centers(:, k), 0.90_dp * beta_radii(k)) <= 0_i32) then
+                                      beta_centers(:, k), 0.75_dp * beta_radii(k)) <= 0_i32) then
                 ratio_i = tree%cells(i)%side / (rord_scale * beta_radii(k))
                 if (ratio_i >= NUC_TIER_REL_BAND * max_ratio .and. ratio_i > 1.0_dp) then
                   mask(i) = .true.

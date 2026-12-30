@@ -825,7 +825,7 @@ contains
 
     integer(i32) :: nt, tid, ip, ic, jc, oid, kind_id, sa, sb, n, d, k, k_act, ib, ie, n_ext, bt, n_b
     integer(i64) :: p0, p1, q0, q1, i, b0, b1, e0, e1
-    real(dp) :: h, h5, acc, wi, term, d12, d21, b_ctr(3), b_rad
+    real(dp) :: h, h5, acc, wi, term, term1, term2, d12, d21, b_ctr(3), b_rad
     real(dp), allocatable :: j_tl(:,:,:), f_mat(:,:), g_mat(:,:), h_mat(:,:), w_act(:)
     real(dp), allocatable :: fb_mat(:,:), fe_mat(:,:), fa_c(:), gb_c(:)
     integer(i32), allocatable :: k_list(:)
@@ -976,7 +976,7 @@ contains
 
     !$omp parallel default(none) &
     !$omp shared(kern, graph, quad, n_pairs, pair_vals, pair_w, cell_active_mask, cell_has_rep, slot_of_pt, j_tl, has_pou, n) &
-    !$omp private(tid, ip, ic, jc, p0, p1, q0, q1, i, sa, sb, wi, k, k_act, term, d12, d21, &
+    !$omp private(tid, ip, ic, jc, p0, p1, q0, q1, i, sa, sb, wi, k, k_act, term, term1, term2, d12, d21, &
     !$omp         ib, ie, b0, b1, e0, e1, n_ext, b_ctr, b_rad, fb_mat, fe_mat, w_act, k_list, fa_c, gb_c, bt, n_b)
     tid = omp_thread_num_safe() + 1_i32
     allocate(w_act(n_pairs), k_list(n_pairs), fa_c(n), gb_c(n))
@@ -1116,7 +1116,7 @@ contains
       sa = slot_of_pt(p0); sb = slot_of_pt(q0)
       if (sa <= 0_i32 .or. sb <= 0_i32) cycle
 
-      term = 0.0_dp
+      term1 = 0.0_dp; term2 = 0.0_dp
       do k = 1_i32, n_pairs
         if (cell_active_mask(ic, k) .and. cell_active_mask(jc, k)) then
           if (has_pou) then
@@ -1127,11 +1127,12 @@ contains
             gb_c = pair_vals(q0:q1, k)
           end if
           call eval_cross_level_diff_both(kern, quad, ic, jc, fa_c, gb_c, gb_c, fa_c, d12, d21)
-          term = term + pair_w(k) * d12
+          term1 = term1 + pair_w(k) * d12
+          term2 = term2 + pair_w(k) * d21
         end if
       end do
-      j_tl(sa, sb, tid) = j_tl(sa, sb, tid) + term
-      j_tl(sb, sa, tid) = j_tl(sb, sa, tid) + term
+      j_tl(sa, sb, tid) = j_tl(sa, sb, tid) + term1
+      j_tl(sb, sa, tid) = j_tl(sb, sa, tid) + term2
     end do
     !$omp end do
     deallocate(w_act, k_list, fa_c, gb_c)

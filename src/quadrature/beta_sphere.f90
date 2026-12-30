@@ -23,19 +23,13 @@ module librsbint_beta_sphere
   integer(i32), parameter         :: BETA_INT_Q  = 8_i32
   real(dp),     parameter         :: BETA_EXP_C  = 6.5_dp
 
-  ! Flat-top C^4 PoU inner radius s0 = exp_r_of_t(0.86), aligned EXACTLY to radial panel edge t=0.86
-  ! so chi(r/R_beta) is an exact smooth polynomial on every radial panel (zero kink inside panels)
-  ! while 1 - chi == 0 identically for r <= s0 * R_beta (all inner core octree cubes dropped!).
-  real(dp),     parameter         :: BETA_T_S0   = 0.86_dp
-  real(dp),     parameter, public :: BETA_POU_S0 = 0.4016238461795408_dp
-  real(dp),     parameter         :: BETA_POU_S02 = BETA_POU_S0 * BETA_POU_S0
-  real(dp),     parameter         :: BETA_POU_INV_SPAN2 = 1.0_dp / (1.0_dp - BETA_POU_S02)
+  real(dp),     parameter, public :: BETA_POU_S0 = 0.0_dp
 
-  ! Radial panel edges aligned with BETA_T_S0 = 0.86 (tight inner cusp panels + exact s0 panel edge)
+  ! Radial panel edges in t in [0, 1] with exponential clustering near r = 0
   real(dp),     parameter         :: BETA_T_PAN_5(0:5) = [ &
     0.0_dp, 0.22_dp, 0.44_dp, 0.66_dp, 0.86_dp, 1.0_dp ]
   real(dp),     parameter         :: BETA_T_PAN_6(0:6) = [ &
-    0.0_dp, 0.20_dp, 0.40_dp, 0.58_dp, 0.74_dp, 0.86_dp, 1.0_dp ]
+    0.0_dp, 0.20_dp, 0.40_dp, 0.58_dp, 0.74_dp, 0.87_dp, 1.0_dp ]
 
   type, public :: beta_coulomb_kernel_t
     logical      :: ready = .false.
@@ -127,27 +121,24 @@ contains
     end select
   end subroutine tier_dims
 
-  ! Smooth flat-top C^4 radial polynomial partition-of-unity bump chi(s):
-  !   chi(s) = 1                                                      for s <= s0
-  !   chi(s) = (1 - u)^5 * (1 + 5u + 15u^2 + 35u^3 + 70u^4)           for s0 < s < 1
-  !            where u = (s^2 - s0^2) / (1 - s0^2) in (0, 1)
-  !   chi(s) = 0                                                      for s >= 1
-  ! Properties:
-  !   - chi == 1 identically on r <= s0 * R_beta => 1 - chi == 0 (all inner octree cubes dropped!)
-  !   - C^4 smooth at BOTH s = s0 and s = 1 (dchi/du = -630 u^4 (1-u)^4)
-  !   - Exact polynomial in r^2 on [s0, 1]; s0 matches radial panel boundary t = 0.86 exactly!
+  ! Smooth C^4 radial polynomial partition-of-unity bump chi(s) in t = s^2 = (r / R_beta)^2:
+  !   chi(s) = (1 - t)^5 * (1 + 5*t + 15*t^2 + 35*t^3) for s < 1,  0 for s >= 1.
+  !   Properties:
+  !     - Exact low-degree polynomial in (x, y, z) inside B(c, R) -> spectral GL accuracy on cubes!
+  !     - 1 - chi(s) = O(r^8) at r = 0 -> (1 - chi)/r = O(r^7) (C^6 at nucleus, zero 1/r or tau cusp!)
+  !     - chi(1) = d_chi(1) = ... = d4_chi(1) = 0 (C^4 smooth at r = R_beta, compactly supported!)
   pure real(dp) function beta_pou_chi(s) result(chi)
     real(dp), intent(in) :: s
-    real(dp) :: u, omu, omu2
-    if (s <= BETA_POU_S0) then
+    real(dp) :: t, omt, omt2
+    if (s <= 0.0_dp) then
       chi = 1.0_dp
     else if (s >= 1.0_dp) then
       chi = 0.0_dp
     else
-      u    = (s * s - BETA_POU_S02) * BETA_POU_INV_SPAN2
-      omu  = 1.0_dp - u
-      omu2 = omu * omu
-      chi  = (omu2 * omu2 * omu) * (1.0_dp + u * (5.0_dp + u * (15.0_dp + u * (35.0_dp + 70.0_dp * u))))
+      t    = s * s
+      omt  = 1.0_dp - t
+      omt2 = omt * omt
+      chi  = (omt2 * omt2 * omt) * (1.0_dp + t * (5.0_dp + t * (15.0_dp + 35.0_dp * t)))
     end if
   end function beta_pou_chi
 
