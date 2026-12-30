@@ -246,13 +246,27 @@ contains
 
       integer(i32) :: k9, n_cand, icand, st_s
       integer(i64) :: b_first, b_cur
-      integer(i32), allocatable :: cand_list(:), c9_sts(:,:)
+      integer(i32), allocatable :: work_cids(:), cand_list(:), c9_sts(:,:)
       integer(i64), allocatable :: c9_bids(:,:)
       logical :: mixed_9, amb_9, any_ok_9, any_out_9
 
+      allocate(work_cids(n_work), stat=istat)
+      if (istat /= 0) then
+        deallocate(h_loc)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate work_cids")
+        return
+      end if
+      if (has_idx) then
+        work_cids(1:n_work) = indices(1:n_work)
+      else
+        do i = 1_i32, n_work
+          work_cids(i) = i
+        end do
+      end if
+
       max_lvl = 0_i32
       do i = 1_i32, n_work
-        cid = merge(indices(i), i, has_idx)
+        cid = work_cids(i)
         if (cells(cid)%level > max_lvl) max_lvl = cells(cid)%level
         if (has_nuc) then
           call mark_cell_nuclei(cells(cid), nuc_coords=nuc_coords, nuc_h_targets=h_loc)
@@ -267,14 +281,14 @@ contains
       allocate(keys(ntot), perm(ntot), slot_to_uniq(ntot), &
                c9_bids(9, n_work), c9_sts(9, n_work), cand_list(n_work), stat=istat)
       if (istat /= 0) then
-        deallocate(h_loc)
+        deallocate(h_loc, work_cids)
         call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate stage-1 stencil deduplication arrays")
         return
       end if
 
       pos = 0_i32
       do i = 1_i32, n_work
-        cid = merge(indices(i), i, has_idx)
+        cid = work_cids(i)
         sh  = max_lvl - cells(cid)%level
         do k9 = 1_i32, 9_i32
           gx = ishft(2_i32 * cells(cid)%ix + C9_OFF(1, k9), sh)
@@ -299,7 +313,7 @@ contains
 
       allocate(uniq_pts(3, n_uniq), uniq_bids(n_uniq), uniq_confs(n_uniq), uniq_sts(n_uniq), stat=istat)
       if (istat /= 0) then
-        deallocate(h_loc, keys, perm, slot_to_uniq, c9_bids, c9_sts, cand_list)
+        deallocate(h_loc, work_cids, keys, perm, slot_to_uniq, c9_bids, c9_sts, cand_list)
         call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate stage-1 unique stencil buffers")
         return
       end if
@@ -319,14 +333,14 @@ contains
 
       call classify_points_batch(part, uniq_pts, uniq_bids, uniq_confs, uniq_sts, err, lut=lut)
       if (.not. err%is_ok()) then
-        deallocate(h_loc, keys, perm, slot_to_uniq, c9_bids, c9_sts, cand_list, &
+        deallocate(h_loc, work_cids, keys, perm, slot_to_uniq, c9_bids, c9_sts, cand_list, &
                    uniq_pts, uniq_bids, uniq_confs, uniq_sts)
         return
       end if
 
       n_cand = 0_i32
       do i = 1_i32, n_work
-        cid = merge(indices(i), i, has_idx)
+        cid = work_cids(i)
         pos = 9_i32 * (i - 1_i32)
         b_first   = -99_i64
         mixed_9   = .false.
@@ -370,7 +384,7 @@ contains
         ntot = 18_i32 * n_cand
         allocate(keys(ntot), perm(ntot), slot_to_uniq(ntot), stat=istat)
         if (istat /= 0) then
-          deallocate(h_loc, c9_bids, c9_sts, cand_list)
+          deallocate(h_loc, work_cids, c9_bids, c9_sts, cand_list)
           call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate stage-2 stencil arrays")
           return
         end if
@@ -378,7 +392,7 @@ contains
         pos = 0_i32
         do icand = 1_i32, n_cand
           i   = cand_list(icand)
-          cid = merge(indices(i), i, has_idx)
+          cid = work_cids(i)
           sh  = max_lvl - cells(cid)%level
           do k9 = 1_i32, 18_i32
             gx = ishft(2_i32 * cells(cid)%ix + E18_OFF(1, k9), sh)
@@ -403,7 +417,7 @@ contains
 
         allocate(uniq_pts(3, n_uniq), uniq_bids(n_uniq), uniq_confs(n_uniq), uniq_sts(n_uniq), stat=istat)
         if (istat /= 0) then
-          deallocate(h_loc, c9_bids, c9_sts, cand_list, keys, perm, slot_to_uniq)
+          deallocate(h_loc, work_cids, c9_bids, c9_sts, cand_list, keys, perm, slot_to_uniq)
           call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate stage-2 unique stencil buffers")
           return
         end if
@@ -423,14 +437,14 @@ contains
 
         call classify_points_batch(part, uniq_pts, uniq_bids, uniq_confs, uniq_sts, err, lut=lut)
         if (.not. err%is_ok()) then
-          deallocate(h_loc, c9_bids, c9_sts, cand_list, keys, perm, slot_to_uniq, &
+          deallocate(h_loc, work_cids, c9_bids, c9_sts, cand_list, keys, perm, slot_to_uniq, &
                      uniq_pts, uniq_bids, uniq_confs, uniq_sts)
           return
         end if
 
         do icand = 1_i32, n_cand
           i   = cand_list(icand)
-          cid = merge(indices(i), i, has_idx)
+          cid = work_cids(i)
           do k9 = 1_i32, 9_i32
             st_bids(C9_ST_IDX(k9)) = c9_bids(k9, i)
             st_sts(C9_ST_IDX(k9))  = c9_sts(k9, i)
@@ -446,7 +460,7 @@ contains
         deallocate(keys, perm, slot_to_uniq, uniq_pts, uniq_bids, uniq_confs, uniq_sts)
       end if
 
-      deallocate(h_loc, c9_bids, c9_sts, cand_list)
+      deallocate(h_loc, work_cids, c9_bids, c9_sts, cand_list)
     end block
     call err%clear()
   end subroutine classify_cells_parallel
