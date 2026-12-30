@@ -179,6 +179,7 @@ set(LIBRSBINT_SOURCES
   src/electrostatics/analytic_potential.f90
   src/electrostatics/nearfield.f90
   src/electrostatics/direct_coulomb.f90
+  src/electrostatics/cell_fmm.f90
   src/electrostatics/fmm_adapter.f90
   src/pairdensity/orbital_products.f90
   src/pairdensity/localization.f90

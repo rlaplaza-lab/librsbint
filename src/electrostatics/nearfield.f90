@@ -8,7 +8,8 @@ module librsbint_nearfield
   use librsbint_exp_sum_coulomb, only: exp_sum_1r_t, exp_sum_1r_init, &
                                        exp_sum_build_canonical_cube_matrix, exp_sum_cube_pair_contract, &
                                        exp_sum_init_cross21_tables, exp_sum_cross21_contract_both
-  use librsbint_beta_sphere,     only: BETA_NPTS, beta_coulomb_kernel_t, beta_coulomb_kernel_init, &
+  use librsbint_beta_sphere,     only: BETA_N_TIERS, BETA_TIER_STANDARD, beta_tier_from_npts, &
+                                       beta_coulomb_kernel_t, beta_coulomb_kernel_init, &
                                        beta_sphere_self_coulomb_cont, beta_sphere_self_coulomb_diff, &
                                        beta_sphere_self_coulomb_diff_batch, beta_sphere_ext_coulomb_mat, &
                                        beta_sphere_ext_coulomb_diff_mat, beta_sphere_ext_coulomb_diff_batch
@@ -20,6 +21,9 @@ module librsbint_nearfield
 
   ! Exact unit-cube self-Coulomb constant: int_{[0,1]^3 x [0,1]^3} 1/|u1 - u2| du1 du2
   real(dp), parameter, public :: UNIT_CUBE_COULOMB_CONST = 1.8823126443896598_dp
+  ! Gaussian sub-cell width matching exact Robbins self-Coulomb: 1 / (sqrt(pi) * UNIT_CUBE_COULOMB_CONST)
+  real(dp), parameter         :: EXCISED_SIGMA_COEF      = 0.2997207403283015_dp
+  real(dp), parameter         :: EXCISED_ERF_CUTOFF      = 4.5_dp
   real(dp), parameter         :: CELL_NEAR_REL_TOL       = 1.0e-5_dp
   real(dp), parameter         :: DIST_ZERO_TOL           = 1.0e-15_dp
 
@@ -28,6 +32,7 @@ module librsbint_nearfield
     integer(i32) :: npts  = 0_i32
     logical      :: ready = .false.
     type(exp_sum_1r_t) :: esum
+    type(beta_coulomb_kernel_t) :: beta_kerns(BETA_N_TIERS)
     type(beta_coulomb_kernel_t) :: beta_kern
     real(dp), allocatable :: xp(:)
     real(dp), allocatable :: w_cube(:)            ! (npts) unit-cube tensor GL weights
@@ -55,6 +60,8 @@ module librsbint_nearfield
   public :: nearfield_kernel_init, nearfield_graph_build, cells_are_near, offset_to_oid
   public :: eval_canonical_cube_pair, eval_nearfield_pair, eval_nearfield_discrete_pair
   public :: eval_nearfield_diff_single, eval_nearfield_diff_batch
+  public :: eval_cross_level_cont_both, accum_cube_pair_multibasin, accum_cube_pair_multibasin_batch
+  public :: eval_excised_pair_cont_single, eval_excised_pair_cont_batch
 
 contains
 
@@ -104,7 +111,10 @@ contains
     allocate(kern%k_cross_1d(order, order, 4, kern%esum%n_terms), &
              kern%cross_act(4, kern%esum%n_terms))
     call exp_sum_init_cross21_tables(kern%esum, order, xp, kern%k_cross_1d, kern%cross_act)
-    call beta_coulomb_kernel_init(kern%beta_kern)
+    do k = 1_i32, BETA_N_TIERS
+      call beta_coulomb_kernel_init(kern%beta_kerns(k), tier_in=k)
+    end do
+    kern%beta_kern = kern%beta_kerns(BETA_TIER_STANDARD)
 
     a_idx = 0_i32
     do iz = 1_i32, order
@@ -587,7 +597,7 @@ contains
     integer(i32),             intent(in), optional :: rank_in, nprocs_in
     logical,                  intent(in), optional :: src_basin_mask(:)
 
-    integer(i32) :: nt, tid, ip, ic, jc, oid, neg_o, kind_id, sa, sb, n, d, rank, nprocs, ib, ie, n_ext
+    integer(i32) :: nt, tid, ip, ic, jc, oid, neg_o, kind_id, sa, sb, n, d, rank, nprocs, ib, ie, n_ext, bt, n_b
     integer(i64) :: p0, p1, q0, q1, i, b0, b1, e0, e1
     real(dp) :: h, h5, val, wi, b_ctr(3), b_rad
     real(dp), allocatable :: j_tl(:,:,:), fa_p(:), gb_p(:), fb_p(:), ga_p(:), f_eff(:), g_eff(:)
@@ -697,23 +707,28 @@ contains
 
     !$omp parallel default(none) &
     !$omp shared(kern, graph, quad, f_vals, g_vals, f_eff, g_eff, slot_of_pt, cell_active, cell_has_rep, j_tl, rank, nprocs) &
-    !$omp private(tid, ip, ic, jc, p0, p1, q0, q1, i, sa, sb, wi, val, ib, ie, b0, b1, e0, e1, n_ext, b_ctr, b_rad)
+    !$omp private(tid, ip, ic, jc, p0, p1, q0, q1, i, sa, sb, wi, val, ib, ie, b0, b1, e0, e1, n_ext, b_ctr, b_rad, bt, n_b)
     tid = omp_thread_num_safe() + 1_i32
     !$omp do schedule(dynamic, 4)
     do ip = rank + 1_i32, graph%n_nonint_self, nprocs
       ic = graph%nonint_cells(ip)
       if (.not. cell_active(ic) .or. .not. cell_has_rep(ic)) cycle
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
-      if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .and. &
-          int(p1 - p0 + 1_i64, i32) == BETA_NPTS .and. kern%beta_kern%ready) then
-        sa = slot_of_pt(p0)
-        if (sa > 0_i32) then
-          val = beta_sphere_self_coulomb_diff(kern%beta_kern, 0.5_dp * quad%cells(ic)%side, &
-                                              quad%x(:, p0:p1), quad%w(p0:p1), &
-                                              f_vals(p0:p1), g_vals(p0:p1))
-          j_tl(sa, sa, tid) = j_tl(sa, sa, tid) + val
+      if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE) then
+        n_b = int(p1 - p0 + 1_i64, i32)
+        bt  = beta_tier_from_npts(n_b)
+        if (bt >= 1_i32 .and. bt <= BETA_N_TIERS) then
+          if (kern%beta_kerns(bt)%ready) then
+            sa = slot_of_pt(p0)
+            if (sa > 0_i32) then
+              val = beta_sphere_self_coulomb_diff(kern%beta_kerns(bt), 0.5_dp * quad%cells(ic)%side, &
+                                                  quad%x(:, p0:p1), quad%w(p0:p1), &
+                                                  f_vals(p0:p1), g_vals(p0:p1))
+              j_tl(sa, sa, tid) = j_tl(sa, sa, tid) + val
+            end if
+            cycle
+          end if
         end if
-        cycle
       end if
       do i = p0, p1
         sa = slot_of_pt(i)
@@ -722,18 +737,21 @@ contains
         j_tl(sa, sa, tid) = j_tl(sa, sa, tid) + &
           UNIT_CUBE_COULOMB_CONST * (wi**(5.0_dp / 3.0_dp)) * f_vals(i) * g_vals(i)
       end do
+      if (quad%cells(ic)%cell_kind == CELL_KIND_CUBE_EXCISED) then
+        call accum_excised_pair_diff_single(quad, ic, ic, f_vals, g_vals, slot_of_pt, j_tl(:, :, tid))
+      end if
     end do
     !$omp end do
 
-    ! Exact cross-level interior cubes + beta-sphere <-> touching cell multipole near-field
+    ! Exact cross-level interior cubes + beta-sphere <-> touching cell multipole near-field + excised close pairs
     !$omp do schedule(dynamic, 4)
     do ip = rank + 1_i32, graph%n_gen_pairs, nprocs
       ic = graph%gen_ic(ip); jc = graph%gen_jc(ip)
       if (ic == jc .or. .not. cell_active(ic) .or. .not. cell_active(jc)) cycle
       if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
 
-      if ((quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .neqv. &
-           quad%cells(jc)%cell_kind == CELL_KIND_BETA_SPHERE) .and. kern%beta_kern%ready) then
+      if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .neqv. &
+          quad%cells(jc)%cell_kind == CELL_KIND_BETA_SPHERE) then
         if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE) then
           ib = ic; ie = jc
         else
@@ -741,20 +759,30 @@ contains
         end if
         b0 = quad%cell_offsets(ib); b1 = quad%cell_offsets(ib + 1_i32) - 1_i64
         e0 = quad%cell_offsets(ie); e1 = quad%cell_offsets(ie + 1_i32) - 1_i64
+        n_b   = int(b1 - b0 + 1_i64, i32)
+        bt    = beta_tier_from_npts(n_b)
         n_ext = int(e1 - e0 + 1_i64, i32)
-        if (int(b1 - b0 + 1_i64, i32) == BETA_NPTS .and. n_ext > 0_i32) then
-          sa = slot_of_pt(b0)
-          if (sa > 0_i32) then
-            b_ctr = 0.5_dp * (quad%cells(ib)%xmin + quad%cells(ib)%xmax)
-            b_rad = 0.5_dp * quad%cells(ib)%side
-            call beta_sphere_ext_coulomb_diff_mat(kern%beta_kern, b_ctr, b_rad, &
-                                                  quad%x(:, b0:b1), quad%w(b0:b1), &
-                                                  f_vals(b0:b1), g_vals(b0:b1), &
-                                                  n_ext, quad%x(:, e0:e1), quad%w(e0:e1), &
-                                                  f_vals(e0:e1), g_vals(e0:e1), &
-                                                  slot_of_pt(e0:e1), sa, j_tl(:, :, tid))
+        if (bt >= 1_i32 .and. bt <= BETA_N_TIERS .and. n_ext > 0_i32) then
+          if (kern%beta_kerns(bt)%ready) then
+            sa = slot_of_pt(b0)
+            if (sa > 0_i32) then
+              b_ctr = 0.5_dp * (quad%cells(ib)%xmin + quad%cells(ib)%xmax)
+              b_rad = 0.5_dp * quad%cells(ib)%side
+              call beta_sphere_ext_coulomb_diff_mat(kern%beta_kerns(bt), b_ctr, b_rad, &
+                                                    quad%x(:, b0:b1), quad%w(b0:b1), &
+                                                    f_vals(b0:b1), g_vals(b0:b1), &
+                                                    n_ext, quad%x(:, e0:e1), quad%w(e0:e1), &
+                                                    f_vals(e0:e1), g_vals(e0:e1), &
+                                                    slot_of_pt(e0:e1), sa, j_tl(:, :, tid))
+            end if
           end if
         end if
+        cycle
+      end if
+
+      if (quad%cells(ic)%cell_kind == CELL_KIND_CUBE_EXCISED .or. &
+          quad%cells(jc)%cell_kind == CELL_KIND_CUBE_EXCISED) then
+        call accum_excised_pair_diff_single(quad, ic, jc, f_vals, g_vals, slot_of_pt, j_tl(:, :, tid))
         cycle
       end if
 
@@ -795,7 +823,7 @@ contains
     real(dp),                 intent(inout) :: out_mat(nb, nb)
     logical,                  intent(in), optional :: src_basin_mask(:)
 
-    integer(i32) :: nt, tid, ip, ic, jc, oid, kind_id, sa, sb, n, d, k, k_act, ib, ie, n_ext
+    integer(i32) :: nt, tid, ip, ic, jc, oid, kind_id, sa, sb, n, d, k, k_act, ib, ie, n_ext, bt, n_b
     integer(i64) :: p0, p1, q0, q1, i, b0, b1, e0, e1
     real(dp) :: h, h5, acc, wi, term, d12, d21, b_ctr(3), b_rad
     real(dp), allocatable :: j_tl(:,:,:), f_mat(:,:), g_mat(:,:), h_mat(:,:), w_act(:)
@@ -949,7 +977,7 @@ contains
     !$omp parallel default(none) &
     !$omp shared(kern, graph, quad, n_pairs, pair_vals, pair_w, cell_active_mask, cell_has_rep, slot_of_pt, j_tl, has_pou, n) &
     !$omp private(tid, ip, ic, jc, p0, p1, q0, q1, i, sa, sb, wi, k, k_act, term, d12, d21, &
-    !$omp         ib, ie, b0, b1, e0, e1, n_ext, b_ctr, b_rad, fb_mat, fe_mat, w_act, k_list, fa_c, gb_c)
+    !$omp         ib, ie, b0, b1, e0, e1, n_ext, b_ctr, b_rad, fb_mat, fe_mat, w_act, k_list, fa_c, gb_c, bt, n_b)
     tid = omp_thread_num_safe() + 1_i32
     allocate(w_act(n_pairs), k_list(n_pairs), fa_c(n), gb_c(n))
     !$omp do schedule(dynamic, 4)
@@ -957,29 +985,34 @@ contains
       ic = graph%nonint_cells(ip)
       if (.not. cell_has_rep(ic)) cycle
       p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
-      if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .and. &
-          int(p1 - p0 + 1_i64, i32) == BETA_NPTS .and. kern%beta_kern%ready) then
-        sa = slot_of_pt(p0)
-        if (sa > 0_i32) then
-          k_act = 0_i32
-          do k = 1_i32, n_pairs
-            if (cell_active_mask(ic, k)) then
-              k_act = k_act + 1_i32; k_list(k_act) = k; w_act(k_act) = pair_w(k)
+      if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE) then
+        n_b = int(p1 - p0 + 1_i64, i32)
+        bt  = beta_tier_from_npts(n_b)
+        if (bt >= 1_i32 .and. bt <= BETA_N_TIERS) then
+          if (kern%beta_kerns(bt)%ready) then
+            sa = slot_of_pt(p0)
+            if (sa > 0_i32) then
+              k_act = 0_i32
+              do k = 1_i32, n_pairs
+                if (cell_active_mask(ic, k)) then
+                  k_act = k_act + 1_i32; k_list(k_act) = k; w_act(k_act) = pair_w(k)
+                end if
+              end do
+              if (k_act > 0_i32) then
+                allocate(fb_mat(n_b, k_act))
+                do k = 1_i32, k_act
+                  fb_mat(:, k) = pair_vals(p0:p1, k_list(k))
+                end do
+                term = beta_sphere_self_coulomb_diff_batch(kern%beta_kerns(bt), 0.5_dp * quad%cells(ic)%side, &
+                                                           quad%x(:, p0:p1), quad%w(p0:p1), &
+                                                           k_act, fb_mat, w_act(1:k_act))
+                j_tl(sa, sa, tid) = j_tl(sa, sa, tid) + term
+                deallocate(fb_mat)
+              end if
             end if
-          end do
-          if (k_act > 0_i32) then
-            allocate(fb_mat(BETA_NPTS, k_act))
-            do k = 1_i32, k_act
-              fb_mat(:, k) = pair_vals(p0:p1, k_list(k))
-            end do
-            term = beta_sphere_self_coulomb_diff_batch(kern%beta_kern, 0.5_dp * quad%cells(ic)%side, &
-                                                       quad%x(:, p0:p1), quad%w(p0:p1), &
-                                                       k_act, fb_mat, w_act(1:k_act))
-            j_tl(sa, sa, tid) = j_tl(sa, sa, tid) + term
-            deallocate(fb_mat)
+            cycle
           end if
         end if
-        cycle
       end if
       do i = p0, p1
         sa = slot_of_pt(i)
@@ -994,18 +1027,30 @@ contains
         j_tl(sa, sa, tid) = j_tl(sa, sa, tid) + &
           UNIT_CUBE_COULOMB_CONST * (wi**(5.0_dp / 3.0_dp)) * term
       end do
+      if (quad%cells(ic)%cell_kind == CELL_KIND_CUBE_EXCISED) then
+        k_act = 0_i32
+        do k = 1_i32, n_pairs
+          if (cell_active_mask(ic, k)) then
+            k_act = k_act + 1_i32; k_list(k_act) = k; w_act(k_act) = pair_w(k)
+          end if
+        end do
+        if (k_act > 0_i32) then
+          call accum_excised_pair_diff_batch(quad, ic, ic, n_pairs, pair_vals, k_act, &
+                                             k_list(1:k_act), w_act(1:k_act), slot_of_pt, j_tl(:, :, tid))
+        end if
+      end if
     end do
     !$omp end do
 
-    ! Exact cross-level interior cubes + beta-sphere <-> touching cell multipole near-field
+    ! Exact cross-level interior cubes + beta-sphere <-> touching cell multipole near-field + excised close pairs
     !$omp do schedule(dynamic, 4)
     do ip = 1_i32, graph%n_gen_pairs
       ic = graph%gen_ic(ip); jc = graph%gen_jc(ip)
       if (ic == jc) cycle
       if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
 
-      if ((quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .neqv. &
-           quad%cells(jc)%cell_kind == CELL_KIND_BETA_SPHERE) .and. kern%beta_kern%ready) then
+      if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .neqv. &
+          quad%cells(jc)%cell_kind == CELL_KIND_BETA_SPHERE) then
         if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE) then
           ib = ic; ie = jc
         else
@@ -1013,32 +1058,51 @@ contains
         end if
         b0 = quad%cell_offsets(ib); b1 = quad%cell_offsets(ib + 1_i32) - 1_i64
         e0 = quad%cell_offsets(ie); e1 = quad%cell_offsets(ie + 1_i32) - 1_i64
+        n_b   = int(b1 - b0 + 1_i64, i32)
+        bt    = beta_tier_from_npts(n_b)
         n_ext = int(e1 - e0 + 1_i64, i32)
-        if (int(b1 - b0 + 1_i64, i32) == BETA_NPTS .and. n_ext > 0_i32) then
-          sa = slot_of_pt(b0)
-          if (sa > 0_i32) then
-            k_act = 0_i32
-            do k = 1_i32, n_pairs
-              if (cell_active_mask(ib, k) .and. cell_active_mask(ie, k)) then
-                k_act = k_act + 1_i32; k_list(k_act) = k; w_act(k_act) = pair_w(k)
-              end if
-            end do
-            if (k_act > 0_i32) then
-              b_ctr = 0.5_dp * (quad%cells(ib)%xmin + quad%cells(ib)%xmax)
-              b_rad = 0.5_dp * quad%cells(ib)%side
-              allocate(fb_mat(BETA_NPTS, k_act), fe_mat(n_ext, k_act))
-              do k = 1_i32, k_act
-                fb_mat(:, k) = pair_vals(b0:b1, k_list(k))
-                fe_mat(:, k) = pair_vals(e0:e1, k_list(k))
+        if (bt >= 1_i32 .and. bt <= BETA_N_TIERS .and. n_ext > 0_i32) then
+          if (kern%beta_kerns(bt)%ready) then
+            sa = slot_of_pt(b0)
+            if (sa > 0_i32) then
+              k_act = 0_i32
+              do k = 1_i32, n_pairs
+                if (cell_active_mask(ib, k) .and. cell_active_mask(ie, k)) then
+                  k_act = k_act + 1_i32; k_list(k_act) = k; w_act(k_act) = pair_w(k)
+                end if
               end do
-              call beta_sphere_ext_coulomb_diff_batch(kern%beta_kern, b_ctr, b_rad, &
-                                                      quad%x(:, b0:b1), quad%w(b0:b1), &
-                                                      n_ext, quad%x(:, e0:e1), quad%w(e0:e1), &
-                                                      slot_of_pt(e0:e1), sa, k_act, &
-                                                      fb_mat, fe_mat, w_act(1:k_act), j_tl(:, :, tid))
-              deallocate(fb_mat, fe_mat)
+              if (k_act > 0_i32) then
+                b_ctr = 0.5_dp * (quad%cells(ib)%xmin + quad%cells(ib)%xmax)
+                b_rad = 0.5_dp * quad%cells(ib)%side
+                allocate(fb_mat(n_b, k_act), fe_mat(n_ext, k_act))
+                do k = 1_i32, k_act
+                  fb_mat(:, k) = pair_vals(b0:b1, k_list(k))
+                  fe_mat(:, k) = pair_vals(e0:e1, k_list(k))
+                end do
+                call beta_sphere_ext_coulomb_diff_batch(kern%beta_kerns(bt), b_ctr, b_rad, &
+                                                        quad%x(:, b0:b1), quad%w(b0:b1), &
+                                                        n_ext, quad%x(:, e0:e1), quad%w(e0:e1), &
+                                                        slot_of_pt(e0:e1), sa, k_act, &
+                                                        fb_mat, fe_mat, w_act(1:k_act), j_tl(:, :, tid))
+                deallocate(fb_mat, fe_mat)
+              end if
             end if
           end if
+        end if
+        cycle
+      end if
+
+      if (quad%cells(ic)%cell_kind == CELL_KIND_CUBE_EXCISED .or. &
+          quad%cells(jc)%cell_kind == CELL_KIND_CUBE_EXCISED) then
+        k_act = 0_i32
+        do k = 1_i32, n_pairs
+          if (cell_active_mask(ic, k) .and. cell_active_mask(jc, k)) then
+            k_act = k_act + 1_i32; k_list(k_act) = k; w_act(k_act) = pair_w(k)
+          end if
+        end do
+        if (k_act > 0_i32) then
+          call accum_excised_pair_diff_batch(quad, ic, jc, n_pairs, pair_vals, k_act, &
+                                             k_list(1:k_act), w_act(1:k_act), slot_of_pt, j_tl(:, :, tid))
         end if
         cycle
       end if
@@ -1079,6 +1143,174 @@ contains
     deallocate(j_tl, cell_has_rep)
   end subroutine eval_nearfield_diff_batch
 
+  ! Smooth Gaussian-subcell erf regularization for close pairs in Algoim cut-cells (CELL_KIND_CUBE_EXCISED):
+  ! prevents 1/r overshoot across close cross-interface nodes while matching Robbins constant at r -> 0
+  ! and reverting to exact 1/r for r >= 4.5 * s_ij.
+  pure subroutine accum_excised_pair_diff_single(quad, ic, jc, f_vals, g_vals, slot_of_pt, j_mat)
+    type(quadrature_t), intent(in)    :: quad
+    integer(i32),       intent(in)    :: ic, jc
+    real(dp),           intent(in)    :: f_vals(:), g_vals(:)
+    integer(i32),       intent(in)    :: slot_of_pt(:)
+    real(dp),           intent(inout) :: j_mat(:,:)
+
+    integer(i64) :: p0, p1, q0, q1, i, j, j_start
+    integer(i32) :: sa, sb
+    real(dp) :: wi, wj, sig_i2, sig_j2, s_ij, dx, dy, dz, r, corr
+
+    p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
+    q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
+
+    do i = p0, p1
+      sa = slot_of_pt(i)
+      if (sa <= 0_i32) cycle
+      wi = quad%w(i)
+      if (wi <= 0.0_dp) cycle
+      sig_i2 = (EXCISED_SIGMA_COEF * (wi**(1.0_dp / 3.0_dp)))**2
+      j_start = merge(i + 1_i64, q0, ic == jc)
+      do j = j_start, q1
+        sb = slot_of_pt(j)
+        if (sb <= 0_i32) cycle
+        wj = quad%w(j)
+        if (wj <= 0.0_dp) cycle
+        dx = quad%x(1, i) - quad%x(1, j)
+        dy = quad%x(2, i) - quad%x(2, j)
+        dz = quad%x(3, i) - quad%x(3, j)
+        r  = sqrt(dx*dx + dy*dy + dz*dz)
+        if (r <= DIST_ZERO_TOL) cycle
+        sig_j2 = (EXCISED_SIGMA_COEF * (wj**(1.0_dp / 3.0_dp)))**2
+        s_ij   = sqrt(2.0_dp * (sig_i2 + sig_j2))
+        if (r < EXCISED_ERF_CUTOFF * s_ij) then
+          corr = -erfc(r / s_ij) / r
+          j_mat(sa, sb) = j_mat(sa, sb) + (wi * f_vals(i)) * (wj * g_vals(j)) * corr
+          j_mat(sb, sa) = j_mat(sb, sa) + (wj * f_vals(j)) * (wi * g_vals(i)) * corr
+        end if
+      end do
+    end do
+  end subroutine accum_excised_pair_diff_single
+
+  pure subroutine accum_excised_pair_diff_batch(quad, ic, jc, n_pairs, pair_vals, k_act, k_list, &
+                                                w_act, slot_of_pt, j_mat)
+    type(quadrature_t), intent(in)    :: quad
+    integer(i32),       intent(in)    :: ic, jc, n_pairs, k_act, k_list(k_act)
+    real(dp),           intent(in)    :: pair_vals(quad%nq, n_pairs), w_act(k_act)
+    integer(i32),       intent(in)    :: slot_of_pt(:)
+    real(dp),           intent(inout) :: j_mat(:,:)
+
+    integer(i64) :: p0, p1, q0, q1, i, j, j_start
+    integer(i32) :: sa, sb, k, kk
+    real(dp) :: wi, wj, sig_i2, sig_j2, s_ij, dx, dy, dz, r, corr, acc
+
+    p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
+    q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
+
+    do i = p0, p1
+      sa = slot_of_pt(i)
+      if (sa <= 0_i32) cycle
+      wi = quad%w(i)
+      if (wi <= 0.0_dp) cycle
+      sig_i2 = (EXCISED_SIGMA_COEF * (wi**(1.0_dp / 3.0_dp)))**2
+      j_start = merge(i + 1_i64, q0, ic == jc)
+      do j = j_start, q1
+        sb = slot_of_pt(j)
+        if (sb <= 0_i32) cycle
+        wj = quad%w(j)
+        if (wj <= 0.0_dp) cycle
+        dx = quad%x(1, i) - quad%x(1, j)
+        dy = quad%x(2, i) - quad%x(2, j)
+        dz = quad%x(3, i) - quad%x(3, j)
+        r  = sqrt(dx*dx + dy*dy + dz*dz)
+        if (r <= DIST_ZERO_TOL) cycle
+        sig_j2 = (EXCISED_SIGMA_COEF * (wj**(1.0_dp / 3.0_dp)))**2
+        s_ij   = sqrt(2.0_dp * (sig_i2 + sig_j2))
+        if (r < EXCISED_ERF_CUTOFF * s_ij) then
+          corr = -(wi * wj) * erfc(r / s_ij) / r
+          acc  = 0.0_dp
+          do k = 1_i32, k_act
+            kk  = k_list(k)
+            acc = acc + w_act(k) * pair_vals(i, kk) * pair_vals(j, kk)
+          end do
+          j_mat(sa, sb) = j_mat(sa, sb) + corr * acc
+          j_mat(sb, sa) = j_mat(sb, sa) + corr * acc
+        end if
+      end do
+    end do
+  end subroutine accum_excised_pair_diff_batch
+
+  ! Pure continuous erf-regularized interaction for Algoim cut-cell pairs (used by cell_fmm & direct)
+  subroutine eval_excised_pair_cont_single(quad, ic, jc, f_vals, g_vals, slot_of_pt, j_mat)
+    type(quadrature_t), intent(in)    :: quad
+    integer(i32),       intent(in)    :: ic, jc
+    real(dp),           intent(in)    :: f_vals(:), g_vals(:)
+    integer(i32),       intent(in)    :: slot_of_pt(:)
+    real(dp),           intent(inout) :: j_mat(:,:)
+    call eval_discrete_pair_impl(quad, ic, jc, f_vals, g_vals, slot_of_pt, .true., j_mat)
+  end subroutine eval_excised_pair_cont_single
+
+  subroutine eval_excised_pair_cont_batch(quad, ic, jc, n_pairs, pair_vals, k_act, k_list, &
+                                          w_act, slot_of_pt, j_mat)
+    type(quadrature_t), intent(in)    :: quad
+    integer(i32),       intent(in)    :: ic, jc, n_pairs, k_act, k_list(k_act)
+    real(dp),           intent(in)    :: pair_vals(quad%nq, n_pairs), w_act(k_act)
+    integer(i32),       intent(in)    :: slot_of_pt(:)
+    real(dp),           intent(inout) :: j_mat(:,:)
+
+    integer(i64) :: p0, p1, q0, q1, i, j, j_start
+    integer(i32) :: sa, sb, k, kk
+    real(dp) :: wi, wj, sig_i2, sig_j2, s_ij, dx, dy, dz, r, kern_v, acc
+    logical :: reg_close
+
+    p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
+    q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
+    reg_close = (quad%cells(ic)%cell_kind == CELL_KIND_CUBE_EXCISED .or. &
+                 quad%cells(jc)%cell_kind == CELL_KIND_CUBE_EXCISED)
+
+    do i = p0, p1
+      sa = slot_of_pt(i)
+      if (sa <= 0_i32) cycle
+      wi = quad%w(i)
+      if (wi <= 0.0_dp) cycle
+      if (ic == jc) then
+        acc = 0.0_dp
+        do k = 1_i32, k_act
+          kk  = k_list(k)
+          acc = acc + w_act(k) * pair_vals(i, kk) * pair_vals(i, kk)
+        end do
+        j_mat(sa, sa) = j_mat(sa, sa) + UNIT_CUBE_COULOMB_CONST * (wi**(5.0_dp / 3.0_dp)) * acc
+      end if
+      sig_i2 = (EXCISED_SIGMA_COEF * (wi**(1.0_dp / 3.0_dp)))**2
+      j_start = merge(i + 1_i64, q0, ic == jc)
+      do j = j_start, q1
+        sb = slot_of_pt(j)
+        if (sb <= 0_i32) cycle
+        wj = quad%w(j)
+        if (wj <= 0.0_dp) cycle
+        dx = quad%x(1, i) - quad%x(1, j)
+        dy = quad%x(2, i) - quad%x(2, j)
+        dz = quad%x(3, i) - quad%x(3, j)
+        r  = sqrt(dx*dx + dy*dy + dz*dz)
+        if (r <= DIST_ZERO_TOL) cycle
+        if (reg_close) then
+          sig_j2 = (EXCISED_SIGMA_COEF * (wj**(1.0_dp / 3.0_dp)))**2
+          s_ij   = sqrt(2.0_dp * (sig_i2 + sig_j2))
+          if (r < EXCISED_ERF_CUTOFF * s_ij) then
+            kern_v = (wi * wj) * erf(r / s_ij) / r
+          else
+            kern_v = (wi * wj) / r
+          end if
+        else
+          kern_v = (wi * wj) / r
+        end if
+        acc = 0.0_dp
+        do k = 1_i32, k_act
+          kk  = k_list(k)
+          acc = acc + w_act(k) * pair_vals(i, kk) * pair_vals(j, kk)
+        end do
+        j_mat(sa, sb) = j_mat(sa, sb) + kern_v * acc
+        j_mat(sb, sa) = j_mat(sb, sa) + kern_v * acc
+      end do
+    end do
+  end subroutine eval_excised_pair_cont_batch
+
   subroutine eval_discrete_pair_impl(quad, ic, jc, f_vals, g_vals, slot_of_pt, add_self_diag, j_mat)
     type(quadrature_t), intent(in) :: quad
     integer(i32),       intent(in) :: ic, jc
@@ -1089,10 +1321,13 @@ contains
 
     integer(i64) :: p0, p1, q0, q1, i, j, j_start
     integer(i32) :: sa, sb
-    real(dp) :: dx, dy, dz, r, wi, wj
+    real(dp) :: dx, dy, dz, r, wi, wj, sig_i2, sig_j2, s_ij, inv_r
+    logical :: reg_close
 
     p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
     q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
+    reg_close = add_self_diag .and. (quad%cells(ic)%cell_kind == CELL_KIND_CUBE_EXCISED .or. &
+                                     quad%cells(jc)%cell_kind == CELL_KIND_CUBE_EXCISED)
 
     do i = p0, p1
       sa = slot_of_pt(i)
@@ -1102,6 +1337,7 @@ contains
         j_mat(sa, sa) = j_mat(sa, sa) + &
           UNIT_CUBE_COULOMB_CONST * (wi**(5.0_dp / 3.0_dp)) * f_vals(i) * g_vals(i)
       end if
+      sig_i2 = (EXCISED_SIGMA_COEF * (max(0.0_dp, wi)**(1.0_dp / 3.0_dp)))**2
       j_start = merge(i + 1_i64, q0, ic == jc)
       do j = j_start, q1
         sb = slot_of_pt(j)
@@ -1112,8 +1348,19 @@ contains
         r  = sqrt(dx*dx + dy*dy + dz*dz)
         if (r <= DIST_ZERO_TOL) cycle
         wj = quad%w(j)
-        j_mat(sa, sb) = j_mat(sa, sb) + (wi * f_vals(i)) * (wj * g_vals(j)) / r
-        j_mat(sb, sa) = j_mat(sb, sa) + (wj * f_vals(j)) * (wi * g_vals(i)) / r
+        if (reg_close .and. wi > 0.0_dp .and. wj > 0.0_dp) then
+          sig_j2 = (EXCISED_SIGMA_COEF * (wj**(1.0_dp / 3.0_dp)))**2
+          s_ij   = sqrt(2.0_dp * (sig_i2 + sig_j2))
+          if (r < EXCISED_ERF_CUTOFF * s_ij) then
+            inv_r = erf(r / s_ij) / r
+          else
+            inv_r = 1.0_dp / r
+          end if
+        else
+          inv_r = 1.0_dp / r
+        end if
+        j_mat(sa, sb) = j_mat(sa, sb) + (wi * f_vals(i)) * (wj * g_vals(j)) * inv_r
+        j_mat(sb, sa) = j_mat(sb, sa) + (wj * f_vals(j)) * (wi * g_vals(i)) * inv_r
       end do
     end do
   end subroutine eval_discrete_pair_impl
@@ -1127,7 +1374,7 @@ contains
     real(dp),                 intent(inout) :: j_mat(:,:)
 
     integer(i64) :: p0, p1, q0, q1, b0, b1, e0, e1
-    integer(i32) :: sa, sb, dx, dy, dz, oid, neg_o, kind_id, n, ib, ie, n_ext
+    integer(i32) :: sa, sb, dx, dy, dz, oid, neg_o, kind_id, n, ib, ie, n_ext, bt, n_b
     real(dp) :: val, val2, h, h5, b_ctr(3), b_rad
     real(dp), allocatable :: fb_eff(:), gb_eff(:), fa_c(:), gb_c(:), fb_c(:), ga_c(:)
     logical :: both_int, has_pou
@@ -1136,42 +1383,49 @@ contains
     q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
     has_pou = allocated(quad%pou_w)
 
-    ! Beta-sphere self and beta-sphere <-> any other cell via exact l<=5 Laplace expansion
-    if (kern%beta_kern%ready) then
-      if (ic == jc .and. quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .and. &
-          int(p1 - p0 + 1_i64, i32) == BETA_NPTS) then
-        sa = slot_of_pt(p0)
-        if (sa > 0_i32) then
-          allocate(fb_eff(BETA_NPTS), gb_eff(BETA_NPTS))
-          if (has_pou) then
-            fb_eff = f_vals(p0:p1) * quad%pou_w(p0:p1)
-            gb_eff = g_vals(p0:p1) * quad%pou_w(p0:p1)
-          else
-            fb_eff = f_vals(p0:p1)
-            gb_eff = g_vals(p0:p1)
+    ! Beta-sphere self and beta-sphere <-> any other cell via exact tiered Laplace expansion
+    if (ic == jc .and. quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE) then
+      n_b = int(p1 - p0 + 1_i64, i32)
+      bt  = beta_tier_from_npts(n_b)
+      if (bt >= 1_i32 .and. bt <= BETA_N_TIERS) then
+        if (kern%beta_kerns(bt)%ready) then
+          sa = slot_of_pt(p0)
+          if (sa > 0_i32) then
+            allocate(fb_eff(n_b), gb_eff(n_b))
+            if (has_pou) then
+              fb_eff = f_vals(p0:p1) * quad%pou_w(p0:p1)
+              gb_eff = g_vals(p0:p1) * quad%pou_w(p0:p1)
+            else
+              fb_eff = f_vals(p0:p1)
+              gb_eff = g_vals(p0:p1)
+            end if
+            j_mat(sa, sa) = j_mat(sa, sa) + beta_sphere_self_coulomb_cont( &
+              kern%beta_kerns(bt), 0.5_dp * quad%cells(ic)%side, fb_eff, gb_eff)
+            deallocate(fb_eff, gb_eff)
           end if
-          j_mat(sa, sa) = j_mat(sa, sa) + beta_sphere_self_coulomb_cont( &
-            kern%beta_kern, 0.5_dp * quad%cells(ic)%side, fb_eff, gb_eff)
-          deallocate(fb_eff, gb_eff)
+          return
         end if
-        return
       end if
-      if (ic /= jc .and. (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .or. &
-                          quad%cells(jc)%cell_kind == CELL_KIND_BETA_SPHERE)) then
-        if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE) then
-          ib = ic; ie = jc
-        else
-          ib = jc; ie = ic
-        end if
-        b0 = quad%cell_offsets(ib); b1 = quad%cell_offsets(ib + 1_i32) - 1_i64
-        e0 = quad%cell_offsets(ie); e1 = quad%cell_offsets(ie + 1_i32) - 1_i64
-        n_ext = int(e1 - e0 + 1_i64, i32)
-        if (int(b1 - b0 + 1_i64, i32) == BETA_NPTS .and. n_ext > 0_i32) then
+    end if
+    if (ic /= jc .and. (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE .or. &
+                        quad%cells(jc)%cell_kind == CELL_KIND_BETA_SPHERE)) then
+      if (quad%cells(ic)%cell_kind == CELL_KIND_BETA_SPHERE) then
+        ib = ic; ie = jc
+      else
+        ib = jc; ie = ic
+      end if
+      b0 = quad%cell_offsets(ib); b1 = quad%cell_offsets(ib + 1_i32) - 1_i64
+      e0 = quad%cell_offsets(ie); e1 = quad%cell_offsets(ie + 1_i32) - 1_i64
+      n_b   = int(b1 - b0 + 1_i64, i32)
+      bt    = beta_tier_from_npts(n_b)
+      n_ext = int(e1 - e0 + 1_i64, i32)
+      if (bt >= 1_i32 .and. bt <= BETA_N_TIERS .and. n_ext > 0_i32) then
+        if (kern%beta_kerns(bt)%ready) then
           sa = slot_of_pt(b0)
           if (sa > 0_i32) then
             b_ctr = 0.5_dp * (quad%cells(ib)%xmin + quad%cells(ib)%xmax)
             b_rad = 0.5_dp * quad%cells(ib)%side
-            allocate(fb_eff(BETA_NPTS), gb_eff(BETA_NPTS))
+            allocate(fb_eff(n_b), gb_eff(n_b))
             if (has_pou) then
               fb_eff = f_vals(b0:b1) * quad%pou_w(b0:b1)
               gb_eff = g_vals(b0:b1) * quad%pou_w(b0:b1)
@@ -1179,7 +1433,7 @@ contains
               fb_eff = f_vals(b0:b1)
               gb_eff = g_vals(b0:b1)
             end if
-            call beta_sphere_ext_coulomb_mat(kern%beta_kern, b_ctr, b_rad, &
+            call beta_sphere_ext_coulomb_mat(kern%beta_kerns(bt), b_ctr, b_rad, &
                                              fb_eff, gb_eff, &
                                              n_ext, quad%x(:, e0:e1), quad%w(e0:e1), &
                                              f_vals(e0:e1), g_vals(e0:e1), &

@@ -12,6 +12,8 @@ module librsbint_exchange_hf
   use librsbint_nearfield,        only: nearfield_kernel_t, nearfield_kernel_init, &
                                         nearfield_graph_t, nearfield_graph_build
   use librsbint_coulomb_direct,   only: compute_direct_coulomb_matrix
+  use librsbint_cell_fmm,         only: cell_fmm_tree_t, cell_fmm_tree_build, cell_fmm_tree_destroy, &
+                                        compute_cell_fmm_pair_batch_coulomb
   use librsbint_fmm_adapter,      only: compute_fmm_pair_sparse_coulomb, &
                                         compute_fmm_pair_batch_coulomb, &
                                         SMALL_SUPPORT_DIRECT_CUTOFF
@@ -26,8 +28,9 @@ module librsbint_exchange_hf
   implicit none
   private
 
-  integer(i32), parameter, public :: COULOMB_BACKEND_DIRECT = 0_i32
-  integer(i32), parameter, public :: COULOMB_BACKEND_FMM    = 1_i32
+  integer(i32), parameter, public :: COULOMB_BACKEND_DIRECT     = 0_i32
+  integer(i32), parameter, public :: COULOMB_BACKEND_FMM        = 1_i32
+  integer(i32), parameter, public :: COULOMB_BACKEND_OCTREE_FMM = 2_i32
   real(dp),     parameter         :: EXTENDED_SUPPORT_FRAC  = 0.35_dp
   real(dp),     parameter         :: PAIR_ZERO_CUTOFF       = 1.0e-18_dp
 
@@ -38,7 +41,7 @@ contains
   ! Core exchange engine operating on an explicit spin-orbital set mo_vals(nq, n_occ).
   subroutine compute_hf_exchange_from_orbitals(quad, n_occ, mo_vals, occ_vals, spin_fac, &
                                                basin_ids, nb, x_matrix, err, &
-                                               backend, eps_fmm, kern_in, graph_in, &
+                                               backend, eps_fmm, kern_in, graph_in, tree_in, &
                                                eps_screen, max_batch_nd, max_mem_mb, &
                                                slot_of_pt_in, mpi_ctx, perf, screen_report, &
                                                isdf_mode, isdf_rank_factor, src_basin_mask)
@@ -53,6 +56,7 @@ contains
     integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
+    type(cell_fmm_tree_t),    target, intent(in), optional :: tree_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(perf_counters_t),    intent(inout), optional :: perf
@@ -63,6 +67,8 @@ contains
     type(nearfield_kernel_t), pointer :: kern_ptr
     type(nearfield_graph_t),  target  :: local_graph
     type(nearfield_graph_t),  pointer :: graph_ptr
+    type(cell_fmm_tree_t),    target  :: local_tree
+    type(cell_fmm_tree_t),    pointer :: tree_ptr
     integer(i32) :: bk, b_cap, imode, nc, n_pairs, n_active, ip, i, j, k, ic, rank, nprocs, istat
     real(dp)     :: rfac
     logical      :: use_isdf
@@ -73,11 +79,12 @@ contains
     real(dp),     allocatable :: pair_w(:), act_w(:), e_bounds(:), cell_mo_max(:,:), cell_w_max(:)
     real(dp),     allocatable :: p_buf(:), p_batch(:,:), w_batch(:), b_scale(:), j_pair(:,:), x_local(:,:)
     real(dp),     allocatable :: ncells_dp(:)
-    logical,      allocatable :: keep_mask(:), cell_act(:)
+    logical,      allocatable :: keep_mask(:), cell_act(:), batch_mask(:,:)
     real(dp) :: eps, escreen, mult_ij, w_scale, c_tol, b_rel_tol, mv, pmax_c, frac_act
     type(screening_report_t) :: srep
     type(error_t) :: sync_err
 
+    nullify(kern_ptr, graph_ptr, tree_ptr)
     if (nb <= 0_i32 .or. n_occ <= 0_i32 .or. quad%nq <= 0_i64) then
       if (present(screen_report)) screen_report = srep
       call err%clear(); return
@@ -95,7 +102,8 @@ contains
     if (use_isdf) then
       call compute_hf_exchange_isdf(quad, n_occ, mo_vals, occ_vals, spin_fac, rfac, &
                                     basin_ids, nb, x_matrix, err, backend=bk, eps_fmm=eps, &
-                                    kern_in=kern_in, graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
+                                    kern_in=kern_in, graph_in=graph_in, tree_in=tree_in, &
+                                    slot_of_pt_in=slot_of_pt_in, &
                                     src_basin_mask=src_basin_mask, max_batch_nd=b_cap, &
                                     max_mem_mb=mem_mb, mpi_ctx=mpi_ctx, perf=perf)
       n_pairs = (n_occ * (n_occ + 1_i32)) / 2_i32
@@ -111,7 +119,8 @@ contains
       return
     end if
 
-    if (bk /= COULOMB_BACKEND_DIRECT .and. bk /= COULOMB_BACKEND_FMM) then
+    if (bk /= COULOMB_BACKEND_DIRECT .and. bk /= COULOMB_BACKEND_FMM .and. &
+        bk /= COULOMB_BACKEND_OCTREE_FMM) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid Coulomb backend in compute_hf_exchange_from_orbitals")
       return
     end if
@@ -130,12 +139,22 @@ contains
       if (.not. err%is_ok()) return
       kern_ptr => local_kern
     end if
-    if (present(graph_in)) then
-      graph_ptr => graph_in
-    else
-      call nearfield_graph_build(quad, local_graph, err)
-      if (.not. err%is_ok()) return
-      graph_ptr => local_graph
+    if (bk == COULOMB_BACKEND_OCTREE_FMM) then
+      if (present(tree_in)) then
+        tree_ptr => tree_in
+      else
+        call cell_fmm_tree_build(quad, eps, local_tree, err)
+        if (.not. err%is_ok()) return
+        tree_ptr => local_tree
+      end if
+    else if (bk == COULOMB_BACKEND_FMM) then
+      if (present(graph_in)) then
+        graph_ptr => graph_in
+      else
+        call nearfield_graph_build(quad, local_graph, err)
+        if (.not. err%is_ok()) return
+        graph_ptr => local_graph
+      end if
     end if
 
     nc = quad%ncells
@@ -270,6 +289,12 @@ contains
       i = act_i(k); j = act_j(k)
       if (act_ncells(k) <= 0_i32) cycle
 
+      if (bk == COULOMB_BACKEND_OCTREE_FMM) then
+        n_ext = n_ext + 1_i32
+        ext_list(n_ext) = k
+        cycle
+      end if
+
       frac_act = real(act_ncells(k), dp) / real(max(1_i32, nc), dp)
       if (bk == COULOMB_BACKEND_FMM .and. frac_act >= EXTENDED_SUPPORT_FRAC .and. &
           int(act_ncells(k), i64) * npts_cell_est > SMALL_SUPPORT_DIRECT_CUTOFF) then
@@ -318,11 +343,15 @@ contains
       end if
     end do
 
-    ! Regime 2: Wide multi-pair FMM3D batching + DGEMM fused near-field
+    ! Regime 2: Wide multi-pair batching (native Cell-Level Octree FMM or FMM3D)
     if (err%is_ok() .and. n_ext > 0_i32) then
-      b_ext   = max(1_i32, min(n_ext, max(4_i32, b_cap / max(1_i32, nb) + 1_i32)))
-      ext_cap = min(n_ext, max(b_ext, min(16_i32, b_cap)))
-      allocate(p_batch(quad%nq, ext_cap), w_batch(ext_cap), &
+      if (bk == COULOMB_BACKEND_OCTREE_FMM) then
+        ext_cap = min(n_ext, max(16_i32, min(48_i32, b_cap)))
+      else
+        b_ext   = max(1_i32, min(n_ext, max(4_i32, b_cap / max(1_i32, nb) + 1_i32)))
+        ext_cap = min(n_ext, max(b_ext, min(16_i32, b_cap)))
+      end if
+      allocate(p_batch(quad%nq, ext_cap), w_batch(ext_cap), batch_mask(nc, ext_cap), &
                b_i(ext_cap), b_j(ext_cap), b_scale(ext_cap), stat=istat)
       if (istat /= 0) then
         call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate extended pair batch buffer")
@@ -338,27 +367,52 @@ contains
             b_scale(kk) = sqrt(max(0.0_dp, occ_vals(b_i(kk)) * occ_vals(b_j(kk))))
             w_batch(kk) = act_w(k)
           end do
-          ! Single OpenMP fork-join across all n_cur pairs in batch
-          !$omp parallel do default(none) shared(quad, n_cur, p_batch, mo_vals, b_i, b_j, b_scale) &
-          !$omp private(q, kk) schedule(static)
-          do q = 1_i64, quad%nq
+          !$omp parallel do default(none) &
+          !$omp shared(nc, quad, n_cur, p_batch, batch_mask, mo_vals, cell_mo_max, cell_w_max, b_i, b_j, b_scale, c_tol) &
+          !$omp private(ic, p0, p1, q, kk, pmax_c) schedule(static)
+          do ic = 1_i32, nc
+            p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
             do kk = 1_i32, n_cur
-              p_batch(q, kk) = b_scale(kk) * mo_vals(q, b_i(kk)) * mo_vals(q, b_j(kk))
+              if (b_scale(kk) * cell_w_max(ic) * cell_mo_max(ic, b_i(kk)) * cell_mo_max(ic, b_j(kk)) > c_tol) then
+                pmax_c = 0.0_dp
+                do q = p0, p1
+                  p_batch(q, kk) = b_scale(kk) * mo_vals(q, b_i(kk)) * mo_vals(q, b_j(kk))
+                  pmax_c         = max(pmax_c, abs(quad%w(q) * p_batch(q, kk)))
+                end do
+                batch_mask(ic, kk) = (pmax_c > c_tol)
+              else
+                p_batch(p0:p1, kk) = 0.0_dp
+                batch_mask(ic, kk) = .false.
+              end if
             end do
           end do
           !$omp end parallel do
 
-          call compute_fmm_pair_batch_coulomb(quad, n_cur, p_batch(:, 1:n_cur), &
-                                              w_batch(1:n_cur), basin_ids, nb, x_local, err, &
-                                              eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
-                                              max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
-                                              slot_of_pt_in=slot_of_pt, basin_rel_tol=b_rel_tol, &
-                                              src_basin_mask=src_basin_mask)
+          if (bk == COULOMB_BACKEND_OCTREE_FMM) then
+            call compute_cell_fmm_pair_batch_coulomb(quad, n_cur, p_batch(:, 1:n_cur), &
+                                                     w_batch(1:n_cur), basin_ids, nb, x_local, err, &
+                                                     eps_fmm=eps, kern_in=kern_ptr, tree_in=tree_ptr, &
+                                                     cell_mask_in=batch_mask(:, 1:n_cur), &
+                                                     max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                                     slot_of_pt_in=slot_of_pt, &
+                                                     src_basin_mask=src_basin_mask)
+          else
+            call compute_fmm_pair_batch_coulomb(quad, n_cur, p_batch(:, 1:n_cur), &
+                                                w_batch(1:n_cur), basin_ids, nb, x_local, err, &
+                                                eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                                                max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                                slot_of_pt_in=slot_of_pt, basin_rel_tol=b_rel_tol, &
+                                                src_basin_mask=src_basin_mask)
+          end if
           if (.not. err%is_ok()) exit
           e0 = e1 + 1_i32
         end do
-        deallocate(p_batch, w_batch, b_i, b_j, b_scale)
+        deallocate(p_batch, w_batch, batch_mask, b_i, b_j, b_scale)
       end if
+    end if
+
+    if (bk == COULOMB_BACKEND_OCTREE_FMM .and. .not. present(tree_in)) then
+      call cell_fmm_tree_destroy(local_tree)
     end if
 
     if (present(mpi_ctx)) then
@@ -381,7 +435,7 @@ contains
 
   ! Compute exact HF/KS determinant exchange raw ordered matrix X_AB.
   subroutine compute_hf_exchange_matrix(quad, basis, state, basin_ids, nb, x_matrix, err, &
-                                        backend, eps_fmm, kern_in, graph_in, allow_fractional, &
+                                        backend, eps_fmm, kern_in, graph_in, tree_in, allow_fractional, &
                                         pair_batch_size, perf, eps_screen, screen_report, &
                                         localize_mos, max_mem_mb, slot_of_pt_in, mpi_ctx, &
                                         loc_idx_out, deloc_mat_out, isdf_mode, isdf_rank_factor, &
@@ -398,6 +452,7 @@ contains
     integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
+    type(cell_fmm_tree_t),    target, intent(in), optional :: tree_in
     logical,                  intent(in),    optional :: allow_fractional, localize_mos
     type(perf_counters_t),    intent(inout), optional :: perf
     type(screening_report_t), intent(out),   optional :: screen_report
@@ -410,6 +465,8 @@ contains
     type(nearfield_kernel_t), pointer :: kern_ptr
     type(nearfield_graph_t),  target  :: local_graph
     type(nearfield_graph_t),  pointer :: graph_ptr
+    type(cell_fmm_tree_t),    target  :: local_tree
+    type(cell_fmm_tree_t),    pointer :: tree_ptr
     integer(i32) :: bk, b_cap, n_spins, spin, n_occ
     integer(i64) :: mem_mb
     real(dp), allocatable :: c_occ(:,:), c_loc(:,:), mo_vals(:,:), occ_vals(:)
@@ -417,6 +474,7 @@ contains
     logical :: do_loc, can_loc, use_sym
     type(screening_report_t) :: srep_spin, srep_tot
 
+    nullify(kern_ptr, graph_ptr, tree_ptr)
     x_matrix = 0.0_dp
     if (present(loc_idx_out))   loc_idx_out   = 0.0_dp
     if (present(deloc_mat_out)) deloc_mat_out = 0.0_dp
@@ -433,7 +491,8 @@ contains
     mem_mb  = 4096_i64;               if (present(max_mem_mb))      mem_mb  = max(64_i64, max_mem_mb)
     do_loc  = .false.;                if (present(localize_mos))    do_loc  = localize_mos
 
-    if (bk /= COULOMB_BACKEND_DIRECT .and. bk /= COULOMB_BACKEND_FMM) then
+    if (bk /= COULOMB_BACKEND_DIRECT .and. bk /= COULOMB_BACKEND_FMM .and. &
+        bk /= COULOMB_BACKEND_OCTREE_FMM) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid Coulomb backend in compute_hf_exchange_matrix")
       return
     end if
@@ -446,12 +505,27 @@ contains
       if (.not. err%is_ok()) return
       kern_ptr => local_kern
     end if
-    if (present(graph_in)) then
-      graph_ptr => graph_in
-    else
-      call nearfield_graph_build(quad, local_graph, err)
-      if (.not. err%is_ok()) return
+    if (bk == COULOMB_BACKEND_OCTREE_FMM) then
+      if (present(tree_in)) then
+        tree_ptr => tree_in
+      else
+        call cell_fmm_tree_build(quad, eps, local_tree, err)
+        if (.not. err%is_ok()) return
+        tree_ptr => local_tree
+      end if
       graph_ptr => local_graph
+    else if (bk == COULOMB_BACKEND_FMM) then
+      if (present(graph_in)) then
+        graph_ptr => graph_in
+      else
+        call nearfield_graph_build(quad, local_graph, err)
+        if (.not. err%is_ok()) return
+        graph_ptr => local_graph
+      end if
+      tree_ptr => local_tree
+    else
+      graph_ptr => local_graph
+      tree_ptr  => local_tree
     end if
 
     n_spins  = merge(1_i32, 2_i32, state%is_restricted)
@@ -495,7 +569,7 @@ contains
         call compute_hf_exchange_from_orbitals(quad, n_occ, mo_vals, occ_vals, spin_fac, &
                                                basin_ids, nb, x_matrix, err, &
                                                backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
-                                               graph_in=graph_ptr, &
+                                               graph_in=graph_ptr, tree_in=tree_ptr, &
                                                eps_screen=escreen / real(n_spins, dp), &
                                                max_batch_nd=b_cap, max_mem_mb=mem_mb, &
                                                slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
@@ -506,7 +580,7 @@ contains
         call compute_hf_exchange_from_orbitals(quad, n_occ, mo_vals, occ_vals, spin_fac, &
                                                basin_ids, nb, x_matrix, err, &
                                                backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
-                                               graph_in=graph_ptr, &
+                                               graph_in=graph_ptr, tree_in=tree_ptr, &
                                                eps_screen=escreen / real(n_spins, dp), &
                                                max_batch_nd=b_cap, max_mem_mb=mem_mb, &
                                                slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
@@ -514,7 +588,10 @@ contains
                                                isdf_mode=isdf_mode, isdf_rank_factor=isdf_rank_factor)
       end if
       deallocate(mo_vals, occ_vals)
-      if (.not. err%is_ok()) return
+      if (.not. err%is_ok()) then
+        if (bk == COULOMB_BACKEND_OCTREE_FMM .and. .not. present(tree_in)) call cell_fmm_tree_destroy(local_tree)
+        return
+      end if
 
       srep_tot%n_total       = srep_tot%n_total       + srep_spin%n_total
       srep_tot%n_kept        = srep_tot%n_kept        + srep_spin%n_kept
@@ -532,6 +609,9 @@ contains
       x_matrix = 0.5_dp * (x_matrix + transpose(x_matrix))
     end if
 
+    if (bk == COULOMB_BACKEND_OCTREE_FMM .and. .not. present(tree_in)) then
+      call cell_fmm_tree_destroy(local_tree)
+    end if
     t1 = wall_time_sec()
     if (present(perf)) perf%t_exchange = perf%t_exchange + (t1 - t0)
     if (present(screen_report)) screen_report = srep_tot

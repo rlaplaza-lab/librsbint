@@ -37,6 +37,7 @@ librsbint_add_fortran_test(test_analytic_derivs test_analytic_derivs.f90)
 librsbint_add_fortran_test(test_cp_complete test_cp_complete.f90)
 librsbint_add_fortran_test(test_cutcell_algoim test_cutcell_algoim.f90)
 librsbint_add_fortran_test(test_fast_electrostatics test_fast_electrostatics.f90)
+librsbint_add_fortran_test(test_cell_fmm test_cell_fmm.f90)
 librsbint_add_fortran_test(test_symmetry test_symmetry.f90)
 
 if(HAVE_MPI AND MPIEXEC_EXECUTABLE)

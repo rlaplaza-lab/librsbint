@@ -12,9 +12,12 @@ module librsbint_two_electron
                                         nearfield_graph_t, nearfield_graph_build
   use librsbint_analytic_potential, only: eval_analytic_esp_batch
   use librsbint_coulomb_direct,   only: compute_direct_coulomb_matrix
+  use librsbint_cell_fmm,         only: cell_fmm_tree_t, cell_fmm_tree_build, cell_fmm_tree_destroy, &
+                                        compute_cell_fmm_coulomb_matrix
   use librsbint_fmm_adapter,      only: compute_fmm_coulomb_matrix
   use librsbint_exchange_hf,      only: compute_hf_exchange_matrix, &
-                                        COULOMB_BACKEND_DIRECT, COULOMB_BACKEND_FMM
+                                        COULOMB_BACKEND_DIRECT, COULOMB_BACKEND_FMM, &
+                                        COULOMB_BACKEND_OCTREE_FMM
   use librsbint_screening,        only: screening_report_t
   use librsbint_mpi_context,      only: mpi_context_t
   use librsbint_timers,           only: perf_counters_t, wall_time_sec
@@ -33,7 +36,7 @@ contains
                                      backend, eps_fmm, perf, localize_mos, eps_screen, &
                                      max_mem_mb, fmm_batch_cap, slot_of_pt_in, mpi_ctx, &
                                      screen_report, use_multipoles, use_analytic_rowsum, &
-                                     isdf_mode, isdf_rank_factor, sym_in)
+                                     isdf_mode, isdf_rank_factor, sym_in, rho_tot_in)
     type(quadrature_t),       intent(in)    :: quad
     type(gaussian_basis_t),   intent(in)    :: basis
     type(electronic_state_t), intent(in)    :: state
@@ -51,9 +54,11 @@ contains
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(screening_report_t), intent(out),   optional :: screen_report
     type(basin_symmetry_t),   intent(in),    optional :: sym_in
+    real(dp),                 intent(in),    optional :: rho_tot_in(:)
 
     type(nearfield_kernel_t), target :: kern
     type(nearfield_graph_t),  target :: graph
+    type(cell_fmm_tree_t),    target :: fmm_tree
     real(dp),     allocatable :: rho_tot(:), ra(:), rb(:), row_tot(:), x_sub(:,:), v_sub(:)
     integer(i32), allocatable :: slot_loc(:)
     integer(i64), allocatable :: rep_idx(:)
@@ -61,7 +66,7 @@ contains
     integer(i64) :: q, q0, q1, mem_mb, n_sub, idx_r
     integer(i32) :: bk, b_cap, ic, npts_c, sa, a, b
     real(dp) :: eps, escreen, t0, t1, off_sum
-    logical :: do_loc, do_rowsum, use_sym
+    logical :: do_loc, do_rowsum, use_sym, has_rho_cache
 
     j_matrix  = 0.0_dp
     x_matrix  = 0.0_dp
@@ -82,26 +87,37 @@ contains
 
     call nearfield_kernel_init(quad%rule_order, kern, err)
     if (.not. err%is_ok()) return
-    call nearfield_graph_build(quad, graph, err)
-    if (.not. err%is_ok()) return
+    if (bk == COULOMB_BACKEND_OCTREE_FMM) then
+      call cell_fmm_tree_build(quad, eps, fmm_tree, err)
+      if (.not. err%is_ok()) return
+    else if (bk == COULOMB_BACKEND_FMM) then
+      call nearfield_graph_build(quad, graph, err)
+      if (.not. err%is_ok()) return
+    end if
 
-    ! 1. Evaluate total density on quadrature grid in OpenMP parallel over cells
+    ! 1. Reuse cached total density from 1e pass when provided, else evaluate in OpenMP parallel
     allocate(rho_tot(quad%nq))
-    !$omp parallel default(none) shared(quad, basis, state, rho_tot) &
-    !$omp private(ic, q0, q1, npts_c, ra, rb)
-    !$omp do schedule(dynamic, 4)
-    do ic = 1_i32, quad%ncells
-      q0 = quad%cell_offsets(ic)
-      q1 = quad%cell_offsets(ic + 1_i32) - 1_i64
-      npts_c = int(q1 - q0 + 1_i64, i32)
-      if (npts_c <= 0_i32) cycle
-      allocate(ra(npts_c), rb(npts_c))
-      call eval_density_batch(basis, state, quad%x(:, q0:q1), ra, rb)
-      rho_tot(q0:q1) = ra + rb
-      deallocate(ra, rb)
-    end do
-    !$omp end do
-    !$omp end parallel
+    has_rho_cache = .false.
+    if (present(rho_tot_in)) has_rho_cache = (size(rho_tot_in, kind=i64) >= quad%nq)
+    if (has_rho_cache) then
+      rho_tot = rho_tot_in(1:quad%nq)
+    else
+      !$omp parallel default(none) shared(quad, basis, state, rho_tot) &
+      !$omp private(ic, q0, q1, npts_c, ra, rb)
+      !$omp do schedule(dynamic, 4)
+      do ic = 1_i32, quad%ncells
+        q0 = quad%cell_offsets(ic)
+        q1 = quad%cell_offsets(ic + 1_i32) - 1_i64
+        npts_c = int(q1 - q0 + 1_i64, i32)
+        if (npts_c <= 0_i32) cycle
+        allocate(ra(npts_c), rb(npts_c))
+        call eval_density_batch(basis, state, quad%x(:, q0:q1), ra, rb)
+        rho_tot(q0:q1) = ra + rb
+        deallocate(ra, rb)
+      end do
+      !$omp end do
+      !$omp end parallel
+    end if
 
     ! 2. Classical Coulomb J_AB
     use_sym = .false.
@@ -131,6 +147,20 @@ contains
                                         max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
                                         slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
                                         use_multipoles=use_multipoles)
+      end if
+    else if (bk == COULOMB_BACKEND_OCTREE_FMM) then
+      if (use_sym) then
+        call compute_cell_fmm_coulomb_matrix(quad, rho_tot, rho_tot, basin_ids, nb, j_matrix, err, &
+                                             eps_fmm=eps, kern_in=kern, tree_in=fmm_tree, &
+                                             max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                             slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
+                                             src_basin_mask=sym_in%is_rep_basin, same_fg=.true.)
+      else
+        call compute_cell_fmm_coulomb_matrix(quad, rho_tot, rho_tot, basin_ids, nb, j_matrix, err, &
+                                             eps_fmm=eps, kern_in=kern, tree_in=fmm_tree, &
+                                             max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                             slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
+                                             same_fg=.true.)
       end if
     else
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid Coulomb backend")
@@ -192,19 +222,24 @@ contains
     end if
     if (err%is_ok() .and. use_sym) call symmetry_expand_basin_matrix(sym_in, j_matrix)
     deallocate(rho_tot)
-    if (.not. err%is_ok()) return
+    if (.not. err%is_ok()) then
+      if (bk == COULOMB_BACKEND_OCTREE_FMM) call cell_fmm_tree_destroy(fmm_tree)
+      return
+    end if
     t1 = wall_time_sec()
     if (present(perf)) perf%t_coulomb = perf%t_coulomb + (t1 - t0)
 
     ! 3. Exact HF/KS determinant exchange X_AB + basin localization/delocalization (single MO pass!)
     call compute_hf_exchange_matrix(quad, basis, state, basin_ids, nb, x_matrix, err, &
                                     backend=bk, eps_fmm=eps, kern_in=kern, graph_in=graph, &
-                                    pair_batch_size=b_cap, perf=perf, eps_screen=escreen, &
-                                    screen_report=screen_report, localize_mos=do_loc, &
-                                    max_mem_mb=mem_mb, slot_of_pt_in=slot_of_pt_in, &
-                                    mpi_ctx=mpi_ctx, loc_idx_out=loc_idx, deloc_mat_out=deloc_mat, &
+                                    tree_in=fmm_tree, pair_batch_size=b_cap, perf=perf, &
+                                    eps_screen=escreen, screen_report=screen_report, &
+                                    localize_mos=do_loc, max_mem_mb=mem_mb, &
+                                    slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, &
+                                    loc_idx_out=loc_idx, deloc_mat_out=deloc_mat, &
                                     isdf_mode=isdf_mode, isdf_rank_factor=isdf_rank_factor, &
                                     sym_in=sym_in)
+    if (bk == COULOMB_BACKEND_OCTREE_FMM) call cell_fmm_tree_destroy(fmm_tree)
   end subroutine compute_hf_two_electron
 
 end module librsbint_two_electron

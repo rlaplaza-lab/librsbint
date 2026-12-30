@@ -17,7 +17,7 @@ from .results import Results
 if TYPE_CHECKING:
     from .symmetry import BasinSymmetry
 
-BACKEND_MAP = {"direct": 0, "fmm": 1}
+BACKEND_MAP = {"direct": 0, "fmm": 1, "octree_fmm": 2}
 NUCLEAR_POLICY_MAP = {"separate": 0, "by_basin": 1, "auto": 1}
 RDM_ORDER_MAP = {"chemist": 1, "physicist": 2}
 ISDF_MODE_MAP = {"off": 0, "auto": 1, "on": 2}
@@ -138,7 +138,7 @@ def hf_exchange(
     state: ElectronicState,
     *,
     backend: str = "auto",
-    eps_fmm: float = 1e-7,
+    eps_fmm: float = 5e-6,
     localize_mos: bool = True,
     eps_screen: float = 1e-6,
     max_memory_mb: int = 4096,
@@ -230,7 +230,7 @@ def run_iqa(
     eig_tol: float = 1e-12,
     tol_invariant: float = 1e-6,
     backend: str = "auto",
-    eps_fmm: float = 1e-7,
+    eps_fmm: float = 5e-6,
     localize_mos: bool = True,
     eps_screen: float = 1e-6,
     max_memory_mb: int = 4096,

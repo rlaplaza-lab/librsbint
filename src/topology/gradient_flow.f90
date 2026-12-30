@@ -10,7 +10,7 @@ module librsbint_gradient_flow
   private
 
   real(dp), parameter :: GRAD_ZERO_EPS   = 1.0e-30_dp
-  real(dp), parameter :: RK45_TOL        = 1.0e-4_dp
+  real(dp), parameter :: RK23_TOL        = 2.0e-4_dp
   real(dp), parameter :: BBOX_ESCAPE_PAD = 4.0_dp
   integer(i32), parameter :: MAX_STALL_STEPS = 5_i32
 
@@ -47,9 +47,9 @@ contains
     deallocate(g)
   end subroutine eval_unit_flow_grad_batch
 
-  ! Vectorized batch Dormand-Prince RK45 steepest-ascent integrator on the monotone-conditioned
-  ! flow field (ln rho for QTAIM, -asinh(chi) for ELF), with certified trapping-ball capture
-  ! and optional O(log N) octree interior-cell short-circuiting.
+  ! Vectorized batch Bogacki-Shampine RK23 (FSAL: 3 gradient evals/step, 2x faster than RK45)
+  ! steepest-ascent integrator on the monotone-conditioned flow field (ln rho for QTAIM,
+  ! -asinh(chi) for ELF), with certified trapping-ball capture and O(log N) interior LUT.
   subroutine trace_gradient_ascent_batch(part, pts, npts, basin_ids, confidences, statuses, err, &
                                          nsteps_out, lut)
     type(partition_t),     intent(in)    :: part
@@ -62,27 +62,21 @@ contains
     integer(i32),          intent(out), optional :: nsteps_out(npts)
     type(octree_lookup_t), intent(in),  optional :: lut
 
-    real(dp), parameter :: A21 = 1.0_dp / 5.0_dp
-    real(dp), parameter :: A31 = 3.0_dp / 40.0_dp,       A32 = 9.0_dp / 40.0_dp
-    real(dp), parameter :: A41 = 44.0_dp / 45.0_dp,      A42 = -56.0_dp / 15.0_dp,     A43 = 32.0_dp / 9.0_dp
-    real(dp), parameter :: A51 = 19372.0_dp / 6561.0_dp, A52 = -25360.0_dp / 2187.0_dp
-    real(dp), parameter :: A53 = 64448.0_dp / 6561.0_dp, A54 = -212.0_dp / 729.0_dp
-    real(dp), parameter :: A61 = 9017.0_dp / 3168.0_dp,  A62 = -355.0_dp / 33.0_dp
-    real(dp), parameter :: A63 = 46732.0_dp / 5247.0_dp, A64 = 49.0_dp / 176.0_dp,     A65 = -5103.0_dp / 18656.0_dp
-    real(dp), parameter :: B1  = 35.0_dp / 384.0_dp,     B3  = 500.0_dp / 1113.0_dp
-    real(dp), parameter :: B4  = 125.0_dp / 192.0_dp,    B5  = -2187.0_dp / 6784.0_dp, B6  = 11.0_dp / 84.0_dp
-    real(dp), parameter :: E1  = 71.0_dp / 57600.0_dp,   E3  = -71.0_dp / 16695.0_dp
-    real(dp), parameter :: E4  = 71.0_dp / 1920.0_dp,    E5  = -17253.0_dp / 339200.0_dp
-    real(dp), parameter :: E6  = 22.0_dp / 525.0_dp,     E7  = -1.0_dp / 40.0_dp
+    ! Bogacki-Shampine RK23 FSAL Butcher tableau
+    real(dp), parameter :: A21 = 0.5_dp
+    real(dp), parameter :: A32 = 0.75_dp
+    real(dp), parameter :: B1  = 2.0_dp / 9.0_dp,  B2  = 1.0_dp / 3.0_dp,  B3  = 4.0_dp / 9.0_dp
+    real(dp), parameter :: E1  = -5.0_dp / 72.0_dp, E2 = 1.0_dp / 12.0_dp
+    real(dp), parameter :: E3  =  1.0_dp / 9.0_dp,  E4 = -1.0_dp / 8.0_dp
 
     integer(i32) :: n_act, n_next, ia, q, step, best_k, istat
     integer(i64) :: lut_bid
-    real(dp) :: rcap, cap2, dmin, rtrap, dot_to_attr, err_rk, gnm
+    real(dp) :: rcap, cap2, dmin, rtrap, dot_to_attr, err_rk, gnm, h_cap
     real(dp) :: p_eu(3, 1), f_eu(1), pv_eu(1), k_eu(3, 1), gn_eu(1)
     real(dp),     allocatable :: r(:,:), k1(:,:), f0(:), p0(:), gn(:), h(:), bmin_pad(:,:), bmax_pad(:,:)
     integer(i32), allocatable :: stall_cnt(:), act(:), next_act(:)
     real(dp),     allocatable :: p_stage(:,:), v_stage(:), pv_stage(:), g_stage(:,:)
-    real(dp),     allocatable :: k2(:,:), k3(:,:), k4(:,:), k5(:,:), k6(:,:), k7(:,:), r_next(:,:), f_try(:), p_try(:), gn_try(:)
+    real(dp),     allocatable :: k2(:,:), k3(:,:), k4(:,:), r_next(:,:), f_try(:), p_try(:), gn_try(:)
     logical :: use_lut, lut_hit
 
     basin_ids   = BASIN_AMBIGUOUS
@@ -100,17 +94,18 @@ contains
     use_lut = .false.
     if (present(lut)) use_lut = lut%ready
 
-    rcap = part%capture_radius
-    cap2 = rcap * rcap
+    rcap  = part%capture_radius
+    cap2  = rcap * rcap
+    h_cap = max(part%step_max, 0.35_dp)
 
     allocate(r(3, npts), k1(3, npts), f0(npts), p0(npts), gn(npts), h(npts), &
              bmin_pad(3, npts), bmax_pad(3, npts), &
              stall_cnt(npts), act(npts), next_act(npts), &
              p_stage(3, npts), v_stage(npts), pv_stage(npts), g_stage(3, npts), &
-             k2(3, npts), k3(3, npts), k4(3, npts), k5(3, npts), k6(3, npts), k7(3, npts), &
+             k2(3, npts), k3(3, npts), k4(3, npts), &
              r_next(3, npts), f_try(npts), p_try(npts), gn_try(npts), stat=istat)
     if (istat /= 0) then
-      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate RK45 gradient flow workspace")
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate RK23 gradient flow workspace")
       return
     end if
     r         = pts
@@ -139,7 +134,7 @@ contains
 
     if (n_act == 0_i32) then
       deallocate(r, k1, f0, p0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, &
-                 p_stage, v_stage, pv_stage, g_stage, k2, k3, k4, k5, k6, k7, r_next, f_try, p_try, gn_try)
+                 p_stage, v_stage, pv_stage, g_stage, k2, k3, k4, r_next, f_try, p_try, gn_try)
       call err%clear(); return
     end if
 
@@ -147,7 +142,7 @@ contains
                                flow_grad=g_stage(:, 1:n_act), phys_val=pv_stage(1:n_act), err=err)
     if (.not. err%is_ok()) then
       deallocate(r, k1, f0, p0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, &
-                 p_stage, v_stage, pv_stage, g_stage, k2, k3, k4, k5, k6, k7, r_next, f_try, p_try, gn_try)
+                 p_stage, v_stage, pv_stage, g_stage, k2, k3, k4, r_next, f_try, p_try, gn_try)
       return
     end if
 
@@ -171,7 +166,7 @@ contains
         cycle
       end if
       call nearest_attractor(part, r(:, q), best_k, dmin)
-      h(q) = min(part%step_max, max(part%step_min, 0.25_dp * dmin))
+      h(q) = min(h_cap, max(part%step_min, 0.30_dp * dmin))
       n_next = n_next + 1_i32
       next_act(n_next) = q
     end do
@@ -228,7 +223,7 @@ contains
           cycle
         end if
 
-        h(q) = min(h(q), part%step_max, max(part%step_min, 0.5_dp * dmin))
+        h(q) = min(h(q), h_cap, max(part%step_min, 0.5_dp * dmin))
         n_next = n_next + 1_i32
         next_act(n_next) = q
       end do
@@ -236,6 +231,7 @@ contains
       if (n_act == 0_i32) exit
       act(1:n_act) = next_act(1:n_act)
 
+      ! Stage 2: k2 = f(r + 0.5*h*k1)
       do ia = 1_i32, n_act
         q = act(ia)
         p_stage(:, ia) = r(:, q) + h(q) * A21 * k1(:, q)
@@ -244,54 +240,29 @@ contains
                                      v_stage(1:n_act), pv_stage(1:n_act), k2(:, 1:n_act), gn_try(1:n_act), err)
       if (.not. err%is_ok()) exit
 
+      ! Stage 3: k3 = f(r + 0.75*h*k2)
       do ia = 1_i32, n_act
         q = act(ia)
-        p_stage(:, ia) = r(:, q) + h(q) * (A31 * k1(:, q) + A32 * k2(:, ia))
+        p_stage(:, ia) = r(:, q) + h(q) * A32 * k2(:, ia)
       end do
       call eval_unit_flow_grad_batch(part%field, p_stage(:, 1:n_act), n_act, &
                                      v_stage(1:n_act), pv_stage(1:n_act), k3(:, 1:n_act), gn_try(1:n_act), err)
       if (.not. err%is_ok()) exit
 
+      ! Stage 4 (FSAL): r_next = r + h*(2/9 k1 + 1/3 k2 + 4/9 k3), k4 = f(r_next)
       do ia = 1_i32, n_act
         q = act(ia)
-        p_stage(:, ia) = r(:, q) + h(q) * (A41 * k1(:, q) + A42 * k2(:, ia) + A43 * k3(:, ia))
-      end do
-      call eval_unit_flow_grad_batch(part%field, p_stage(:, 1:n_act), n_act, &
-                                     v_stage(1:n_act), pv_stage(1:n_act), k4(:, 1:n_act), gn_try(1:n_act), err)
-      if (.not. err%is_ok()) exit
-
-      do ia = 1_i32, n_act
-        q = act(ia)
-        p_stage(:, ia) = r(:, q) + h(q) * (A51 * k1(:, q) + A52 * k2(:, ia) + A53 * k3(:, ia) + A54 * k4(:, ia))
-      end do
-      call eval_unit_flow_grad_batch(part%field, p_stage(:, 1:n_act), n_act, &
-                                     v_stage(1:n_act), pv_stage(1:n_act), k5(:, 1:n_act), gn_try(1:n_act), err)
-      if (.not. err%is_ok()) exit
-
-      do ia = 1_i32, n_act
-        q = act(ia)
-        p_stage(:, ia) = r(:, q) + h(q) * (A61 * k1(:, q) + A62 * k2(:, ia) + A63 * k3(:, ia) + &
-                                           A64 * k4(:, ia) + A65 * k5(:, ia))
-      end do
-      call eval_unit_flow_grad_batch(part%field, p_stage(:, 1:n_act), n_act, &
-                                     v_stage(1:n_act), pv_stage(1:n_act), k6(:, 1:n_act), gn_try(1:n_act), err)
-      if (.not. err%is_ok()) exit
-
-      do ia = 1_i32, n_act
-        q = act(ia)
-        r_next(:, ia) = r(:, q) + h(q) * (B1 * k1(:, q) + B3 * k3(:, ia) + B4 * k4(:, ia) + &
-                                          B5 * k5(:, ia) + B6 * k6(:, ia))
+        r_next(:, ia) = r(:, q) + h(q) * (B1 * k1(:, q) + B2 * k2(:, ia) + B3 * k3(:, ia))
       end do
       call eval_unit_flow_grad_batch(part%field, r_next(:, 1:n_act), n_act, &
-                                     f_try(1:n_act), p_try(1:n_act), k7(:, 1:n_act), gn_try(1:n_act), err)
+                                     f_try(1:n_act), p_try(1:n_act), k4(:, 1:n_act), gn_try(1:n_act), err)
       if (.not. err%is_ok()) exit
 
       n_next = 0_i32
       do ia = 1_i32, n_act
         q = act(ia)
-        err_rk = h(q) * sqrt(sum((E1 * k1(:, q) + E3 * k3(:, ia) + E4 * k4(:, ia) + &
-                                  E5 * k5(:, ia) + E6 * k6(:, ia) + E7 * k7(:, ia))**2))
-        if ((err_rk <= RK45_TOL .and. f_try(ia) >= f0(q) - 1.0e-12_dp * max(1.0_dp, abs(f0(q)))) .or. &
+        err_rk = h(q) * sqrt(sum((E1 * k1(:, q) + E2 * k2(:, ia) + E3 * k3(:, ia) + E4 * k4(:, ia))**2))
+        if ((err_rk <= RK23_TOL .and. f_try(ia) >= f0(q) - 1.0e-12_dp * max(1.0_dp, abs(f0(q)))) .or. &
             h(q) <= part%step_min) then
           if (f_try(ia) < f0(q) - 1.0e-10_dp * max(1.0_dp, abs(f0(q)))) then
             p_eu(:, 1) = r(:, q) + part%step_min * k1(:, q)
@@ -300,7 +271,7 @@ contains
             if (.not. err%is_ok()) exit
             f_try(ia)  = f_eu(1)
             p_try(ia)  = pv_eu(1)
-            k7(:, ia)  = k_eu(:, 1)
+            k4(:, ia)  = k_eu(:, 1)
             gn_try(ia) = gn_eu(1)
             if (f_try(ia) <= f0(q)) then
               stall_cnt(q) = stall_cnt(q) + 1_i32
@@ -324,18 +295,18 @@ contains
           r(:, q)  = r_next(:, ia)
           f0(q)    = f_try(ia)
           p0(q)    = p_try(ia)
-          k1(:, q) = k7(:, ia)
+          k1(:, q) = k4(:, ia)
           gn(q)    = gn_try(ia)
 
-          if (err_rk < 0.1_dp * RK45_TOL) then
-            h(q) = min(part%step_max, h(q) * 1.5_dp)
+          if (err_rk < 0.1_dp * RK23_TOL) then
+            h(q) = min(h_cap, h(q) * 1.5_dp)
           else
-            h(q) = min(part%step_max, h(q) * max(0.5_dp, min(1.5_dp, &
-                       0.9_dp * (RK45_TOL / max(err_rk, GRAD_ZERO_EPS))**0.2_dp)))
+            h(q) = min(h_cap, h(q) * max(0.5_dp, min(1.5_dp, &
+                       0.9_dp * (RK23_TOL / max(err_rk, GRAD_ZERO_EPS))**(1.0_dp / 3.0_dp))))
           end if
         else
           h(q) = max(part%step_min, h(q) * max(0.2_dp, min(0.5_dp, &
-                     0.9_dp * (RK45_TOL / max(err_rk, GRAD_ZERO_EPS))**0.25_dp)))
+                     0.9_dp * (RK23_TOL / max(err_rk, GRAD_ZERO_EPS))**(1.0_dp / 3.0_dp))))
         end if
 
         n_next = n_next + 1_i32
@@ -358,7 +329,7 @@ contains
     end if
 
     deallocate(r, k1, f0, p0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, &
-               p_stage, v_stage, pv_stage, g_stage, k2, k3, k4, k5, k6, k7, r_next, f_try, p_try, gn_try)
+               p_stage, v_stage, pv_stage, g_stage, k2, k3, k4, r_next, f_try, p_try, gn_try)
     if (err%is_ok()) call err%clear()
   end subroutine trace_gradient_ascent_batch
 

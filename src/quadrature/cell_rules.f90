@@ -1,16 +1,19 @@
 module librsbint_cell_rules
   use librsbint_kinds,       only: dp, i32, i64
-  use librsbint_config,      only: RULE_FAMILY_TENSOR_GL, RULE_FAMILY_MINIMAL
-  use librsbint_errors,      only: error_t
-  use librsbint_labels,      only: CLASS_OK, BASIN_OUTSIDE, BASIN_AMBIGUOUS
-  use librsbint_cell,        only: octree_cell_t, octree_lookup_t, CELL_STATE_INTERIOR, &
-                                   CELL_STATE_EXTERIOR, CELL_STATE_BOUNDARY, CELL_STATE_AMBIGUOUS
-  use librsbint_partition,   only: partition_t
-  use librsbint_classifier,  only: classify_points_cell_batch
-  use librsbint_field_api,   only: field_t, field_eval_batch
-  use librsbint_gauss_rules, only: box_tensor_rule, box_gk5_nested_rule, &
-                                   box_minimal_cube_rule, box_minimal_cube_npts
-  use librsbint_beta_sphere, only: beta_pou_chi
+  use librsbint_config,         only: RULE_FAMILY_TENSOR_GL, RULE_FAMILY_MINIMAL, &
+                                      CUTCELL_MODE_OFF, CUTCELL_MODE_ALL
+  use librsbint_errors,         only: error_t
+  use librsbint_labels,         only: CLASS_OK, BASIN_OUTSIDE, BASIN_AMBIGUOUS
+  use librsbint_cell,           only: octree_cell_t, octree_lookup_t, CELL_STATE_INTERIOR, &
+                                      CELL_STATE_EXTERIOR, CELL_STATE_BOUNDARY, CELL_STATE_AMBIGUOUS
+  use librsbint_partition,      only: partition_t, PART_KIND_QTAIM, PART_KIND_ELF, PART_KIND_GRADIENT_FIELD
+  use librsbint_classifier,     only: classify_points_cell_batch
+  use librsbint_field_api,      only: field_t, field_eval_batch
+  use librsbint_gauss_rules,    only: box_tensor_rule, box_gk5_nested_rule, &
+                                      box_minimal_cube_rule, box_minimal_cube_npts
+  use librsbint_cutcell_algoim, only: local_quad_phi_t, algoim_fit_gradient_flow_phi, &
+                                      algoim_quad_phi_cell_rule
+  use librsbint_beta_sphere,    only: beta_pou_chi
   implicit none
   private
 
@@ -140,28 +143,34 @@ contains
   !     so smooth total densities across interatomic surfaces still accurately measure boundary error!
   subroutine eval_cell_error_pair(cell, part, order_lo, order_hi, integral_hi, abs_hi, &
                                   smooth_diff, basin_diff, amb_hi, err, fld, lut, &
-                                  n_beta, beta_centers, beta_radii)
+                                  n_beta, beta_centers, beta_radii, cutcell_mode, used_cutcell)
     type(octree_cell_t),   intent(in)    :: cell
     type(partition_t),     intent(in)    :: part
     integer(i32),          intent(in)    :: order_lo, order_hi
     real(dp),              intent(out)   :: integral_hi, abs_hi, smooth_diff, basin_diff, amb_hi
     type(error_t),         intent(inout) :: err
-    type(field_t),         intent(in), optional :: fld
-    type(octree_lookup_t), intent(in), optional :: lut
-    integer(i32),          intent(in), optional :: n_beta
-    real(dp),              intent(in), optional :: beta_centers(:,:), beta_radii(:)
+    type(field_t),         intent(in),  optional :: fld
+    type(octree_lookup_t), intent(in),  optional :: lut
+    integer(i32),          intent(in),  optional :: n_beta, cutcell_mode
+    real(dp),              intent(in),  optional :: beta_centers(:,:), beta_radii(:)
+    logical,               intent(out), optional :: used_cutcell
 
-    integer(i32) :: n_lo, n_hi, q, nb_loc, k, slot, nb_exc
-    real(dp) :: i_lo, i_hi_tot
+    integer(i32) :: n_lo, n_hi, q, nb_loc, k, slot, nb_exc, cmode
+    real(dp) :: i_lo, i_hi_tot, s1_lo, s2_lo, s1_hi, s2_hi
     real(dp) :: pts_gk(3, 125), w_hi_gk(125), w_lo_gk(125), fv_gk(125)
     real(dp),     allocatable :: pts_lo(:,:), w_lo(:), f_lo(:), pts_hi(:,:), w_hi(:), f_hi(:)
     integer(i64), allocatable :: b_lo(:), b_hi(:)
     integer(i32), allocatable :: s_lo(:), s_hi(:)
-    integer(i64) :: seen_bids(MAX_CELL_BASINS)
+    integer(i64) :: seen_bids(MAX_CELL_BASINS), b1_a, b2_a
     real(dp)     :: sum_lo(MAX_CELL_BASINS), sum_hi(MAX_CELL_BASINS)
+    type(local_quad_phi_t) :: qphi
+    logical :: ok_fit, is_grad
 
     nb_exc = 0_i32
     if (present(n_beta) .and. present(beta_centers) .and. present(beta_radii)) nb_exc = n_beta
+    cmode = CUTCELL_MODE_OFF
+    if (present(cutcell_mode)) cmode = cutcell_mode
+    if (present(used_cutcell)) used_cutcell = .false.
 
     integral_hi = 0.0_dp; abs_hi = 0.0_dp; smooth_diff = 0.0_dp; basin_diff = 0.0_dp; amb_hi = 0.0_dp
     if (cell%state == CELL_STATE_EXTERIOR) then
@@ -212,6 +221,67 @@ contains
       basin_diff  = smooth_diff
       deallocate(pts_lo, w_lo, f_lo, pts_hi, w_hi, f_hi)
       call err%clear(); return
+    end if
+
+    ! High-order Algoim cut-cell error estimator on 2-basin gradient-flow boundary cells:
+    ! fits the local IAS phi(u)=0 once and compares order_lo vs order_hi Algoim rules (O(h^{2p})!).
+    is_grad = (part%kind == PART_KIND_QTAIM .or. part%kind == PART_KIND_ELF .or. &
+               part%kind == PART_KIND_GRADIENT_FIELD)
+    if (cmode == CUTCELL_MODE_ALL .and. is_grad .and. cell%state == CELL_STATE_BOUNDARY) then
+      call algoim_fit_gradient_flow_phi(cell, part, qphi, b1_a, b2_a, ok_fit, err, lut=lut)
+      if (.not. err%is_ok()) return
+      if (ok_fit) then
+        call algoim_quad_phi_cell_rule(cell%xmin, cell%xmax, qphi, b1_a, b2_a, .true., order_lo, &
+                                       n_lo, pts_lo, w_lo, b_lo, err)
+        if (.not. err%is_ok()) return
+        call algoim_quad_phi_cell_rule(cell%xmin, cell%xmax, qphi, b1_a, b2_a, .true., order_hi, &
+                                       n_hi, pts_hi, w_hi, b_hi, err)
+        if (.not. err%is_ok()) then
+          if (allocated(pts_lo)) deallocate(pts_lo, w_lo, b_lo)
+          return
+        end if
+        if (n_lo > 0_i32 .and. n_hi > 0_i32) then
+          allocate(f_lo(n_lo), f_hi(n_hi))
+          if (present(fld)) then
+            call field_eval_batch(fld, pts_lo(:, 1:n_lo), f_lo, err=err)
+            if (err%is_ok()) call field_eval_batch(fld, pts_hi(:, 1:n_hi), f_hi, err=err)
+            if (.not. err%is_ok()) then
+              deallocate(pts_lo, w_lo, b_lo, f_lo, pts_hi, w_hi, b_hi, f_hi); return
+            end if
+          else
+            f_lo = 1.0_dp; f_hi = 1.0_dp
+          end if
+          if (nb_exc > 0_i32) then
+            call apply_octree_pou_weights(n_lo, pts_lo(:, 1:n_lo), nb_exc, beta_centers, beta_radii, f_lo)
+            call apply_octree_pou_weights(n_hi, pts_hi(:, 1:n_hi), nb_exc, beta_centers, beta_radii, f_hi)
+          end if
+          s1_lo = 0.0_dp; s2_lo = 0.0_dp
+          do q = 1_i32, n_lo
+            if (b_lo(q) == b1_a) then
+              s1_lo = s1_lo + w_lo(q) * f_lo(q)
+            else
+              s2_lo = s2_lo + w_lo(q) * f_lo(q)
+            end if
+          end do
+          s1_hi = 0.0_dp; s2_hi = 0.0_dp
+          do q = 1_i32, n_hi
+            abs_hi = abs_hi + w_hi(q) * abs(f_hi(q))
+            if (b_hi(q) == b1_a) then
+              s1_hi = s1_hi + w_hi(q) * f_hi(q)
+            else
+              s2_hi = s2_hi + w_hi(q) * f_hi(q)
+            end if
+          end do
+          integral_hi = s1_hi + s2_hi
+          smooth_diff = abs(integral_hi - (s1_lo + s2_lo))
+          basin_diff  = abs(s1_hi - s1_lo) + abs(s2_hi - s2_lo)
+          if (present(used_cutcell)) used_cutcell = .true.
+          deallocate(pts_lo, w_lo, b_lo, f_lo, pts_hi, w_hi, b_hi, f_hi)
+          call err%clear(); return
+        end if
+        if (allocated(pts_lo)) deallocate(pts_lo, w_lo, b_lo)
+        if (allocated(pts_hi)) deallocate(pts_hi, w_hi, b_hi)
+      end if
     end if
 
     ! BOUNDARY or AMBIGUOUS cell: basin-resolved L1 difference sum_A |I_hi(A) - I_lo(A)|

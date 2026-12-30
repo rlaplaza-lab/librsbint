@@ -262,7 +262,7 @@ int32_t librsbint_integrate_1e(
     double *tail_electrons
 );
 
-/* M4/M5: Classical Coulomb matrix J_AB (backend: 0=direct, 1=fmm3d) */
+/* M4/M5: Classical Coulomb matrix J_AB (backend: 0=direct, 1=fmm3d, 2=octree_fmm) */
 int32_t librsbint_direct_coulomb(
     librsbint_handle_t quad_handle,
     librsbint_handle_t basis_handle,
@@ -278,7 +278,7 @@ int32_t librsbint_coulomb_matrix(
     librsbint_handle_t quad_handle,
     librsbint_handle_t basis_handle,
     librsbint_handle_t state_handle,
-    int32_t backend,                  /* 0=direct, 1=fmm3d */
+    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
     double eps_fmm,
     int32_t max_basins,
     int32_t *out_nbasins,
@@ -302,7 +302,7 @@ int32_t librsbint_hf_exchange(
     librsbint_handle_t quad_handle,
     librsbint_handle_t basis_handle,
     librsbint_handle_t state_handle,
-    int32_t backend,                  /* 0=direct, 1=fmm3d */
+    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
     double eps_fmm,
     int32_t max_basins,
     int32_t *out_nbasins,
@@ -319,7 +319,7 @@ int32_t librsbint_run_hf_iqa(
     librsbint_handle_t sys_handle,
     librsbint_handle_t basis_handle,
     librsbint_handle_t state_handle,
-    int32_t backend,                  /* 0=direct, 1=fmm3d */
+    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
     double eps_fmm,
     int32_t duffy_order,
     int32_t nuclear_policy,           /* 0=separate, 1=by_basin */
@@ -359,7 +359,7 @@ int32_t librsbint_run_dft_iqa(
     const double *comp_weights,
     double exx_override,              /* < 0.0 => use Libxc hybrid exx coef automatically */
     int32_t allow_experimental_non_atomic,
-    int32_t backend,                  /* 0=direct, 1=fmm3d */
+    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
     double eps_fmm,
     int32_t duffy_order,
     int32_t nuclear_policy,           /* 0=separate, 1=by_basin */
@@ -402,7 +402,7 @@ int32_t librsbint_run_rdm2_iqa(
     int32_t ordering,                 /* 1=chemist (pq|rs), 2=physicist <pr|qs> */
     double eig_tol,
     double tol_invariant,             /* < 0.0 => record invariants without failing (perturbative MP2) */
-    int32_t backend,                  /* 0=direct, 1=fmm3d */
+    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
     double eps_fmm,
     int32_t duffy_order,
     int32_t nuclear_policy,           /* 0=separate, 1=by_basin */
@@ -527,7 +527,7 @@ int32_t librsbint_run_cas_rdm2_iqa(
     int32_t ordering,                 /* 1=chemist, 2=physicist */
     double eig_tol,
     double tol_invariant,
-    int32_t backend,                  /* 0=direct, 1=fmm3d */
+    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
     double eps_fmm,
     int32_t duffy_order,
     int32_t nuclear_policy,           /* 0=separate, 1=by_basin */

@@ -6,14 +6,18 @@ module librsbint_isdf
   use librsbint_adaptive,    only: quadrature_t
   use librsbint_nearfield,   only: nearfield_kernel_t, nearfield_graph_t
   use librsbint_coulomb_direct, only: compute_direct_coulomb_matrix
+  use librsbint_cell_fmm,       only: cell_fmm_tree_t, cell_fmm_tree_build, cell_fmm_tree_destroy, &
+                                      compute_cell_fmm_pair_batch_coulomb
   use librsbint_fmm_adapter,    only: compute_fmm_pair_batch_coulomb
+  use librsbint_omp_utils,      only: omp_max_threads_safe
   use librsbint_mpi_context,    only: mpi_context_t, mpi_allreduce_sum_2d_dp, mpi_allreduce_max_i32
   use librsbint_timers,         only: perf_counters_t
   implicit none
   private
 
-  integer(i32), parameter :: ISDF_BACKEND_DIRECT = 0_i32
-  integer(i32), parameter :: ISDF_BACKEND_FMM    = 1_i32
+  integer(i32), parameter :: ISDF_BACKEND_DIRECT     = 0_i32
+  integer(i32), parameter :: ISDF_BACKEND_FMM        = 1_i32
+  integer(i32), parameter :: ISDF_BACKEND_OCTREE_FMM = 2_i32
 
   public :: isdf_build_from_mos, compute_hf_exchange_isdf, compute_rdm2_isdf
 
@@ -68,12 +72,16 @@ contains
     type(error_t), intent(inout) :: err
 
     integer(i32) :: r, r_ov, nq32, lwork, info, istat, mu
+    integer(i32) :: nt, n_blk, ib, b_lo, b_hi, nb_k, k_loc, n_cand, cand_off
     integer(i64) :: q
-    integer,  allocatable :: jpvt(:)
+    integer,  allocatable :: jpvt(:), blk_jpvt(:), cand_idx(:)
+    integer(i32), allocatable :: blk_lo(:), blk_hi(:), blk_keep(:), blk_off(:)
     real(dp), allocatable :: g1(:,:), g2(:,:), m1(:,:), m2(:,:), sketch_t(:,:), tau(:), work(:)
+    real(dp), allocatable :: blk_buf(:,:), blk_tau(:), blk_work(:), cand_sketch(:,:)
     real(dp), allocatable :: mo_sub(:,:), p_sub(:,:), p_gs(:,:), gram(:,:), rhs(:,:)
     real(dp), allocatable :: s_svd(:), u_svd(:,:), vt_svd(:,:), tmp(:,:)
     real(dp) :: sw, reg, s_cut, work_q(1)
+    logical :: blk_err
 
     rank_out = 0_i32
     if (nq <= 0_i64 .or. n_mo <= 0_i32 .or. rank_req <= 0_i32) then
@@ -92,7 +100,7 @@ contains
     ! 1. Separable randomized sketch of weighted Khatri-Rao matrix Z(q, (ij)) = sqrt(w_q) phi_i(q) phi_j(q):
     !    Sketch(q, s) = sqrt(w_q) * (mo_vals * g1)(q, s) * (mo_vals * g2)(q, s), transposed to (r_ov, nq)
     allocate(g1(n_mo, r_ov), g2(n_mo, r_ov), m1(nq32, r_ov), m2(nq32, r_ov), &
-             sketch_t(r_ov, nq32), jpvt(nq32), tau(r_ov), stat=istat)
+             sketch_t(r_ov, nq32), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF sketch workspace")
       return
@@ -116,39 +124,153 @@ contains
     !$omp end parallel do
     deallocate(m1, m2)
 
-    ! 2. Column-pivoted QR (DGEQP3) on sketch_t(r_ov, nq) selects the r best interpolation points!
-    jpvt  = 0
-    lwork = -1_i32; info = 0
-    call dgeqp3(int(r_ov), int(nq32), sketch_t, int(r_ov), jpvt, tau, work_q, int(lwork), info)
-    lwork = max(1_i32, int(work_q(1), i32))
-    allocate(work(lwork), stat=istat)
-    if (istat /= 0) then
-      deallocate(sketch_t, jpvt, tau)
-      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate DGEQP3 workspace in ISDF")
-      return
-    end if
-    call dgeqp3(int(r_ov), int(nq32), sketch_t, int(r_ov), jpvt, tau, work, int(lwork), info)
-    deallocate(sketch_t, tau, work)
-    if (info /= 0) then
+    ! 2. Two-stage OpenMP blocked randomized QRCP (for large nq) or single DGEQP3 (for small nq)
+    nt = max(1_i32, omp_max_threads_safe())
+    if (nq32 > max(8192_i32, 4_i32 * r_ov) .and. nt > 1_i32) then
+      n_blk = min(max(4_i32, 2_i32 * nt), max(2_i32, nq32 / max(1_i32, 2_i32 * r_ov)))
+      allocate(blk_lo(n_blk), blk_hi(n_blk), blk_keep(n_blk), blk_off(n_blk + 1_i32))
+      blk_off(1) = 1_i32
+      do ib = 1_i32, n_blk
+        b_lo = 1_i32 + int((int(ib - 1_i32, i64) * int(nq32, i64)) / int(n_blk, i64), i32)
+        b_hi = int((int(ib, i64) * int(nq32, i64)) / int(n_blk, i64), i32)
+        nb_k = b_hi - b_lo + 1_i32
+        k_loc = min(nb_k, min(r_ov, max(r_ov / n_blk + 24_i32, (4_i32 * r_ov + n_blk - 1_i32) / n_blk)))
+        blk_lo(ib)   = b_lo
+        blk_hi(ib)   = b_hi
+        blk_keep(ib) = k_loc
+        blk_off(ib + 1_i32) = blk_off(ib) + k_loc
+      end do
+      n_cand = blk_off(n_blk + 1_i32) - 1_i32
+      allocate(cand_idx(n_cand), cand_sketch(r_ov, n_cand), stat=istat)
+      if (istat /= 0) then
+        deallocate(sketch_t, blk_lo, blk_hi, blk_keep, blk_off)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate blocked ISDF candidate buffers")
+        return
+      end if
+
+      ! Stage 1: Independent cache-resident local DGEQP3 per spatial block in OpenMP parallel
+      blk_err = .false.
+      !$omp parallel default(none) &
+      !$omp shared(n_blk, r_ov, sketch_t, blk_lo, blk_hi, blk_keep, blk_off, cand_idx, cand_sketch, blk_err) &
+      !$omp private(ib, b_lo, b_hi, nb_k, k_loc, cand_off, blk_buf, blk_jpvt, blk_tau, blk_work, &
+      !$omp         lwork, info, work_q, mu)
+      !$omp do schedule(dynamic, 1)
+      do ib = 1_i32, n_blk
+        b_lo  = blk_lo(ib); b_hi = blk_hi(ib); nb_k = b_hi - b_lo + 1_i32
+        k_loc = blk_keep(ib); cand_off = blk_off(ib)
+        if (nb_k <= 0_i32 .or. k_loc <= 0_i32) cycle
+        allocate(blk_buf(r_ov, nb_k), blk_jpvt(nb_k), blk_tau(min(r_ov, nb_k)))
+        blk_buf  = sketch_t(:, b_lo:b_hi)
+        blk_jpvt = 0
+        lwork = -1_i32; info = 0
+        call dgeqp3(int(r_ov), int(nb_k), blk_buf, int(r_ov), blk_jpvt, blk_tau, work_q, int(lwork), info)
+        lwork = max(1_i32, int(work_q(1), i32))
+        allocate(blk_work(lwork))
+        call dgeqp3(int(r_ov), int(nb_k), blk_buf, int(r_ov), blk_jpvt, blk_tau, blk_work, int(lwork), info)
+        if (info /= 0) then
+          !$omp atomic write
+          blk_err = .true.
+        else
+          do mu = 1_i32, k_loc
+            cand_idx(cand_off + mu - 1_i32)       = b_lo + blk_jpvt(mu) - 1_i32
+            cand_sketch(:, cand_off + mu - 1_i32) = sketch_t(:, b_lo + blk_jpvt(mu) - 1_i32)
+          end do
+        end if
+        deallocate(blk_buf, blk_jpvt, blk_tau, blk_work)
+      end do
+      !$omp end do
+      !$omp end parallel
+      deallocate(sketch_t, blk_lo, blk_hi, blk_keep, blk_off)
+      if (blk_err) then
+        deallocate(cand_idx, cand_sketch)
+        call err%set(LIBRSBINT_ERR_INTERNAL, "Stage-1 blocked DGEQP3 failed in ISDF point selection")
+        return
+      end if
+
+      ! Stage 2: Final global DGEQP3 over ~4*r candidates only (< 2 ms)
+      allocate(jpvt(n_cand), tau(min(r_ov, n_cand)), stat=istat)
+      if (istat /= 0) then
+        deallocate(cand_idx, cand_sketch)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate Stage-2 ISDF QRCP buffers")
+        return
+      end if
+      jpvt = 0; lwork = -1_i32; info = 0
+      call dgeqp3(int(r_ov), int(n_cand), cand_sketch, int(r_ov), jpvt, tau, work_q, int(lwork), info)
+      lwork = max(1_i32, int(work_q(1), i32))
+      allocate(work(lwork), stat=istat)
+      if (istat /= 0) then
+        deallocate(cand_idx, cand_sketch, jpvt, tau)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate Stage-2 DGEQP3 workspace in ISDF")
+        return
+      end if
+      call dgeqp3(int(r_ov), int(n_cand), cand_sketch, int(r_ov), jpvt, tau, work, int(lwork), info)
+      deallocate(cand_sketch, tau, work)
+      if (info /= 0) then
+        deallocate(cand_idx, jpvt)
+        call err%set(LIBRSBINT_ERR_INTERNAL, "Stage-2 DGEQP3 failed in ISDF point selection")
+        return
+      end if
+
+      rank_out = min(r, n_cand)
+      allocate(interp_idx(rank_out), stat=istat)
+      if (istat /= 0) then
+        deallocate(cand_idx, jpvt)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF interp_idx")
+        return
+      end if
+      do mu = 1_i32, rank_out
+        interp_idx(mu) = int(cand_idx(jpvt(mu)), i64)
+      end do
+      r = rank_out
+      deallocate(cand_idx, jpvt)
+    else
+      allocate(jpvt(nq32), tau(r_ov), stat=istat)
+      if (istat /= 0) then
+        deallocate(sketch_t)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF QRCP buffers")
+        return
+      end if
+      jpvt  = 0
+      lwork = -1_i32; info = 0
+      call dgeqp3(int(r_ov), int(nq32), sketch_t, int(r_ov), jpvt, tau, work_q, int(lwork), info)
+      lwork = max(1_i32, int(work_q(1), i32))
+      allocate(work(lwork), stat=istat)
+      if (istat /= 0) then
+        deallocate(sketch_t, jpvt, tau)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate DGEQP3 workspace in ISDF")
+        return
+      end if
+      call dgeqp3(int(r_ov), int(nq32), sketch_t, int(r_ov), jpvt, tau, work, int(lwork), info)
+      deallocate(sketch_t, tau, work)
+      if (info /= 0) then
+        deallocate(jpvt)
+        call err%set(LIBRSBINT_ERR_INTERNAL, "LAPACK DGEQP3 failed in ISDF point selection")
+        return
+      end if
+
+      rank_out = r
+      allocate(interp_idx(r), stat=istat)
+      if (istat /= 0) then
+        deallocate(jpvt)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF interp_idx")
+        return
+      end if
+      do mu = 1_i32, r
+        interp_idx(mu) = int(jpvt(mu), i64)
+      end do
       deallocate(jpvt)
-      call err%set(LIBRSBINT_ERR_INTERNAL, "LAPACK DGEQP3 failed in ISDF point selection")
-      return
     end if
 
-    rank_out = r
-    allocate(interp_idx(r), mo_sub(r, n_mo), p_sub(r, r), p_gs(nq32, r), &
+    allocate(mo_sub(r, n_mo), p_sub(r, r), p_gs(nq32, r), &
              gram(r, r), rhs(r, nq32), zeta(nq32, r), stat=istat)
     if (istat /= 0) then
-      deallocate(jpvt)
+      deallocate(interp_idx)
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF normal equation workspace")
       return
     end if
-
     do mu = 1_i32, r
-      interp_idx(mu) = int(jpvt(mu), i64)
-      mo_sub(mu, :)  = mo_vals(interp_idx(mu), :)
+      mo_sub(mu, :) = mo_vals(interp_idx(mu), :)
     end do
-    deallocate(jpvt)
 
     ! 3. Exact Hadamard-product normal equations:
     !    P_sub = mo_sub * mo_sub^T  (r x r),  P_gs = mo_vals * mo_sub^T  (nq x r)
@@ -225,7 +347,7 @@ contains
   ! Exploits eigendecomposition T = sum_k eig_k v_k v_k^T, distributes active modes across MPI ranks,
   ! and batches them through multi-density FMM3D + batched nearfield evaluation.
   subroutine contract_isdf_coulomb(quad, r, zeta, t_mat, scale, basin_ids, nb, out_mat, err, &
-                                   backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, src_basin_mask, &
+                                   backend, eps_fmm, kern_in, graph_in, tree_in, slot_of_pt_in, src_basin_mask, &
                                    max_batch_nd, max_mem_mb, mpi_ctx, perf)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: r, nb
@@ -238,11 +360,14 @@ contains
     integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
+    type(cell_fmm_tree_t),    target, intent(in), optional :: tree_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     logical,                  intent(in),    optional :: src_basin_mask(:)
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(perf_counters_t),    intent(inout), optional :: perf
 
+    type(cell_fmm_tree_t),  target  :: local_tree
+    type(cell_fmm_tree_t),  pointer :: tree_ptr
     integer(i32) :: bk, b_cap, lwork, info, k, m, istat, rank, nprocs
     integer(i32) :: n_act, n_loc, b_sz, b0, b1, n_cur, err_loc, err_glob
     integer(i64) :: mem_mb
@@ -252,6 +377,7 @@ contains
     real(dp), allocatable :: local_mat(:,:), v_batch(:,:), f_batch(:,:), w_batch(:)
     type(error_t) :: sync_err
 
+    nullify(tree_ptr)
     bk     = ISDF_BACKEND_FMM; if (present(backend))      bk     = backend
     eps    = 1.0e-7_dp;        if (present(eps_fmm))      eps    = eps_fmm
     b_cap  = 32_i32;           if (present(max_batch_nd)) b_cap  = max(1_i32, max_batch_nd)
@@ -331,34 +457,56 @@ contains
           deallocate(f_vec, j_tmp)
         end if
       else
-        ! Batch eigenmodes through multi-density FMM3D + batched nearfield
-        b_sz = max(1_i32, min(n_loc, max(4_i32, b_cap)))
-        allocate(v_batch(r, b_sz), f_batch(quad%nq, b_sz), w_batch(b_sz), stat=istat)
-        if (istat /= 0) then
-          call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF FMM batch workspace")
-        else
-          b0 = 1_i32
-          do while (b0 <= n_loc)
-            b1    = min(n_loc, b0 + b_sz - 1_i32)
-            n_cur = b1 - b0 + 1_i32
-            do m = 1_i32, n_cur
-              k = loc_idx(b0 + m - 1_i32)
-              v_batch(:, m) = t_sym(:, k)
-              w_batch(m)    = scale * eigs(k)
+        ! Batch eigenmodes through native Cell-Level Octree FMM or FMM3D
+        if (bk == ISDF_BACKEND_OCTREE_FMM) then
+          if (present(tree_in)) then
+            tree_ptr => tree_in
+          else
+            call cell_fmm_tree_build(quad, eps, local_tree, err)
+            tree_ptr => local_tree
+          end if
+        end if
+        if (err%is_ok()) then
+          b_sz = max(1_i32, min(n_loc, max(4_i32, b_cap)))
+          allocate(v_batch(r, b_sz), f_batch(quad%nq, b_sz), w_batch(b_sz), stat=istat)
+          if (istat /= 0) then
+            call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF FMM batch workspace")
+          else
+            b0 = 1_i32
+            do while (b0 <= n_loc)
+              b1    = min(n_loc, b0 + b_sz - 1_i32)
+              n_cur = b1 - b0 + 1_i32
+              do m = 1_i32, n_cur
+                k = loc_idx(b0 + m - 1_i32)
+                v_batch(:, m) = t_sym(:, k)
+                w_batch(m)    = scale * eigs(k)
+              end do
+              call dgemm('N', 'N', int(quad%nq), int(n_cur), int(r), 1.0_dp, &
+                         zeta, int(quad%nq), v_batch(:, 1:n_cur), int(r), 0.0_dp, &
+                         f_batch(:, 1:n_cur), int(quad%nq))
+              if (bk == ISDF_BACKEND_OCTREE_FMM) then
+                call compute_cell_fmm_pair_batch_coulomb(quad, n_cur, f_batch(:, 1:n_cur), &
+                                                         w_batch(1:n_cur), basin_ids, nb, local_mat, err, &
+                                                         eps_fmm=eps, kern_in=kern_in, tree_in=tree_ptr, &
+                                                         max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                                         slot_of_pt_in=slot_of_pt_in, &
+                                                         src_basin_mask=src_basin_mask)
+              else
+                call compute_fmm_pair_batch_coulomb(quad, n_cur, f_batch(:, 1:n_cur), w_batch(1:n_cur), &
+                                                    basin_ids, nb, local_mat, err, &
+                                                    eps_fmm=eps, kern_in=kern_in, graph_in=graph_in, &
+                                                    max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                                    slot_of_pt_in=slot_of_pt_in, &
+                                                    src_basin_mask=src_basin_mask)
+              end if
+              if (.not. err%is_ok()) exit
+              b0 = b1 + 1_i32
             end do
-            call dgemm('N', 'N', int(quad%nq), int(n_cur), int(r), 1.0_dp, &
-                       zeta, int(quad%nq), v_batch(:, 1:n_cur), int(r), 0.0_dp, &
-                       f_batch(:, 1:n_cur), int(quad%nq))
-            call compute_fmm_pair_batch_coulomb(quad, n_cur, f_batch(:, 1:n_cur), w_batch(1:n_cur), &
-                                                basin_ids, nb, local_mat, err, &
-                                                eps_fmm=eps, kern_in=kern_in, graph_in=graph_in, &
-                                                max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
-                                                slot_of_pt_in=slot_of_pt_in, &
-                                                src_basin_mask=src_basin_mask)
-            if (.not. err%is_ok()) exit
-            b0 = b1 + 1_i32
-          end do
-          deallocate(v_batch, f_batch, w_batch)
+            deallocate(v_batch, f_batch, w_batch)
+          end if
+          if (bk == ISDF_BACKEND_OCTREE_FMM .and. .not. present(tree_in)) then
+            call cell_fmm_tree_destroy(local_tree)
+          end if
         end if
       end if
     end if
@@ -381,7 +529,7 @@ contains
   ! O(N_occ) ISDF/THC Hartree-Fock / KS exchange matrix X_AB from spin-orbitals mo_vals(nq, n_occ).
   subroutine compute_hf_exchange_isdf(quad, n_occ, mo_vals, occ_vals, spin_fac, &
                                       rank_factor, basin_ids, nb, x_matrix, err, &
-                                      backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, &
+                                      backend, eps_fmm, kern_in, graph_in, tree_in, slot_of_pt_in, &
                                       rank_used_out, src_basin_mask, max_batch_nd, max_mem_mb, &
                                       mpi_ctx, perf)
     type(quadrature_t),       intent(in)    :: quad
@@ -395,6 +543,7 @@ contains
     integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
+    type(cell_fmm_tree_t),    target, intent(in), optional :: tree_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     integer(i32),             intent(out),   optional :: rank_used_out
     logical,                  intent(in),    optional :: src_basin_mask(:)
@@ -422,7 +571,7 @@ contains
 
     call contract_isdf_coulomb(quad, r_out, zeta, t_mat, -spin_fac, basin_ids, nb, x_matrix, err, &
                                backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                               graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
+                               graph_in=graph_in, tree_in=tree_in, slot_of_pt_in=slot_of_pt_in, &
                                src_basin_mask=src_basin_mask, max_batch_nd=max_batch_nd, &
                                max_mem_mb=max_mem_mb, mpi_ctx=mpi_ctx, perf=perf)
     deallocate(idx, zeta, mo_sub, p_mat, t_mat)
@@ -431,7 +580,7 @@ contains
   ! ISDF/THC correlated 2-RDM basin matrix W_xc(A, B) bypassing O(n_mo^6) DSYEV completely!
   !   T(mu, nu) = sum_{p,q,r,s} D2_xc(p,q,r,s) phi_p(r_mu) phi_q(r_mu) phi_r(r_nu) phi_s(r_nu)
   subroutine compute_rdm2_isdf(quad, nmo, mo_grid, d2_xc_chem, rank_factor, basin_ids, nb, w_mat, err, &
-                               backend, eps_fmm, kern_in, graph_in, slot_of_pt_in, rank_used_out, &
+                               backend, eps_fmm, kern_in, graph_in, tree_in, slot_of_pt_in, rank_used_out, &
                                src_basin_mask, max_batch_nd, max_mem_mb, mpi_ctx, perf)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: nmo, nb
@@ -444,6 +593,7 @@ contains
     integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
+    type(cell_fmm_tree_t),    target, intent(in), optional :: tree_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     integer(i32),             intent(out),   optional :: rank_used_out
     logical,                  intent(in),    optional :: src_basin_mask(:)
@@ -486,7 +636,7 @@ contains
 
     call contract_isdf_coulomb(quad, r_out, zeta, t_mat, 1.0_dp, basin_ids, nb, w_mat, err, &
                                backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                               graph_in=graph_in, slot_of_pt_in=slot_of_pt_in, &
+                               graph_in=graph_in, tree_in=tree_in, slot_of_pt_in=slot_of_pt_in, &
                                src_basin_mask=src_basin_mask, max_batch_nd=max_batch_nd, &
                                max_mem_mb=max_mem_mb, mpi_ctx=mpi_ctx, perf=perf)
     deallocate(idx, zeta, t_mat)

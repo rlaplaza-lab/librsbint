@@ -7,7 +7,9 @@ program test_fast_electrostatics
   use librsbint_gauss_rules,      only: gauss_legendre_01
   use librsbint_exp_sum_coulomb,  only: exp_sum_1r_t, exp_sum_1r_init, exp_sum_cube_pair_contract
   use librsbint_nearfield,        only: nearfield_kernel_t, nearfield_kernel_init, UNIT_CUBE_COULOMB_CONST
-  use librsbint_beta_sphere,      only: BETA_N_RAD, BETA_NPTS, beta_coulomb_kernel_t, &
+  use librsbint_beta_sphere,      only: BETA_N_RAD, BETA_NPTS, BETA_POU_S0, &
+                                        BETA_TIER_LIGHT, BETA_TIER_TIGHT, &
+                                        beta_coulomb_kernel_t, beta_pou_chi, &
                                         beta_coulomb_kernel_init, build_beta_sphere_rule, &
                                         beta_sphere_self_coulomb_cont, beta_sphere_self_coulomb_diff, &
                                         beta_sphere_ext_coulomb_mat
@@ -179,6 +181,46 @@ contains
     call assert_close(0.5_dp * j_ext(1, 1), erf(sqrt(2.0_dp * alpha) * rr) / rr, 5.0e-8_dp, &
                       "Beta-sphere interior Laplace potential at r=0.75*R_beta exact to < 5e-8")
     deallocate(pts, wts)
+
+    ! 7. Flat-top C^4 PoU bump checks: chi == 1 for s <= s0, chi == 0 for s >= 1, monotone on (s0, 1)
+    call assert_close(beta_pou_chi(0.0_dp), 1.0_dp, 1.0e-15_dp, "Flat-top PoU chi(0) == 1")
+    call assert_close(beta_pou_chi(BETA_POU_S0), 1.0_dp, 1.0e-15_dp, "Flat-top PoU chi(s0) == 1")
+    call assert_close(beta_pou_chi(0.5_dp * BETA_POU_S0), 1.0_dp, 1.0e-15_dp, "Flat-top PoU chi(s0/2) == 1")
+    call assert_close(beta_pou_chi(1.0_dp), 0.0_dp, 1.0e-15_dp, "Flat-top PoU chi(1) == 0")
+    call assert_true(beta_pou_chi(0.70_dp) > 0.0_dp .and. beta_pou_chi(0.70_dp) < 1.0_dp, &
+                     "Flat-top PoU chi strictly in (0, 1) on transition annulus")
+
+    ! 8. Tier 1 (Light: 1216 pts, L=4) and Tier 3 (Tight: 5160 pts, L=7) Coulomb accuracy
+    block
+      type(beta_coulomb_kernel_t) :: bk1, bk3
+      real(dp), allocatable :: p1(:,:), w1(:), f1(:), p3(:,:), w3(:), f3(:)
+      integer(i32) :: n1, n3
+      call beta_coulomb_kernel_init(bk1, tier_in=BETA_TIER_LIGHT)
+      call build_beta_sphere_rule(ctr, 0.65_dp, 40_i32, n1, p1, w1, tier_in=BETA_TIER_LIGHT)
+      call assert_true(n1 == 1520_i32 .and. bk1%npts == 1520_i32, "Light tier emits 1520 pts")
+      allocate(f1(n1))
+      alpha = 40.0_dp
+      norm_s = (2.0_dp * alpha / PI)**1.5_dp
+      do i = 1_i32, n1
+        f1(i) = norm_s * exp(-2.0_dp * alpha * sum((p1(:, i) - ctr)**2))
+      end do
+      call assert_close(beta_sphere_self_coulomb_cont(bk1, 0.65_dp, f1, f1), &
+                        2.0_dp * sqrt(alpha / PI), 1.0e-6_dp, "Light tier self-Coulomb < 1e-6")
+      deallocate(p1, w1, f1)
+
+      call beta_coulomb_kernel_init(bk3, tier_in=BETA_TIER_TIGHT)
+      call build_beta_sphere_rule(ctr, r_beta, 60_i32, n3, p3, w3, tier_in=BETA_TIER_TIGHT)
+      call assert_true(n3 == 5160_i32 .and. bk3%npts == 5160_i32, "Tight tier emits 5160 pts")
+      allocate(f3(n3))
+      alpha = 5485.0_dp
+      norm_s = (2.0_dp * alpha / PI)**1.5_dp
+      do i = 1_i32, n3
+        f3(i) = norm_s * exp(-2.0_dp * alpha * sum((p3(:, i) - ctr)**2))
+      end do
+      call assert_close(beta_sphere_self_coulomb_cont(bk3, r_beta, f3, f3), &
+                        2.0_dp * sqrt(alpha / PI), 1.0e-7_dp, "Tight tier O 1s (alpha=5485) < 1e-7")
+      deallocate(p3, w3, f3)
+    end block
   end subroutine test_beta_sphere_coulomb
 
   subroutine test_solid_harmonic_multipoles()

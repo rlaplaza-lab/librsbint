@@ -35,7 +35,7 @@ module librsbint_config
     logical      :: use_multipole_farfield = .true.
     logical      :: use_analytic_rowsum    = .false.
     integer(i32) :: isdf_mode              = ISDF_MODE_AUTO
-    real(dp)     :: isdf_rank_factor       = 8.0_dp
+    real(dp)     :: isdf_rank_factor       = 6.0_dp
     integer(i32) :: rule_family            = RULE_FAMILY_TENSOR_GL
   end type runtime_config_t
 

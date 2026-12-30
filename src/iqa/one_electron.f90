@@ -183,7 +183,7 @@ contains
   ! dipoles, and singularity-corrected electron-nuclear attraction V_en(A, K).
   subroutine integrate_one_electron(quad, part, basis, state, natom, nuc_charges, nuc_coords, &
                                     res, err, duffy_order, raw_basin_ids_in, raw_to_group_in, &
-                                    n_groups_in, mpi_ctx, sym_in)
+                                    n_groups_in, mpi_ctx, sym_in, rho_tot_out)
     type(quadrature_t),       intent(in)  :: quad
     type(partition_t),        intent(in)  :: part
     type(gaussian_basis_t),   intent(in)  :: basis
@@ -197,6 +197,7 @@ contains
     integer(i32),             intent(in), optional :: raw_to_group_in(:), n_groups_in
     type(mpi_context_t),      intent(in), optional :: mpi_ctx
     type(basin_symmetry_t),   intent(in), optional :: sym_in
+    real(dp),                 intent(out), optional :: rho_tot_out(:)
 
     integer(i32) :: nb, nb_raw, nt, tid, ic, k, q_loc, npts_c, max_npts_c, slot, dord, n_duffy
     integer(i32) :: rank, nprocs, raw_slot, err_loc, err_glob
@@ -210,7 +211,7 @@ contains
     integer(i32), allocatable :: lookup_map(:), slot_c(:), dsts(:)
     logical,      allocatable :: nuc_has_beta(:), is_rep(:)
     real(dp) :: b_ctr(3)
-    logical :: near_nuc, any_err, use_groups, use_sym, cell_needed
+    logical :: near_nuc, any_err, use_groups, use_sym, cell_needed, cache_rho
     type(error_t) :: local_err, first_err, sync_err
 
     dord = 6_i32; if (present(duffy_order)) dord = duffy_order
@@ -247,6 +248,8 @@ contains
         rank = mpi_ctx%rank; nprocs = mpi_ctx%nprocs
       end if
     end if
+    cache_rho = .false.
+    if (present(rho_tot_out)) cache_rho = (size(rho_tot_out, kind=i64) >= quad%nq .and. nprocs <= 1_i32)
 
     allocate(res%pop_alpha(max(1_i32, nb)), res%pop_beta(max(1_i32, nb)), &
              res%populations(max(1_i32, nb)), res%kinetic_tau(max(1_i32, nb)), &
@@ -257,6 +260,7 @@ contains
     res%v_en = 0.0_dp; res%dipoles = 0.0_dp; res%unassigned_electrons = 0.0_dp
 
     if (quad%ncells <= 0_i32 .or. nb == 0_i32) then
+      if (cache_rho .and. quad%nq > 0_i64) rho_tot_out(1:quad%nq) = 0.0_dp
       deallocate(lookup_ids, lookup_map)
       call audit_domain_tail(basis, state, quad%root_min, quad%root_side, res%tail_electrons)
       call err%clear(); return
@@ -295,7 +299,7 @@ contains
 
     !$omp parallel default(none) &
     !$omp shared(quad, part, basis, state, natom, nuc_charges, nuc_coords, nuc_has_beta, nb, nb_raw, dord, &
-    !$omp        lookup_ids, lookup_map, is_rep, use_sym, rank, nprocs, max_npts_c, &
+    !$omp        lookup_ids, lookup_map, is_rep, use_sym, rank, nprocs, max_npts_c, cache_rho, rho_tot_out, &
     !$omp        pa_tl, pb_tl, kt_tl, kl_tl, dip_tl, ven_tl, unass_tl, any_err, first_err) &
     !$omp private(tid, ic, q0, q1, idx_g, npts_c, ra, rb, ta, tb, la, lb, slot_c, q_loc, &
     !$omp         raw_slot, slot, w_q, rho_tot, tau_tot, lap_tot, k_tot, k, dist, r_cut, &
@@ -349,12 +353,19 @@ contains
             end do
           end if
         end if
-        if (.not. cell_needed) cycle
+        if (.not. cell_needed) then
+          if (cache_rho) then
+            call eval_density_batch(basis, state, quad%x(:, q0:q1), ra(1:npts_c), rb(1:npts_c))
+            rho_tot_out(q0:q1) = ra(1:npts_c) + rb(1:npts_c)
+          end if
+          cycle
+        end if
       end if
 
       call eval_density_batch(basis, state, quad%x(:, q0:q1), ra(1:npts_c), rb(1:npts_c), &
                               tau_a=ta(1:npts_c), tau_b=tb(1:npts_c), &
                               lap_a=la(1:npts_c), lap_b=lb(1:npts_c))
+      if (cache_rho) rho_tot_out(q0:q1) = ra(1:npts_c) + rb(1:npts_c)
 
       ! 1. Smooth 1e observables + cache slot_c(1:npts_c) once per cell for all far nuclei
       do q_loc = 1_i32, npts_c

@@ -2,6 +2,7 @@ module librsbint_octree
   use librsbint_kinds,      only: dp, i32, i64
   use librsbint_constants,  only: DEFAULT_NUC_H_TARGET
   use librsbint_errors,     only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
+  use librsbint_labels,     only: CLASS_OK, CLASS_OUTSIDE, BASIN_NONE
   use librsbint_cell,       only: octree_cell_t, octree_lookup_t, cell_make, OCTREE_MAX_LEVEL, &
                                   CELL_STATE_BOUNDARY, CELL_STATE_AMBIGUOUS, CELL_STATE_EXTERIOR, &
                                   octree_lookup_build_from_cells
@@ -30,15 +31,19 @@ contains
     call octree_lookup_build_from_cells(tree%root_min, tree%root_side, tree%ncells, tree%cells, lut)
   end subroutine octree_build_lookup
 
-  ! Initialize a cubic octree uniformly at init_level (2^init_level cells per axis)
-  subroutine octree_init_uniform(bbox_min, bbox_max, init_level, tree, err)
+  ! Initialize a cubic octree uniformly at init_level (2^init_level cells per axis).
+  ! When prune_outside=.true., drops empty level-init_level cubes completely outside [bbox_min, bbox_max]
+  ! (saves memory/work on elongated molecules and orthorhombic cells while preserving exact Morton codes).
+  subroutine octree_init_uniform(bbox_min, bbox_max, init_level, tree, err, prune_outside)
     real(dp),     intent(in)  :: bbox_min(3), bbox_max(3)
     integer(i32), intent(in)  :: init_level
     type(octree_t), intent(out) :: tree
     type(error_t),  intent(inout) :: err
+    logical,      intent(in), optional :: prune_outside
 
-    real(dp) :: center(3), spans(3), side
+    real(dp) :: center(3), spans(3), side, h_init, cmin(3), cmax(3)
     integer(i32) :: naxis, ix, iy, iz, idx, istat
+    logical :: do_prune
 
     if (init_level < 0_i32 .or. init_level > 6_i32) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "init_level must be in [0, 6]")
@@ -50,15 +55,34 @@ contains
       return
     end if
 
+    do_prune = .false.
+    if (present(prune_outside)) do_prune = prune_outside
+
     side   = maxval(spans)
     center = 0.5_dp * (bbox_min + bbox_max)
     tree%root_side = side
     tree%root_min  = center - 0.5_dp * side
     tree%max_level = init_level
 
-    naxis = ishft(1_i32, init_level)
-    tree%ncells = naxis * naxis * naxis
-    allocate(tree%cells(tree%ncells), stat=istat)
+    naxis  = ishft(1_i32, init_level)
+    h_init = side / real(naxis, dp)
+
+    idx = 0_i32
+    do iz = 0_i32, naxis - 1_i32
+      do iy = 0_i32, naxis - 1_i32
+        do ix = 0_i32, naxis - 1_i32
+          if (do_prune) then
+            cmin = tree%root_min + [real(ix, dp), real(iy, dp), real(iz, dp)] * h_init
+            cmax = cmin + h_init
+            if (any(cmax < bbox_min - 1.0e-12_dp) .or. any(cmin > bbox_max + 1.0e-12_dp)) cycle
+          end if
+          idx = idx + 1_i32
+        end do
+      end do
+    end do
+
+    tree%ncells = idx
+    allocate(tree%cells(max(1_i32, tree%ncells)), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate initial octree cells")
       return
@@ -68,6 +92,11 @@ contains
     do iz = 0_i32, naxis - 1_i32
       do iy = 0_i32, naxis - 1_i32
         do ix = 0_i32, naxis - 1_i32
+          if (do_prune) then
+            cmin = tree%root_min + [real(ix, dp), real(iy, dp), real(iz, dp)] * h_init
+            cmax = cmin + h_init
+            if (any(cmax < bbox_min - 1.0e-12_dp) .or. any(cmin > bbox_max + 1.0e-12_dp)) cycle
+          end if
           idx = idx + 1_i32
           tree%cells(idx) = cell_make(tree%root_min, tree%root_side, init_level, ix, iy, iz)
         end do
@@ -137,7 +166,7 @@ contains
     real(dp),              intent(in), optional :: nuc_h_targets(:)
     type(octree_lookup_t), intent(in), optional :: lut
 
-    integer(i32) :: i, cid, n_nuc, max_lvl, ntot, ix, iy, iz, idx, pos, sh, gx, gy, gz, n_uniq, istat
+    integer(i32) :: i, cid, n_nuc, max_lvl, ntot, pos, sh, gx, gy, gz, n_uniq, istat
     integer(i32) :: st_sts(27)
     integer(i64) :: st_bids(27)
     real(dp)     :: h_fine
@@ -199,106 +228,226 @@ contains
       return
     end if
 
-    ! Stencil vertex deduplication across all n_work cells on common half-cell lattice at max_lvl
-    max_lvl = 0_i32
-    do i = 1_i32, n_work
-      if (has_idx) then
-        cid = indices(i)
-      else
-        cid = i
-      end if
-      if (cells(cid)%level > max_lvl) max_lvl = cells(cid)%level
-      if (has_nuc) then
-        call mark_cell_nuclei(cells(cid), nuc_coords=nuc_coords, nuc_h_targets=h_loc)
-      else
-        call mark_cell_nuclei(cells(cid))
-      end if
-    end do
+    ! Two-stage stencil vertex deduplication across all n_work cells on common half-cell lattice:
+    !   Stage 1: deduplicate & classify ONLY the 9 corner+center vertices per cell. Any cell whose
+    !            9 vertices already disagree is immediately BOUNDARY/AMBIGUOUS (skips 18 edge/face pts!).
+    !   Stage 2: only candidate uniform cells evaluate their remaining 18 edge/face midpoints to
+    !            certify CELL_STATE_INTERIOR / CELL_STATE_EXTERIOR.
+    block
+      integer(i32), parameter :: C9_OFF(3, 9) = reshape([ &
+        0,0,0,  2,0,0,  0,2,0,  2,2,0,  0,0,2,  2,0,2,  0,2,2,  2,2,2,  1,1,1 ], [3, 9])
+      integer(i32), parameter :: C9_ST_IDX(9) = [1, 3, 7, 9, 19, 21, 25, 27, 14]
+      integer(i32), parameter :: E18_OFF(3, 18) = reshape([ &
+        1,0,0,  0,1,0,  1,1,0,  2,1,0,  1,2,0, &
+        0,0,1,  1,0,1,  2,0,1,  0,1,1,  2,1,1,  0,2,1,  1,2,1,  2,2,1, &
+        1,0,2,  0,1,2,  1,1,2,  2,1,2,  1,2,2 ], [3, 18])
+      integer(i32), parameter :: E18_ST_IDX(18) = [ &
+        2, 4, 5, 6, 8,  10, 11, 12, 13, 15, 16, 17, 18,  20, 22, 23, 24, 26 ]
 
-    ntot = 27_i32 * n_work
-    allocate(keys(ntot), perm(ntot), slot_to_uniq(ntot), stat=istat)
-    if (istat /= 0) then
-      deallocate(h_loc)
-      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate stencil deduplication arrays")
-      return
-    end if
+      integer(i32) :: k9, n_cand, icand, st_s
+      integer(i64) :: b_first, b_cur
+      integer(i32), allocatable :: cand_list(:), c9_sts(:,:)
+      integer(i64), allocatable :: c9_bids(:,:)
+      logical :: mixed_9, amb_9, any_ok_9, any_out_9
 
-    pos = 0_i32
-    do i = 1_i32, n_work
-      if (has_idx) then
-        cid = indices(i)
-      else
-        cid = i
+      max_lvl = 0_i32
+      do i = 1_i32, n_work
+        cid = merge(indices(i), i, has_idx)
+        if (cells(cid)%level > max_lvl) max_lvl = cells(cid)%level
+        if (has_nuc) then
+          call mark_cell_nuclei(cells(cid), nuc_coords=nuc_coords, nuc_h_targets=h_loc)
+        else
+          call mark_cell_nuclei(cells(cid))
+        end if
+      end do
+      h_fine = root_side / real(ishft(1_i64, max_lvl + 1_i32), dp)
+
+      ! Stage 1: 9 corner + center points per cell
+      ntot = 9_i32 * n_work
+      allocate(keys(ntot), perm(ntot), slot_to_uniq(ntot), &
+               c9_bids(9, n_work), c9_sts(9, n_work), cand_list(n_work), stat=istat)
+      if (istat /= 0) then
+        deallocate(h_loc)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate stage-1 stencil deduplication arrays")
+        return
       end if
-      sh  = max_lvl - cells(cid)%level
-      do iz = 0_i32, 2_i32
-        gz = ishft(2_i32 * cells(cid)%iz + iz, sh)
-        do iy = 0_i32, 2_i32
-          gy = ishft(2_i32 * cells(cid)%iy + iy, sh)
-          do ix = 0_i32, 2_i32
-            gx = ishft(2_i32 * cells(cid)%ix + ix, sh)
+
+      pos = 0_i32
+      do i = 1_i32, n_work
+        cid = merge(indices(i), i, has_idx)
+        sh  = max_lvl - cells(cid)%level
+        do k9 = 1_i32, 9_i32
+          gx = ishft(2_i32 * cells(cid)%ix + C9_OFF(1, k9), sh)
+          gy = ishft(2_i32 * cells(cid)%iy + C9_OFF(2, k9), sh)
+          gz = ishft(2_i32 * cells(cid)%iz + C9_OFF(3, k9), sh)
+          pos = pos + 1_i32
+          keys(pos) = pack_vertex_key(gx, gy, gz)
+          perm(pos) = pos
+        end do
+      end do
+
+      call sort_keys_idx(keys, perm, ntot)
+      n_uniq = 0_i32
+      do i = 1_i32, ntot
+        if (i == 1_i32) then
+          n_uniq = 1_i32
+        else if (keys(i) /= keys(i - 1_i32)) then
+          n_uniq = n_uniq + 1_i32
+        end if
+        slot_to_uniq(perm(i)) = n_uniq
+      end do
+
+      allocate(uniq_pts(3, n_uniq), uniq_bids(n_uniq), uniq_confs(n_uniq), uniq_sts(n_uniq), stat=istat)
+      if (istat /= 0) then
+        deallocate(h_loc, keys, perm, slot_to_uniq, c9_bids, c9_sts, cand_list)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate stage-1 unique stencil buffers")
+        return
+      end if
+
+      n_uniq = 0_i32
+      do i = 1_i32, ntot
+        if (i == 1_i32 .or. keys(i) /= keys(max(1_i32, i - 1_i32))) then
+          n_uniq = n_uniq + 1_i32
+          gx = int(iand(keys(i), int(z'1FFFFF', i64)), i32)
+          gy = int(iand(ishft(keys(i), -21), int(z'1FFFFF', i64)), i32)
+          gz = int(iand(ishft(keys(i), -42), int(z'1FFFFF', i64)), i32)
+          uniq_pts(1, n_uniq) = root_min(1) + real(gx, dp) * h_fine
+          uniq_pts(2, n_uniq) = root_min(2) + real(gy, dp) * h_fine
+          uniq_pts(3, n_uniq) = root_min(3) + real(gz, dp) * h_fine
+        end if
+      end do
+
+      call classify_points_batch(part, uniq_pts, uniq_bids, uniq_confs, uniq_sts, err, lut=lut)
+      if (.not. err%is_ok()) then
+        deallocate(h_loc, keys, perm, slot_to_uniq, c9_bids, c9_sts, cand_list, &
+                   uniq_pts, uniq_bids, uniq_confs, uniq_sts)
+        return
+      end if
+
+      n_cand = 0_i32
+      do i = 1_i32, n_work
+        cid = merge(indices(i), i, has_idx)
+        pos = 9_i32 * (i - 1_i32)
+        b_first   = -99_i64
+        mixed_9   = .false.
+        amb_9     = .false.
+        any_ok_9  = .false.
+        any_out_9 = .false.
+        do k9 = 1_i32, 9_i32
+          b_cur = uniq_bids(slot_to_uniq(pos + k9))
+          st_s  = uniq_sts(slot_to_uniq(pos + k9))
+          c9_bids(k9, i) = b_cur
+          c9_sts(k9, i)  = st_s
+          if (st_s == CLASS_OK .and. b_cur > 0_i64) then
+            any_ok_9 = .true.
+            if (b_first == -99_i64) then
+              b_first = b_cur
+            else if (b_cur /= b_first) then
+              mixed_9 = .true.
+            end if
+          else if (st_s == CLASS_OUTSIDE) then
+            any_out_9 = .true.
+          else
+            amb_9 = .true.
+          end if
+        end do
+
+        if (amb_9) then
+          cells(cid)%state    = CELL_STATE_AMBIGUOUS
+          cells(cid)%basin_id = BASIN_NONE
+        else if (mixed_9 .or. (any_ok_9 .and. any_out_9)) then
+          cells(cid)%state    = CELL_STATE_BOUNDARY
+          cells(cid)%basin_id = BASIN_NONE
+        else
+          n_cand = n_cand + 1_i32
+          cand_list(n_cand) = i
+        end if
+      end do
+      deallocate(keys, perm, slot_to_uniq, uniq_pts, uniq_bids, uniq_confs, uniq_sts)
+
+      ! Stage 2: only candidate uniform cells evaluate their 18 edge/face midpoints
+      if (n_cand > 0_i32) then
+        ntot = 18_i32 * n_cand
+        allocate(keys(ntot), perm(ntot), slot_to_uniq(ntot), stat=istat)
+        if (istat /= 0) then
+          deallocate(h_loc, c9_bids, c9_sts, cand_list)
+          call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate stage-2 stencil arrays")
+          return
+        end if
+
+        pos = 0_i32
+        do icand = 1_i32, n_cand
+          i   = cand_list(icand)
+          cid = merge(indices(i), i, has_idx)
+          sh  = max_lvl - cells(cid)%level
+          do k9 = 1_i32, 18_i32
+            gx = ishft(2_i32 * cells(cid)%ix + E18_OFF(1, k9), sh)
+            gy = ishft(2_i32 * cells(cid)%iy + E18_OFF(2, k9), sh)
+            gz = ishft(2_i32 * cells(cid)%iz + E18_OFF(3, k9), sh)
             pos = pos + 1_i32
             keys(pos) = pack_vertex_key(gx, gy, gz)
             perm(pos) = pos
           end do
         end do
-      end do
-    end do
 
-    call sort_keys_idx(keys, perm, ntot)
+        call sort_keys_idx(keys, perm, ntot)
+        n_uniq = 0_i32
+        do i = 1_i32, ntot
+          if (i == 1_i32) then
+            n_uniq = 1_i32
+          else if (keys(i) /= keys(i - 1_i32)) then
+            n_uniq = n_uniq + 1_i32
+          end if
+          slot_to_uniq(perm(i)) = n_uniq
+        end do
 
-    n_uniq = 0_i32
-    do i = 1_i32, ntot
-      if (i == 1_i32) then
-        n_uniq = 1_i32
-      else if (keys(i) /= keys(i - 1_i32)) then
-        n_uniq = n_uniq + 1_i32
+        allocate(uniq_pts(3, n_uniq), uniq_bids(n_uniq), uniq_confs(n_uniq), uniq_sts(n_uniq), stat=istat)
+        if (istat /= 0) then
+          deallocate(h_loc, c9_bids, c9_sts, cand_list, keys, perm, slot_to_uniq)
+          call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate stage-2 unique stencil buffers")
+          return
+        end if
+
+        n_uniq = 0_i32
+        do i = 1_i32, ntot
+          if (i == 1_i32 .or. keys(i) /= keys(max(1_i32, i - 1_i32))) then
+            n_uniq = n_uniq + 1_i32
+            gx = int(iand(keys(i), int(z'1FFFFF', i64)), i32)
+            gy = int(iand(ishft(keys(i), -21), int(z'1FFFFF', i64)), i32)
+            gz = int(iand(ishft(keys(i), -42), int(z'1FFFFF', i64)), i32)
+            uniq_pts(1, n_uniq) = root_min(1) + real(gx, dp) * h_fine
+            uniq_pts(2, n_uniq) = root_min(2) + real(gy, dp) * h_fine
+            uniq_pts(3, n_uniq) = root_min(3) + real(gz, dp) * h_fine
+          end if
+        end do
+
+        call classify_points_batch(part, uniq_pts, uniq_bids, uniq_confs, uniq_sts, err, lut=lut)
+        if (.not. err%is_ok()) then
+          deallocate(h_loc, c9_bids, c9_sts, cand_list, keys, perm, slot_to_uniq, &
+                     uniq_pts, uniq_bids, uniq_confs, uniq_sts)
+          return
+        end if
+
+        do icand = 1_i32, n_cand
+          i   = cand_list(icand)
+          cid = merge(indices(i), i, has_idx)
+          do k9 = 1_i32, 9_i32
+            st_bids(C9_ST_IDX(k9)) = c9_bids(k9, i)
+            st_sts(C9_ST_IDX(k9))  = c9_sts(k9, i)
+          end do
+          pos = 18_i32 * (icand - 1_i32)
+          do k9 = 1_i32, 18_i32
+            st_bids(E18_ST_IDX(k9)) = uniq_bids(slot_to_uniq(pos + k9))
+            st_sts(E18_ST_IDX(k9))  = uniq_sts(slot_to_uniq(pos + k9))
+          end do
+          call finalize_cell_from_stencil(part, cells(cid), st_bids, st_sts)
+        end do
+
+        deallocate(keys, perm, slot_to_uniq, uniq_pts, uniq_bids, uniq_confs, uniq_sts)
       end if
-      slot_to_uniq(perm(i)) = n_uniq
-    end do
 
-    allocate(uniq_pts(3, n_uniq), uniq_bids(n_uniq), uniq_confs(n_uniq), uniq_sts(n_uniq), stat=istat)
-    if (istat /= 0) then
-      deallocate(h_loc, keys, perm, slot_to_uniq)
-      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate unique stencil point buffers")
-      return
-    end if
-
-    h_fine = root_side / real(ishft(1_i64, max_lvl + 1_i32), dp)
-    n_uniq = 0_i32
-    do i = 1_i32, ntot
-      if (i == 1_i32 .or. keys(i) /= keys(max(1_i32, i - 1_i32))) then
-        n_uniq = n_uniq + 1_i32
-        gx = int(iand(keys(i), int(z'1FFFFF', i64)), i32)
-        gy = int(iand(ishft(keys(i), -21), int(z'1FFFFF', i64)), i32)
-        gz = int(iand(ishft(keys(i), -42), int(z'1FFFFF', i64)), i32)
-        uniq_pts(1, n_uniq) = root_min(1) + real(gx, dp) * h_fine
-        uniq_pts(2, n_uniq) = root_min(2) + real(gy, dp) * h_fine
-        uniq_pts(3, n_uniq) = root_min(3) + real(gz, dp) * h_fine
-      end if
-    end do
-
-    call classify_points_batch(part, uniq_pts, uniq_bids, uniq_confs, uniq_sts, err, lut=lut)
-    if (.not. err%is_ok()) then
-      deallocate(h_loc, keys, perm, slot_to_uniq, uniq_pts, uniq_bids, uniq_confs, uniq_sts)
-      return
-    end if
-
-    do i = 1_i32, n_work
-      if (has_idx) then
-        cid = indices(i)
-      else
-        cid = i
-      end if
-      pos = 27_i32 * (i - 1_i32)
-      do idx = 1_i32, 27_i32
-        st_bids(idx) = uniq_bids(slot_to_uniq(pos + idx))
-        st_sts(idx)  = uniq_sts(slot_to_uniq(pos + idx))
-      end do
-      call finalize_cell_from_stencil(part, cells(cid), st_bids, st_sts)
-    end do
-
-    deallocate(h_loc, keys, perm, slot_to_uniq, uniq_pts, uniq_bids, uniq_confs, uniq_sts)
+      deallocate(h_loc, c9_bids, c9_sts, cand_list)
+    end block
     call err%clear()
   end subroutine classify_cells_parallel
 

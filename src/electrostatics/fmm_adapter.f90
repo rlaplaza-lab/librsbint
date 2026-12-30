@@ -6,7 +6,7 @@ module librsbint_fmm_adapter
   use librsbint_build_info,  only: LIBRSBINT_HAS_FMM3D
   use librsbint_utils,       only: build_point_slot_map
   use librsbint_cell,        only: CELL_KIND_BETA_SPHERE
-  use librsbint_beta_sphere, only: BETA_NPTS, beta_coulomb_kernel_t, &
+  use librsbint_beta_sphere, only: BETA_N_TIERS, beta_tier_from_npts, beta_coulomb_kernel_t, &
                                    beta_sphere_self_coulomb_cont, beta_sphere_ext_coulomb_mat, &
                                    beta_sphere_self_coulomb_cont_batch, beta_sphere_ext_coulomb_cont_batch
   use librsbint_adaptive,    only: quadrature_t
@@ -23,7 +23,7 @@ module librsbint_fmm_adapter
   implicit none
   private
 
-  integer(i64), parameter, public :: SMALL_SUPPORT_DIRECT_CUTOFF = 1024_i64
+  integer(i64), parameter, public :: SMALL_SUPPORT_DIRECT_CUTOFF = 4096_i64
   real(dp),     parameter         :: DEFAULT_CHARGE_SCREEN       = 1.0e-16_dp
   real(dp),     parameter         :: FMM_EPS_MIN                 = 1.0e-14_dp
   real(dp),     parameter         :: FMM_EPS_MAX                 = 1.0e-1_dp
@@ -190,12 +190,12 @@ contains
     call err%clear()
   end subroutine fmm_contract_single_density
 
-  ! Add exact continuous l<=5 beta-sphere self + exterior (octree & other beta-spheres) Coulomb terms.
+  ! Add exact continuous tiered beta-sphere self + exterior (octree & other beta-spheres) Coulomb terms.
   ! Keeps all exponentially-clustered nuclear beta-sphere nodes OUT of FMM3D for 3-5x speedup!
-  subroutine add_beta_sphere_coulomb_single(bk, quad, f_vals, g_vals, slot_of_pt, cell_active, &
+  subroutine add_beta_sphere_coulomb_single(bks, quad, f_vals, g_vals, slot_of_pt, cell_active, &
                                             nb, scale_fac, out_mat, rank_in, nprocs_in, pair_skip, &
                                             src_basin_mask)
-    type(beta_coulomb_kernel_t), intent(in)    :: bk
+    type(beta_coulomb_kernel_t), intent(in)    :: bks(BETA_N_TIERS)
     type(quadrature_t),          intent(in)    :: quad
     real(dp),                    intent(in)    :: f_vals(:), g_vals(:), scale_fac
     integer(i32),                intent(in)    :: slot_of_pt(:), nb
@@ -205,21 +205,21 @@ contains
     logical,                     intent(in), optional :: pair_skip(nb, nb)
     logical,                     intent(in), optional :: src_basin_mask(:)
 
-    integer(i32) :: nc, nt, tid, ib, ie, sa, n_ext, rank, nprocs, k_b, a, b
+    integer(i32) :: nc, nt, tid, ib, ie, sa, n_ext, rank, nprocs, k_b, a, b, bt, n_b
     integer(i64) :: b0, b1, e0, e1
     real(dp) :: b_ctr(3), b_rad, val
     real(dp), allocatable :: j_beta(:,:), j_tl(:,:,:), fb_eff(:), gb_eff(:)
     logical,  allocatable :: cell_has_rep(:)
     logical :: has_pou, sa_is_rep
 
-    if (.not. bk%ready .or. nb <= 0_i32 .or. quad%ncells <= 0_i32) return
+    if (nb <= 0_i32 .or. quad%ncells <= 0_i32) return
     rank   = 0_i32; if (present(rank_in))   rank   = rank_in
     nprocs = 1_i32; if (present(nprocs_in)) nprocs = max(1_i32, nprocs_in)
     has_pou = allocated(quad%pou_w)
 
     nc = quad%ncells
     nt = max(1_i32, omp_max_threads_safe())
-    allocate(j_beta(nb, nb), j_tl(nb, nb, nt), fb_eff(BETA_NPTS), gb_eff(BETA_NPTS), cell_has_rep(nc))
+    allocate(j_beta(nb, nb), j_tl(nb, nb, nt), cell_has_rep(nc))
     call symmetry_build_cell_rep_mask(nc, quad%cell_offsets, slot_of_pt, nb, &
                                       cell_has_rep, src_basin_mask)
     j_beta = 0.0_dp
@@ -231,13 +231,17 @@ contains
       if (mod(k_b - 1_i32, nprocs) /= rank) cycle
       if (.not. cell_active(ib)) cycle
       b0 = quad%cell_offsets(ib); b1 = quad%cell_offsets(ib + 1_i32) - 1_i64
-      if (int(b1 - b0 + 1_i64, i32) /= BETA_NPTS) cycle
+      n_b = int(b1 - b0 + 1_i64, i32)
+      bt  = beta_tier_from_npts(n_b)
+      if (bt < 1_i32 .or. bt > BETA_N_TIERS) cycle
+      if (.not. bks(bt)%ready) cycle
       sa = slot_of_pt(b0)
       if (sa <= 0_i32 .or. sa > nb) cycle
       sa_is_rep = cell_has_rep(ib)
 
       b_ctr = 0.5_dp * (quad%cells(ib)%xmin + quad%cells(ib)%xmax)
       b_rad = 0.5_dp * quad%cells(ib)%side
+      allocate(fb_eff(n_b), gb_eff(n_b))
       if (has_pou) then
         fb_eff = f_vals(b0:b1) * quad%pou_w(b0:b1)
         gb_eff = g_vals(b0:b1) * quad%pou_w(b0:b1)
@@ -246,13 +250,13 @@ contains
         gb_eff = g_vals(b0:b1)
       end if
       if (sa_is_rep) then
-        val = beta_sphere_self_coulomb_cont(bk, b_rad, fb_eff, gb_eff)
+        val = beta_sphere_self_coulomb_cont(bks(bt), b_rad, fb_eff, gb_eff)
         j_beta(sa, sa) = j_beta(sa, sa) + val
       end if
 
       j_tl = 0.0_dp
       !$omp parallel default(none) &
-      !$omp shared(bk, quad, f_vals, g_vals, fb_eff, gb_eff, slot_of_pt, cell_active, cell_has_rep, &
+      !$omp shared(bks, bt, quad, f_vals, g_vals, fb_eff, gb_eff, slot_of_pt, cell_active, cell_has_rep, &
       !$omp        sa_is_rep, nc, ib, b_ctr, b_rad, sa, j_tl) &
       !$omp private(tid, ie, e0, e1, n_ext)
       tid = omp_thread_num_safe() + 1_i32
@@ -264,7 +268,7 @@ contains
         e0 = quad%cell_offsets(ie); e1 = quad%cell_offsets(ie + 1_i32) - 1_i64
         n_ext = int(e1 - e0 + 1_i64, i32)
         if (n_ext <= 0_i32) cycle
-        call beta_sphere_ext_coulomb_mat(bk, b_ctr, b_rad, fb_eff, gb_eff, &
+        call beta_sphere_ext_coulomb_mat(bks(bt), b_ctr, b_rad, fb_eff, gb_eff, &
                                          n_ext, quad%x(:, e0:e1), quad%w(e0:e1), &
                                          f_vals(e0:e1), g_vals(e0:e1), &
                                          slot_of_pt(e0:e1), sa, j_tl(:, :, tid))
@@ -275,6 +279,7 @@ contains
       do tid = 1_i32, nt
         j_beta = j_beta + j_tl(:, :, tid)
       end do
+      deallocate(fb_eff, gb_eff)
     end do
 
     if (present(pair_skip)) then
@@ -286,13 +291,13 @@ contains
     else
       out_mat = out_mat + scale_fac * j_beta
     end if
-    deallocate(j_beta, j_tl, fb_eff, gb_eff, cell_has_rep)
+    deallocate(j_beta, j_tl, cell_has_rep)
   end subroutine add_beta_sphere_coulomb_single
 
-  ! Batched exact continuous l<=5 beta-sphere self + exterior Coulomb for K symmetric pair densities.
-  subroutine add_beta_sphere_coulomb_batch(bk, quad, n_pairs, pair_vals, pair_w, cell_mask, &
+  ! Batched exact continuous tiered beta-sphere self + exterior Coulomb for K symmetric pair densities.
+  subroutine add_beta_sphere_coulomb_batch(bks, quad, n_pairs, pair_vals, pair_w, cell_mask, &
                                            slot_of_pt, nb, out_mat, src_basin_mask)
-    type(beta_coulomb_kernel_t), intent(in)    :: bk
+    type(beta_coulomb_kernel_t), intent(in)    :: bks(BETA_N_TIERS)
     type(quadrature_t),          intent(in)    :: quad
     integer(i32),                intent(in)    :: n_pairs, nb
     real(dp),                    intent(in)    :: pair_vals(quad%nq, n_pairs), pair_w(n_pairs)
@@ -301,7 +306,7 @@ contains
     real(dp),                    intent(inout) :: out_mat(nb, nb)
     logical,                     intent(in), optional :: src_basin_mask(:)
 
-    integer(i32) :: nc, nt, tid, ib, ie, sa, n_ext, k, k_act
+    integer(i32) :: nc, nt, tid, ib, ie, sa, n_ext, k, k_act, bt, n_b
     integer(i64) :: b0, b1, e0, e1
     real(dp) :: b_ctr(3), b_rad, val
     integer(i32), allocatable :: k_list(:)
@@ -309,7 +314,7 @@ contains
     logical,      allocatable :: cell_has_rep(:)
     logical :: sa_is_rep
 
-    if (.not. bk%ready .or. n_pairs <= 0_i32 .or. nb <= 0_i32 .or. quad%ncells <= 0_i32) return
+    if (n_pairs <= 0_i32 .or. nb <= 0_i32 .or. quad%ncells <= 0_i32) return
     nc = quad%ncells
     nt = max(1_i32, omp_max_threads_safe())
     allocate(j_tl(nb, nb, nt), k_list(n_pairs), w_act(n_pairs), cell_has_rep(nc))
@@ -319,7 +324,10 @@ contains
     do ib = 1_i32, nc
       if (quad%cells(ib)%cell_kind /= CELL_KIND_BETA_SPHERE) cycle
       b0 = quad%cell_offsets(ib); b1 = quad%cell_offsets(ib + 1_i32) - 1_i64
-      if (int(b1 - b0 + 1_i64, i32) /= BETA_NPTS) cycle
+      n_b = int(b1 - b0 + 1_i64, i32)
+      bt  = beta_tier_from_npts(n_b)
+      if (bt < 1_i32 .or. bt > BETA_N_TIERS) cycle
+      if (.not. bks(bt)%ready) cycle
       sa = slot_of_pt(b0)
       if (sa <= 0_i32 .or. sa > nb) cycle
       sa_is_rep = cell_has_rep(ib)
@@ -334,7 +342,7 @@ contains
 
       b_ctr = 0.5_dp * (quad%cells(ib)%xmin + quad%cells(ib)%xmax)
       b_rad = 0.5_dp * quad%cells(ib)%side
-      allocate(fb_mat(BETA_NPTS, k_act))
+      allocate(fb_mat(n_b, k_act))
       do k = 1_i32, k_act
         if (allocated(quad%pou_w)) then
           fb_mat(:, k) = pair_vals(b0:b1, k_list(k)) * quad%pou_w(b0:b1)
@@ -343,13 +351,13 @@ contains
         end if
       end do
       if (sa_is_rep) then
-        val = beta_sphere_self_coulomb_cont_batch(bk, b_rad, k_act, fb_mat, w_act(1:k_act))
+        val = beta_sphere_self_coulomb_cont_batch(bks(bt), b_rad, k_act, fb_mat, w_act(1:k_act))
         out_mat(sa, sa) = out_mat(sa, sa) + val
       end if
 
       j_tl = 0.0_dp
       !$omp parallel default(none) &
-      !$omp shared(bk, quad, pair_vals, cell_mask, cell_has_rep, sa_is_rep, slot_of_pt, nc, ib, b_ctr, b_rad, sa, &
+      !$omp shared(bks, bt, quad, pair_vals, cell_mask, cell_has_rep, sa_is_rep, slot_of_pt, nc, ib, b_ctr, b_rad, sa, &
       !$omp        k_act, k_list, w_act, fb_mat, j_tl) &
       !$omp private(tid, ie, e0, e1, n_ext, k, fe_mat)
       tid = omp_thread_num_safe() + 1_i32
@@ -370,7 +378,7 @@ contains
             fe_mat(:, k) = 0.0_dp
           end if
         end do
-        call beta_sphere_ext_coulomb_cont_batch(bk, b_ctr, b_rad, n_ext, &
+        call beta_sphere_ext_coulomb_cont_batch(bks(bt), b_ctr, b_rad, n_ext, &
                                                 quad%x(:, e0:e1), quad%w(e0:e1), &
                                                 slot_of_pt(e0:e1), sa, k_act, &
                                                 fb_mat, fe_mat, w_act(1:k_act), j_tl(:, :, tid))
@@ -568,7 +576,7 @@ contains
         end if
         if (err%is_ok()) then
           t0 = wall_time_sec()
-          call add_beta_sphere_coulomb_single(kern_ptr%beta_kern, quad, f_vals, g_vals, slot_of_pt, &
+          call add_beta_sphere_coulomb_single(kern_ptr%beta_kerns, quad, f_vals, g_vals, slot_of_pt, &
                                               cell_active, nb, 1.0_dp, j_matrix, &
                                               rank_in=rank, nprocs_in=nprocs, pair_skip=pair_skip, &
                                               src_basin_mask=src_basin_mask)
@@ -590,7 +598,7 @@ contains
         end if
         if (err%is_ok()) then
           t0 = wall_time_sec()
-          call add_beta_sphere_coulomb_single(kern_ptr%beta_kern, quad, f_vals, g_vals, slot_of_pt, &
+          call add_beta_sphere_coulomb_single(kern_ptr%beta_kerns, quad, f_vals, g_vals, slot_of_pt, &
                                               cell_active, nb, 1.0_dp, j_matrix, &
                                               rank_in=rank, nprocs_in=nprocs, &
                                               src_basin_mask=src_basin_mask)
@@ -825,7 +833,7 @@ contains
           end if
         end do
         !$omp end parallel do
-        if (has_beta) call add_beta_sphere_coulomb_single(kern_ptr%beta_kern, quad, p_vals, p_vals, &
+        if (has_beta) call add_beta_sphere_coulomb_single(kern_ptr%beta_kerns, quad, p_vals, p_vals, &
                                                           slot_masked, cell_active, nb, 1.0_dp, j_tl(:, :, 1), &
                                                           src_basin_mask=src_basin_mask)
         if (run_nf) call eval_nearfield_diff_single(kern_ptr, graph_ptr, quad, p_vals, p_vals, &
@@ -833,7 +841,7 @@ contains
                                                     src_basin_mask=src_basin_mask)
         deallocate(slot_masked)
       else
-        if (has_beta) call add_beta_sphere_coulomb_single(kern_ptr%beta_kern, quad, p_vals, p_vals, &
+        if (has_beta) call add_beta_sphere_coulomb_single(kern_ptr%beta_kerns, quad, p_vals, p_vals, &
                                                           slot_of_pt, cell_active, nb, 1.0_dp, j_tl(:, :, 1), &
                                                           src_basin_mask=src_basin_mask)
         if (run_nf) call eval_nearfield_diff_single(kern_ptr, graph_ptr, quad, p_vals, p_vals, &
@@ -1129,7 +1137,7 @@ contains
     !$omp end parallel do
 
     if (has_beta) then
-      call add_beta_sphere_coulomb_batch(kern_ptr%beta_kern, quad, n_pairs, pair_vals, &
+      call add_beta_sphere_coulomb_batch(kern_ptr%beta_kerns, quad, n_pairs, pair_vals, &
                                          pair_weights, cell_mask, slot_of_pt, nb, out_mat, &
                                          src_basin_mask=src_basin_mask)
       do ic = 1_i32, nc

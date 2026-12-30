@@ -155,7 +155,7 @@ def test_aim_elf_describe_lih(lih_sto3g_rhf) -> None:
 def test_posthoc_dft_group_lih(lih_pbe0_rks) -> None:
     """Post-hoc Results.group(...) on atomic-scaled PBE0 DFT-IQA + max_basins guard."""
     mol, mf_ks = lih_pbe0_rks
-    expected_be = "fmm" if lr.features()["fmm3d"] else "direct"
+    expected_be = "octree_fmm"
 
     with lr.from_pyscf(mol, mf_ks) as wf_ks, wf_ks.partition("aim", ngrid_axis=9) as aim:
         with pytest.raises(ValueError, match="exceeding max_basins=1"):

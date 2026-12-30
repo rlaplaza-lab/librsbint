@@ -14,7 +14,7 @@ from ._common import (
     write_hdf5_provenance,
     write_hdf5_strings,
 )
-from ._ffi import _OwnedHandle, check_status, features, get_ffi_and_lib
+from ._ffi import _OwnedHandle, check_status, get_ffi_and_lib
 from .basins import Partition, _unpack_wf_and_partition, _unpack_wf_or_sbs
 from .model import ElectronicState, GaussianBasis
 from .results import _FluctuationMixin, compute_population_fluctuations, format_delocalization_table
@@ -51,13 +51,15 @@ GRID_QUALITY_PRESETS: dict[str, dict[str, int | float]] = {
 
 
 def resolve_backend(backend: str) -> str:
-    """Resolve ``'auto'`` to ``'fmm'`` (when FMM3D is built) or ``'direct'``."""
+    """Resolve ``'auto'`` to native ``'octree_fmm'`` (Cell-Level Octree FMM)."""
     key = backend.strip().lower()
     if key == "auto":
-        return "fmm" if features()["fmm3d"] else "direct"
-    if key in ("direct", "fmm"):
+        return "octree_fmm"
+    if key in ("direct", "fmm", "octree_fmm"):
         return key
-    raise ValueError(f"Unknown backend {backend!r}; expected 'auto', 'direct', or 'fmm'")
+    raise ValueError(
+        f"Unknown backend {backend!r}; expected 'auto', 'octree_fmm', 'fmm', or 'direct'"
+    )
 
 
 def _check_max_basins(out_nb: int, max_basins: int, caller: str) -> int:
@@ -273,17 +275,17 @@ def coulomb_matrix(
     state: ElectronicState,
     *,
     backend: str = "auto",
-    eps_fmm: float = 1e-7,
+    eps_fmm: float = 5e-6,
     use_multipoles: bool = True,
     symmetry: BasinSymmetry | None = None,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float | str | bool]:
-    """Compute basin Coulomb matrix J_AB using ``'auto'``, ``'direct'``, or ``'fmm'`` backend."""
+    """Compute basin Coulomb matrix J_AB using ``octree_fmm``, ``fmm``, or ``direct``."""
     from .symmetry import active_basin_symmetry
 
     ffi, lib = get_ffi_and_lib()
     resolved = resolve_backend(backend)
-    b_map = {"direct": 0, "fmm": 1}
+    b_map = {"direct": 0, "fmm": 1, "octree_fmm": 2}
     check_status(
         lib.librsbint_set_advanced_options(-1, -1, -1, -1, 1 if use_multipoles else 0, -1, -1, -1.0)
     )

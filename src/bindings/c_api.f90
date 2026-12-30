@@ -40,6 +40,8 @@ module librsbint_c_api
   use librsbint_nearfield,  only: nearfield_kernel_t, nearfield_kernel_init, &
                                   nearfield_graph_t, nearfield_graph_build
   use librsbint_coulomb_direct, only: compute_direct_coulomb_matrix
+  use librsbint_cell_fmm,       only: cell_fmm_tree_t, cell_fmm_tree_build, cell_fmm_tree_destroy, &
+                                      compute_cell_fmm_coulomb_matrix
   use librsbint_fmm_adapter,    only: compute_fmm_coulomb_matrix
   use librsbint_orbital_products, only: compute_basin_overlaps_and_deloc
   use librsbint_exchange_hf,    only: compute_hf_exchange_matrix
@@ -1191,6 +1193,7 @@ contains
 
     call build_adaptive_quadrature(part, bmin, bmax, quad, err, &
                                    fld=rho_fld, nuc_coords=sys%coords, &
+                                   nuc_charges=sys%nuclear_charges, &
                                    nuc_h_targets=nuc_h(1:bas%natom), &
                                    atol=real(atol, dp), rtol=real(rtol, dp), &
                                    init_level=int(init_level, i32), max_depth=int(max_depth, i32), &
@@ -1198,7 +1201,8 @@ contains
                                    rule_family=global_cfg%rule_family, &
                                    cutcell_mode=global_cfg%cutcell_mode, &
                                    use_beta_spheres=global_cfg%use_beta_spheres, &
-                                   use_tail_frusta=global_cfg%use_tail_frusta)
+                                   use_tail_frusta=global_cfg%use_tail_frusta, &
+                                   mpi_ctx=global_mpi_ctx)
     deallocate(nuc_h)
     if (.not. err%is_ok()) then
       deallocate(quad); rc = fail_rc(err); return
@@ -1601,10 +1605,11 @@ contains
     type(iqa_results_t)          :: iqa
     type(perf_counters_t)        :: perf
     type(error_t) :: err
-    real(dp), allocatable :: j_loc(:,:), x_loc(:,:), loc_loc(:), deloc_loc(:,:)
+    real(dp), allocatable :: j_loc(:,:), x_loc(:,:), loc_loc(:), deloc_loc(:,:), rho_cache(:)
     integer(i32), allocatable :: slot_map(:)
     real(dp) :: t0, t1, t1e0, rss
     integer(i32) :: nb, ncopy, a, b
+    logical :: can_cache_rho
 
     call clear_last_error()
     out_nbasins = 0_c_int32_t
@@ -1620,14 +1625,23 @@ contains
                             q, part, sys, bas, st, err)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
+    can_cache_rho = (q%nq > 0_i64 .and. (.not. global_mpi_ctx%enabled .or. global_mpi_ctx%nprocs <= 1_i32))
+    allocate(rho_cache(merge(q%nq, 0_i64, can_cache_rho)))
     t1e0 = wall_time_sec()
-    call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err)
+    call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err, &
+                                      rho_tot_out=rho_cache)
     perf%t_1e = wall_time_sec() - t1e0
-    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    if (.not. err%is_ok()) then
+      deallocate(rho_cache)
+      rc = fail_rc(err); return
+    end if
 
     nb = res1e%nbasins
     out_nbasins = int(nb, c_int32_t)
-    if (nb == 0_i32) then; rc = LIBRSBINT_OK; return; end if
+    if (nb == 0_i32) then
+      deallocate(rho_cache)
+      rc = LIBRSBINT_OK; return
+    end if
 
     call build_point_slot_map_grouped(q, res1e%basin_ids(1:nb), nb, slot_map)
 
@@ -1644,8 +1658,8 @@ contains
                                  use_analytic_rowsum=global_cfg%use_analytic_rowsum, &
                                  isdf_mode=global_cfg%isdf_mode, &
                                  isdf_rank_factor=global_cfg%isdf_rank_factor, &
-                                 sym_in=global_sym)
-    deallocate(slot_map)
+                                 sym_in=global_sym, rho_tot_in=rho_cache)
+    deallocate(rho_cache, slot_map)
     if (.not. err%is_ok()) then
       deallocate(j_loc, x_loc, loc_loc, deloc_loc); rc = fail_rc(err); return
     end if
@@ -1732,10 +1746,10 @@ contains
     type(perf_counters_t)        :: perf
     type(error_t) :: err
     integer(i32), allocatable :: fids(:), slot_map(:)
-    real(dp),     allocatable :: fwts(:), j_loc(:,:), x_loc(:,:), loc_loc(:), deloc_loc(:,:), exc_loc(:)
+    real(dp),     allocatable :: fwts(:), j_loc(:,:), x_loc(:,:), loc_loc(:), deloc_loc(:,:), exc_loc(:), rho_cache(:)
     real(dp) :: exc_tot, t0, t1, t1e0, txc0, rss
     integer(i32) :: nb, ncopy, a, b, k
-    logical :: is_pol, allow_exp
+    logical :: is_pol, allow_exp, can_cache_rho
 
     call clear_last_error()
     out_nbasins = 0_c_int32_t
@@ -1775,16 +1789,21 @@ contains
     deallocate(fids, fwts)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
+    can_cache_rho = (q%nq > 0_i64 .and. (.not. global_mpi_ctx%enabled .or. global_mpi_ctx%nprocs <= 1_i32))
+    allocate(rho_cache(merge(q%nq, 0_i64, can_cache_rho)))
     t1e0 = wall_time_sec()
-    call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err)
+    call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err, &
+                                      rho_tot_out=rho_cache)
     perf%t_1e = wall_time_sec() - t1e0
     if (.not. err%is_ok()) then
+      deallocate(rho_cache)
       call xc_functional_destroy(xc); rc = fail_rc(err); return
     end if
 
     nb = res1e%nbasins
     out_nbasins = int(nb, c_int32_t)
     if (nb == 0_i32) then
+      deallocate(rho_cache)
       call xc_functional_destroy(xc); rc = LIBRSBINT_OK; return
     end if
 
@@ -1803,7 +1822,8 @@ contains
                                  use_analytic_rowsum=global_cfg%use_analytic_rowsum, &
                                  isdf_mode=global_cfg%isdf_mode, &
                                  isdf_rank_factor=global_cfg%isdf_rank_factor, &
-                                 sym_in=global_sym)
+                                 sym_in=global_sym, rho_tot_in=rho_cache)
+    deallocate(rho_cache)
     if (.not. err%is_ok()) then
       call xc_functional_destroy(xc)
       deallocate(slot_map, j_loc, x_loc, loc_loc, deloc_loc, exc_loc)
@@ -1898,6 +1918,7 @@ contains
     type(one_electron_results_t) :: res1e
     type(nearfield_kernel_t), target :: kern
     type(nearfield_graph_t),  target :: graph
+    type(cell_fmm_tree_t),    target :: fmm_tree
     type(rdm2_factors_t)         :: factors
     type(rdm2_diagnostics_t)     :: diag
     type(iqa_results_t)          :: iqa
@@ -1908,6 +1929,7 @@ contains
     integer(i32), allocatable :: slot_map(:)
     integer(i32) :: n, nb, ncopy, a, b, rank_out
     real(dp) :: t0, t1, t1e0, tc0, n_elec, rss
+    logical :: can_cache_rho
 
     call clear_last_error()
     out_nbasins = 0_c_int32_t
@@ -1922,8 +1944,8 @@ contains
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid dimensions or NULL RDM pointer")
       rc = fail_rc(err); return
     end if
-    if (backend /= 0_c_int32_t .and. backend /= 1_c_int32_t) then
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown Coulomb backend (expected 0=direct or 1=fmm)")
+    if (backend /= 0_c_int32_t .and. backend /= 1_c_int32_t .and. backend /= 2_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown Coulomb backend (expected 0=direct, 1=fmm, or 2=octree_fmm)")
       rc = fail_rc(err); return
     end if
 
@@ -1945,11 +1967,15 @@ contains
       out_factor_rank = int(rank_out, c_int32_t)
     end if
 
+    can_cache_rho = (q%nq > 0_i64 .and. (.not. global_mpi_ctx%enabled .or. global_mpi_ctx%nprocs <= 1_i32))
+    allocate(rho_tot(merge(q%nq, 0_i64, can_cache_rho)))
     t1e0 = wall_time_sec()
-    call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err)
+    call run_one_electron_with_groups(q, part, bas, st, sys, int(duffy_order, i32), res1e, err, &
+                                      rho_tot_out=rho_tot)
     perf%t_1e = wall_time_sec() - t1e0
     if (.not. err%is_ok()) then
       if (allocated(dm1_f)) deallocate(dm1_f, dm2_f)
+      deallocate(rho_tot)
       rc = fail_rc(err); return
     end if
 
@@ -1957,87 +1983,70 @@ contains
     out_nbasins = int(nb, c_int32_t)
     if (nb == 0_i32) then
       if (allocated(dm1_f)) deallocate(dm1_f, dm2_f)
+      deallocate(rho_tot)
       rc = LIBRSBINT_OK; return
     end if
 
     call build_point_slot_map_grouped(q, res1e%basin_ids(1:nb), nb, slot_map)
 
-    ! Build shared nearfield kernel + graph once for both J_AB and W_xc
+    ! Build shared nearfield kernel + graph/tree once for both J_AB and W_xc
     call nearfield_kernel_init(q%rule_order, kern, err)
+    if (err%is_ok() .and. backend == 2_c_int32_t) then
+      call cell_fmm_tree_build(q, real(eps_fmm, dp), fmm_tree, err)
+    else if (err%is_ok() .and. backend == 1_c_int32_t) then
+      call nearfield_graph_build(q, graph, err)
+    end if
     if (.not. err%is_ok()) then
       if (allocated(dm1_f)) deallocate(dm1_f, dm2_f)
-      deallocate(slot_map); rc = fail_rc(err); return
-    end if
-    if (backend == 1_c_int32_t) then
-      call nearfield_graph_build(q, graph, err)
-      if (.not. err%is_ok()) then
-        if (allocated(dm1_f)) deallocate(dm1_f, dm2_f)
-        deallocate(slot_map); rc = fail_rc(err); return
-      end if
+      deallocate(rho_tot, slot_map); rc = fail_rc(err); return
     end if
 
-    allocate(rho_tot(q%nq), j_loc(nb, nb), wxc_loc(nb, nb), wfull_loc(nb, nb))
-    call eval_rho_tot_omp(q, bas, st, rho_tot)
+    if (size(rho_tot, kind=i64) < q%nq) then
+      deallocate(rho_tot)
+      allocate(rho_tot(q%nq))
+      call eval_rho_tot_omp(q, bas, st, rho_tot)
+    end if
+    allocate(j_loc(nb, nb), wxc_loc(nb, nb), wfull_loc(nb, nb))
 
     tc0 = wall_time_sec()
     call dispatch_coulomb_with_sym(q, rho_tot, res1e%basin_ids(1:nb), nb, int(backend, i32), &
                                    real(eps_fmm, dp), j_loc, err, &
-                                   kern_in=kern, graph_in=graph, slot_of_pt_in=slot_map, perf=perf)
+                                   kern_in=kern, graph_in=graph, tree_in=fmm_tree, &
+                                   slot_of_pt_in=slot_map, perf=perf)
     perf%t_coulomb = wall_time_sec() - tc0
     deallocate(rho_tot)
     if (.not. err%is_ok()) then
+      if (backend == 2_c_int32_t) call cell_fmm_tree_destroy(fmm_tree)
       if (allocated(dm1_f)) deallocate(dm1_f, dm2_f)
       deallocate(slot_map, j_loc, wxc_loc, wfull_loc); rc = fail_rc(err); return
     end if
 
     if (is_cas) then
-      if (backend == 1_c_int32_t) then
-        call compute_cas_rdm2_xc_matrix(q, bas, st, int(n_core, i32), n, dm1_f, dm2_f, &
-                                        int(ordering, i32), real(eig_tol, dp), real(tol_invariant, dp), &
-                                        res1e%basin_ids(1:nb), nb, wxc_loc, rank_out, diag, err, &
-                                        backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
-                                        kern_in=kern, graph_in=graph, eps_screen=global_cfg%eps_screen, &
-                                        localize_core=global_cfg%localize_mos, &
-                                        max_mem_mb=global_cfg%max_memory_mb, &
-                                        fmm_batch_cap=global_cfg%fmm_batch_cap, &
-                                        slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
-                                        isdf_mode=global_cfg%isdf_mode, &
-                                        isdf_rank_factor=global_cfg%isdf_rank_factor, &
-                                        sym_in=global_sym)
-      else
-        call compute_cas_rdm2_xc_matrix(q, bas, st, int(n_core, i32), n, dm1_f, dm2_f, &
-                                        int(ordering, i32), real(eig_tol, dp), real(tol_invariant, dp), &
-                                        res1e%basin_ids(1:nb), nb, wxc_loc, rank_out, diag, err, &
-                                        backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
-                                        kern_in=kern, eps_screen=global_cfg%eps_screen, &
-                                        localize_core=global_cfg%localize_mos, &
-                                        max_mem_mb=global_cfg%max_memory_mb, &
-                                        fmm_batch_cap=global_cfg%fmm_batch_cap, &
-                                        slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
-                                        isdf_mode=global_cfg%isdf_mode, &
-                                        isdf_rank_factor=global_cfg%isdf_rank_factor, &
-                                        sym_in=global_sym)
-      end if
+      call compute_cas_rdm2_xc_matrix(q, bas, st, int(n_core, i32), n, dm1_f, dm2_f, &
+                                      int(ordering, i32), real(eig_tol, dp), real(tol_invariant, dp), &
+                                      res1e%basin_ids(1:nb), nb, wxc_loc, rank_out, diag, err, &
+                                      backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
+                                      kern_in=kern, graph_in=graph, tree_in=fmm_tree, &
+                                      eps_screen=global_cfg%eps_screen, &
+                                      localize_core=global_cfg%localize_mos, &
+                                      max_mem_mb=global_cfg%max_memory_mb, &
+                                      fmm_batch_cap=global_cfg%fmm_batch_cap, &
+                                      slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
+                                      isdf_mode=global_cfg%isdf_mode, &
+                                      isdf_rank_factor=global_cfg%isdf_rank_factor, &
+                                      sym_in=global_sym)
       deallocate(dm1_f, dm2_f)
       out_factor_rank = int(rank_out, c_int32_t)
     else
-      if (backend == 1_c_int32_t) then
-        call compute_rdm2_basin_matrix(q, bas, st, factors, res1e%basin_ids(1:nb), nb, wxc_loc, err, &
-                                       backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
-                                       kern_in=kern, graph_in=graph, &
-                                       max_batch_factors=global_cfg%fmm_batch_cap, &
-                                       max_mem_mb=global_cfg%max_memory_mb, &
-                                       slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
-                                       sym_in=global_sym)
-      else
-        call compute_rdm2_basin_matrix(q, bas, st, factors, res1e%basin_ids(1:nb), nb, wxc_loc, err, &
-                                       backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
-                                       kern_in=kern, max_batch_factors=global_cfg%fmm_batch_cap, &
-                                       max_mem_mb=global_cfg%max_memory_mb, &
-                                       slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
-                                       sym_in=global_sym)
-      end if
+      call compute_rdm2_basin_matrix(q, bas, st, factors, res1e%basin_ids(1:nb), nb, wxc_loc, err, &
+                                     backend=int(backend, i32), eps_fmm=real(eps_fmm, dp), &
+                                     kern_in=kern, graph_in=graph, tree_in=fmm_tree, &
+                                     max_batch_factors=global_cfg%fmm_batch_cap, &
+                                     max_mem_mb=global_cfg%max_memory_mb, &
+                                     slot_of_pt_in=slot_map, mpi_ctx=global_mpi_ctx, perf=perf, &
+                                     sym_in=global_sym)
     end if
+    if (backend == 2_c_int32_t) call cell_fmm_tree_destroy(fmm_tree)
     deallocate(slot_map)
     if (.not. err%is_ok()) then
       deallocate(j_loc, wxc_loc, wfull_loc); rc = fail_rc(err); return
@@ -2182,7 +2191,7 @@ contains
     end if
   end subroutine eval_rho_tot_omp
 
-  subroutine run_one_electron_with_groups(q, part, bas, st, sys, duffy_order, res1e, err)
+  subroutine run_one_electron_with_groups(q, part, bas, st, sys, duffy_order, res1e, err, rho_tot_out)
     type(quadrature_t),           intent(in)  :: q
     type(partition_t),            intent(in)  :: part
     type(gaussian_basis_t),       intent(in)  :: bas
@@ -2191,6 +2200,7 @@ contains
     integer(i32),                 intent(in)  :: duffy_order
     type(one_electron_results_t), intent(out) :: res1e
     type(error_t),                intent(out) :: err
+    real(dp),                     intent(out), optional :: rho_tot_out(:)
 
     if (has_basin_groups) then
       call integrate_one_electron(q, part, bas, st, sys%natom, sys%nuclear_charges, sys%coords, &
@@ -2198,11 +2208,11 @@ contains
                                   raw_basin_ids_in=grp_raw_ids(1:grp_n_raw), &
                                   raw_to_group_in=grp_raw_to_group(1:grp_n_raw), &
                                   n_groups_in=grp_n_groups, mpi_ctx=global_mpi_ctx, &
-                                  sym_in=global_sym)
+                                  sym_in=global_sym, rho_tot_out=rho_tot_out)
     else
       call integrate_one_electron(q, part, bas, st, sys%natom, sys%nuclear_charges, sys%coords, &
                                   res1e, err, duffy_order=duffy_order, mpi_ctx=global_mpi_ctx, &
-                                  sym_in=global_sym)
+                                  sym_in=global_sym, rho_tot_out=rho_tot_out)
     end if
   end subroutine run_one_electron_with_groups
 
@@ -2243,7 +2253,7 @@ contains
   end subroutine unpack_rdm12_c
 
   subroutine dispatch_coulomb_with_sym(q, rho_tot, basin_ids, nb, backend, eps_fmm, j_loc, err, &
-                                       kern_in, graph_in, slot_of_pt_in, perf)
+                                       kern_in, graph_in, tree_in, slot_of_pt_in, perf)
     type(quadrature_t),       intent(in)    :: q
     real(dp),                 intent(in)    :: rho_tot(:)
     integer(i32),             intent(in)    :: nb, backend
@@ -2253,6 +2263,7 @@ contains
     type(error_t),            intent(inout) :: err
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
     type(nearfield_graph_t),  target, intent(in), optional :: graph_in
+    type(cell_fmm_tree_t),    target, intent(in), optional :: tree_in
     integer(i32),             intent(in), optional :: slot_of_pt_in(:)
     type(perf_counters_t),    intent(inout), optional :: perf
     logical :: use_sym
@@ -2284,8 +2295,24 @@ contains
                                         slot_of_pt_in=slot_of_pt_in, mpi_ctx=global_mpi_ctx, &
                                         use_multipoles=global_cfg%use_multipole_farfield)
       end if
+    else if (backend == 2_i32) then
+      if (use_sym) then
+        call compute_cell_fmm_coulomb_matrix(q, rho_tot, rho_tot, basin_ids, nb, j_loc, err, &
+                                             eps_fmm=eps_fmm, kern_in=kern_in, tree_in=tree_in, &
+                                             max_batch_nd=global_cfg%fmm_batch_cap, &
+                                             max_mem_mb=global_cfg%max_memory_mb, perf=perf, &
+                                             slot_of_pt_in=slot_of_pt_in, mpi_ctx=global_mpi_ctx, &
+                                             src_basin_mask=global_sym%is_rep_basin, same_fg=.true.)
+      else
+        call compute_cell_fmm_coulomb_matrix(q, rho_tot, rho_tot, basin_ids, nb, j_loc, err, &
+                                             eps_fmm=eps_fmm, kern_in=kern_in, tree_in=tree_in, &
+                                             max_batch_nd=global_cfg%fmm_batch_cap, &
+                                             max_mem_mb=global_cfg%max_memory_mb, perf=perf, &
+                                             slot_of_pt_in=slot_of_pt_in, mpi_ctx=global_mpi_ctx, &
+                                             same_fg=.true.)
+      end if
     else
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown Coulomb backend (expected 0=direct or 1=fmm)")
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown Coulomb backend (expected 0=direct, 1=fmm, or 2=octree_fmm)")
     end if
     if (err%is_ok() .and. use_sym) call symmetry_expand_basin_matrix(global_sym, j_loc)
   end subroutine dispatch_coulomb_with_sym
