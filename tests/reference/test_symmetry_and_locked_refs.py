@@ -358,11 +358,19 @@ def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
         assert np.ptp(c_pops) < 0.12
         assert np.ptp(r1_off["kinetic_tau"][c_idx]) < 0.25
 
-        # Symmetry-reduced (ON) exact D6h invariance
+        # Symmetry-reduced (ON) exact D6h invariance + conservation parity with OFF
         assert np.ptp(r1_on["populations"][c_idx]) < 1e-13
         assert np.ptp(r1_on["populations"][h_idx]) < 1e-13
         assert np.ptp(np.diag(j_on["j_matrix"])[c_idx]) < 1e-13
         assert np.ptp(np.diag(j_on["j_matrix"])[h_idx]) < 1e-13
+        assert abs(float(np.sum(r1_on["populations"])) - ref["n_elec"]) < 5e-3
+        assert (
+            abs(float(np.sum(r1_on["populations"])) - float(np.sum(r1_off["populations"]))) < 2e-3
+        )
+        assert (
+            abs(float(np.sum(r1_on["kinetic_tau"])) - float(np.sum(r1_off["kinetic_tau"]))) < 2e-2
+        )
+        assert abs(float(j_on["e_hartree"]) - float(j_off["e_hartree"])) < 2e-2
 
         deloc = ov_on["deloc_matrix"]
         ortho = [float(deloc[c_idx[i], c_idx[(i + 1) % 6]]) for i in range(6)]
@@ -465,3 +473,37 @@ def test_h2o_c2v_correlated_rdm2_and_fmm_speedup():
         _assert_exact_symmetry(res_rdm_on, bsym)
         assert np.allclose(res_rdm_on.e_self, res_rdm_off.e_self, atol=1e-2)
         assert np.allclose(res_rdm_on.e_inter, res_rdm_off.e_inter, atol=1e-2)
+
+
+def test_nh3_c3v_non_cubic_symmetry_conservation(pyscf_components):
+    """Verify non-cubic C3v NH3 preserves exact conservation and full C3v invariance."""
+    r_nh, z_h = 1.77, -0.72
+    atoms = ["N 0 0 0.12"] + [
+        f"H {r_nh * np.cos(k * 2.0 * np.pi / 3.0):.12f} "
+        f"{r_nh * np.sin(k * 2.0 * np.pi / 3.0):.12f} {z_h:.12f}"
+        for k in range(3)
+    ]
+    mol = gto.M(atom="; ".join(atoms), basis="sto-3g", unit="Bohr", verbose=0)
+    mf = scf.RHF(mol).run()
+    ref = pyscf_components(mol, mf)
+
+    with (
+        lr.from_pyscf(mol, mf) as wf,
+        wf.partition("aim", ngrid_axis=9) as part,
+        wf.grid(part, atol=5e-4, max_depth=6, max_points=25000, rule_order=4) as grid,
+    ):
+        bsym = part.symmetry(wf)
+        assert bsym is not None
+        assert bsym.symmetry.point_group == "C3v"
+        assert bsym.n_orbits == 2
+
+        res_on = wf.run_iqa(part, grid=grid, method="hf", eps_fmm=5e-6)
+        res_off = wf.run_iqa(part, grid=grid, method="hf", eps_fmm=5e-6, use_symmetry=False)
+
+    assert res_on.metadata["symmetry_used"] is True
+    assert res_on.metadata.get("symmetrized_posthoc") is True
+    _assert_exact_symmetry(res_on, bsym)
+    assert abs(float(np.sum(res_on.populations)) - float(np.sum(res_off.populations))) < 2e-4
+    assert abs(res_on.totals["e_total_assembled"] - res_off.totals["e_total_assembled"]) < 5e-4
+    assert abs(float(np.sum(res_on.populations)) - ref["n_elec"]) < 5e-3
+    assert abs(res_on.totals["e_total_assembled"] - ref["E_tot"]) < 5e-3

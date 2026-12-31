@@ -44,7 +44,7 @@ GRID_QUALITY_PRESETS: dict[str, dict[str, int | float]] = {
         "atol": 1e-7,
         "rtol": 1e-8,
         "max_depth": 8,
-        "max_points": 300_000,
+        "max_points": 1_000_000,
         "rule_order": 6,
     },
 }
@@ -205,7 +205,12 @@ def integrate_1e(
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float]:
     """Integrate 1e observables (N_A, T_A(tau), T_A(lap), V_en(A,K), dipoles) + tail audit."""
-    from .symmetry import active_basin_symmetry, resolve_basin_symmetry
+    from .symmetry import (
+        active_basin_symmetry,
+        needs_post_symmetrization,
+        resolve_basin_symmetry,
+        symmetrize_1e_dict,
+    )
 
     system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
     bsym = resolve_basin_symmetry(
@@ -255,7 +260,7 @@ def integrate_1e(
             )
         )
     nb = _check_max_basins(int(out_nb[0]), max_basins, "integrate_1e")
-    return {
+    out: dict[str, np.ndarray | float] = {
         "basin_ids": bids[:nb].copy(),
         "pop_alpha": pa[:nb].copy(),
         "pop_beta": pb[:nb].copy(),
@@ -267,6 +272,9 @@ def integrate_1e(
         "unassigned_electrons": float(unass[0]),
         "tail_electrons": float(tail[0]),
     }
+    if bsym is not None and needs_post_symmetrization(bsym):
+        return symmetrize_1e_dict(out, bsym)
+    return out
 
 
 def coulomb_matrix(
@@ -281,7 +289,11 @@ def coulomb_matrix(
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float | str | bool]:
     """Compute basin Coulomb matrix J_AB using ``octree_fmm``, ``fmm``, or ``direct``."""
-    from .symmetry import active_basin_symmetry
+    from .symmetry import (
+        active_basin_symmetry,
+        needs_post_symmetrization,
+        symmetrize_basin_dict,
+    )
 
     ffi, lib = get_ffi_and_lib()
     resolved = resolve_backend(backend)
@@ -311,7 +323,7 @@ def coulomb_matrix(
         )
     nb = _check_max_basins(int(out_nb[0]), max_basins, "coulomb_matrix")
     j_mat = j_buf[:nb, :nb].copy()
-    return {
+    out: dict[str, np.ndarray | float | str | bool] = {
         "basin_ids": bids[:nb].copy(),
         "j_matrix": j_mat,
         "e_hartree": float(e_h[0]),
@@ -320,6 +332,9 @@ def coulomb_matrix(
         "matrix_convention": "raw_ordered",
         "diagonal_includes_half": False,
     }
+    if symmetry is not None and needs_post_symmetrization(symmetry):
+        return symmetrize_basin_dict(out, symmetry, mat_keys=("j_matrix",))
+    return out
 
 
 def direct_coulomb(
@@ -346,7 +361,11 @@ def basin_overlaps(
     max_basins: int = 256,
 ) -> dict[str, np.ndarray]:
     """Compute localization indices lambda(A), delocalization delta(A,B), and basin volumes."""
-    from .symmetry import active_basin_symmetry
+    from .symmetry import (
+        active_basin_symmetry,
+        needs_post_symmetrization,
+        symmetrize_basin_dict,
+    )
 
     ffi, lib = get_ffi_and_lib()
     out_nb = ffi.new("int32_t *")
@@ -371,12 +390,17 @@ def basin_overlaps(
             )
         )
     nb = _check_max_basins(int(out_nb[0]), max_basins, "basin_overlaps")
-    return {
+    out: dict[str, np.ndarray] = {
         "basin_ids": bids[:nb].copy(),
         "loc_idx": loc[:nb].copy(),
         "deloc_matrix": deloc[:nb, :nb].copy(),
         "volumes": vols[:nb].copy(),
     }
+    if symmetry is not None and needs_post_symmetrization(symmetry):
+        return symmetrize_basin_dict(
+            out, symmetry, vec_keys=("loc_idx", "volumes"), mat_keys=("deloc_matrix",)
+        )
+    return out
 
 
 @dataclass

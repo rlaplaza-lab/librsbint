@@ -523,7 +523,7 @@ def main() -> int:
     ap.add_argument("--backend", choices=["octree_fmm", "fmm", "direct"], default="octree_fmm")
     ap.add_argument("--cutcell-mode", choices=["off", "implicit", "all"], default="implicit")
     ap.add_argument("--isdf-mode", choices=["off", "auto", "on"], default="off")
-    ap.add_argument("--isdf-rank-factor", type=float, default=6.0)
+    ap.add_argument("--isdf-rank-factor", type=float, default=8.0)
     ap.add_argument("--quality", choices=["coarse", "standard", "tight"], default="standard")
     ap.add_argument("--max-points", type=int, default=None)
     ap.add_argument("--max-depth", type=int, default=None)

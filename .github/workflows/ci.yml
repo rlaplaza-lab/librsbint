@@ -239,6 +239,17 @@ jobs:
           python -m pytest -n 2 --cov=librsbint --cov-report=term-missing \
             --cov-fail-under=85 tests/python tests/reference -v
 
+      - name: Run example scripts (smoke)
+        env:
+          OMP_NUM_THREADS: "2"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
+          for script in examples/*/*.py; do
+            echo "=== Running $script ==="
+            python "$script"
+          done
+
   coverage:
     name: coverage (ctest + pytest)
     runs-on: ubuntu-24.04

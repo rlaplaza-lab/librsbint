@@ -93,12 +93,12 @@ contains
     bk      = COULOMB_BACKEND_FMM; if (present(backend))          bk      = backend
     eps     = 1.0e-7_dp;           if (present(eps_fmm))          eps     = eps_fmm
     escreen = 0.0_dp;              if (present(eps_screen))       escreen = max(0.0_dp, eps_screen)
-    b_cap   = 32_i32;              if (present(max_batch_nd))     b_cap   = max(1_i32, max_batch_nd)
+    b_cap   = 48_i32;              if (present(max_batch_nd))     b_cap   = max(1_i32, max_batch_nd)
     mem_mb  = 4096_i64;            if (present(max_mem_mb))       mem_mb  = max(64_i64, max_mem_mb)
     imode   = ISDF_MODE_AUTO;      if (present(isdf_mode))        imode   = isdf_mode
     rfac    = 8.0_dp;              if (present(isdf_rank_factor)) rfac    = max(2.0_dp, isdf_rank_factor)
 
-    use_isdf = (imode == ISDF_MODE_ON) .or. (imode == ISDF_MODE_AUTO .and. n_occ > 20_i32)
+    use_isdf = (imode == ISDF_MODE_ON) .or. (imode == ISDF_MODE_AUTO .and. n_occ > 16_i32)
     if (use_isdf) then
       call compute_hf_exchange_isdf(quad, n_occ, mo_vals, occ_vals, spin_fac, rfac, &
                                     basin_ids, nb, x_matrix, err, backend=bk, eps_fmm=eps, &
@@ -487,7 +487,7 @@ contains
     bk      = COULOMB_BACKEND_DIRECT; if (present(backend))         bk      = backend
     eps     = 1.0e-7_dp;              if (present(eps_fmm))         eps     = eps_fmm
     escreen = 0.0_dp;                 if (present(eps_screen))      escreen = max(0.0_dp, eps_screen)
-    b_cap   = 32_i32;                 if (present(pair_batch_size)) b_cap   = max(1_i32, pair_batch_size)
+    b_cap   = 48_i32;                 if (present(pair_batch_size)) b_cap   = max(1_i32, pair_batch_size)
     mem_mb  = 4096_i64;               if (present(max_mem_mb))      mem_mb  = max(64_i64, max_mem_mb)
     do_loc  = .false.;                if (present(localize_mos))    do_loc  = localize_mos
 

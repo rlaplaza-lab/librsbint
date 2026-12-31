@@ -118,3 +118,37 @@ def test_octree_fmm_pbe0_dft_iqa_h2o():
     finally:
         grid.close()
         part.close()
+
+
+def test_octree_fmm_open_shell_and_nna_parity():
+    """Verify native octree_fmm matches direct on open-shell triplet O2 (UHF) and Li2 (NNA)."""
+    # 1. Open-shell triplet O2 (UHF, STO-3G)
+    mol_o2 = gto.M(atom="O 0 0 -1.14; O 0 0 1.14", basis="sto-3g", spin=2, unit="Bohr", verbose=0)
+    mf_o2 = scf.UHF(mol_o2).run()
+    with (
+        rsb.from_pyscf(mol_o2, mf_o2) as wf,
+        wf.partition("aim", ngrid_axis=9) as part,
+        wf.grid(part, quality="coarse", max_points=12_000) as grid,
+    ):
+        res_ofmm = wf.run_iqa(part, grid=grid, method="hf", backend="octree_fmm", eps_fmm=5e-6)
+        res_dir = wf.run_iqa(part, grid=grid, method="hf", backend="direct")
+    assert res_ofmm.diagnostics["assembly_residual"] < 1e-12
+    np.testing.assert_allclose(res_ofmm.j_matrix, res_dir.j_matrix, atol=1e-5, rtol=1e-6)
+    np.testing.assert_allclose(res_ofmm.x_matrix, res_dir.x_matrix, atol=1e-5, rtol=1e-6)
+    assert abs(res_ofmm.totals["e_total_assembled"] - res_dir.totals["e_total_assembled"]) < 1e-5
+
+    # 2. Homonuclear Li2 (RHF/def2-SVP) with non-nuclear attractor (3 QTAIM basins)
+    mol_li2 = gto.M(atom="Li 0 0 -2.5256; Li 0 0 2.5256", basis="def2-svp", unit="Bohr", verbose=0)
+    mf_li2 = scf.RHF(mol_li2).run()
+    with (
+        rsb.from_pyscf(mol_li2, mf_li2) as wf,
+        wf.partition("aim", ngrid_axis=11) as part,
+        wf.grid(part, quality="coarse", max_points=12_000) as grid,
+    ):
+        res_ofmm = wf.run_iqa(part, grid=grid, method="hf", backend="octree_fmm", eps_fmm=5e-6)
+        res_dir = wf.run_iqa(part, grid=grid, method="hf", backend="direct")
+    assert res_ofmm.basin_ids.size == 3
+    assert res_ofmm.diagnostics["assembly_residual"] < 1e-12
+    np.testing.assert_allclose(res_ofmm.j_matrix, res_dir.j_matrix, atol=1e-5, rtol=1e-6)
+    np.testing.assert_allclose(res_ofmm.x_matrix, res_dir.x_matrix, atol=1e-5, rtol=1e-6)
+    assert abs(res_ofmm.totals["e_total_assembled"] - res_dir.totals["e_total_assembled"]) < 1e-5

@@ -308,3 +308,80 @@ def test_native_c_abi_system_symmetry_when_built():
         assert int(sigma[0]) == 2
         assert int(norb[0]) == 2
         assert int(np.sum(is_rep)) == 2
+
+
+def test_octree_compatible_basin_symmetry_filters_non_cubic_ops():
+    """Verify non-cubic ops (D6h, C3v, off-axis Td) restrict to exact octree automorphisms."""
+    from librsbint.symmetry import (
+        BasinSymmetry,
+        needs_post_symmetrization,
+        octree_compatible_basin_symmetry,
+    )
+
+    def _mock_bsym(z_list: list[int], coords: np.ndarray) -> BasinSymmetry:
+        with lr.System(np.array(z_list, dtype=np.int32), coords) as sys:
+            info = sys.symmetry()
+        nb = len(z_list)
+        return BasinSymmetry(
+            symmetry=info,
+            basin_ids=np.arange(1, nb + 1, dtype=np.int64),
+            basin_labels=tuple(f"B{i}" for i in range(nb)),
+            operations_bohr=info.operations_bohr,
+            basin_permutations=info.atom_permutations,
+            atom_permutations=info.atom_permutations,
+            basin_orbits=info.atom_orbits,
+            basin_representatives=info.atom_representatives,
+            pair_orbits=(),
+            verified_electronic=True,
+            max_density_asymmetry=0.0,
+        )
+
+    # 1. Axis-aligned C2v H2O and Td CH4: 100% octree-compatible (no post-averaging needed)
+    h2o = np.array([[0.0, 0.0, 0.22], [0.0, 1.43, -0.89], [0.0, -1.43, -0.89]])
+    bs_h2o = _mock_bsym([8, 1, 1], h2o)
+    assert octree_compatible_basin_symmetry(bs_h2o) is bs_h2o
+    assert not needs_post_symmetrization(bs_h2o)
+
+    a = 2.06 / np.sqrt(3.0)
+    ch4 = np.array([[0, 0, 0], [a, a, a], [a, -a, -a], [-a, a, -a], [-a, -a, a]], dtype=float)
+    bs_ch4 = _mock_bsym([6, 1, 1, 1, 1], ch4)
+    assert octree_compatible_basin_symmetry(bs_ch4) is bs_ch4
+    assert not needs_post_symmetrization(bs_ch4)
+
+    # 2. Off-axis rotated Td CH4: no non-trivial signed permutations => full post-averaging
+    rmat, shift = _random_rigid_transform(17.0)
+    bs_ch4_rot = _mock_bsym([6, 1, 1, 1, 1], ch4 @ rmat.T + shift[None, :])
+    assert octree_compatible_basin_symmetry(bs_ch4_rot) is None
+    assert needs_post_symmetrization(bs_ch4_rot)
+
+    # 3. Planar D6h benzene: restricts 24 -> 8 ops (D2h, 4 orbits) + post-averaging
+    rcc, rch = 2.63, 2.05
+    c6h6 = np.array(
+        [[rcc * np.cos(k * np.pi / 3.0), rcc * np.sin(k * np.pi / 3.0), 0.0] for k in range(6)]
+        + [
+            [(rcc + rch) * np.cos(k * np.pi / 3.0), (rcc + rch) * np.sin(k * np.pi / 3.0), 0.0]
+            for k in range(6)
+        ]
+    )
+    bs_c6h6 = _mock_bsym([6] * 6 + [1] * 6, c6h6)
+    grid_c6h6 = octree_compatible_basin_symmetry(bs_c6h6)
+    assert grid_c6h6 is not None
+    assert grid_c6h6.n_ops == 8
+    assert grid_c6h6.n_orbits == 4
+    assert needs_post_symmetrization(bs_c6h6)
+
+    # 4. C3v NH3: restricts 6 -> 2 ops (Cs, 3 orbits) + post-averaging
+    r_nh, z_h = 1.77, -0.72
+    nh3 = np.array(
+        [[0.0, 0.0, 0.12]]
+        + [
+            [r_nh * np.cos(k * 2.0 * np.pi / 3.0), r_nh * np.sin(k * 2.0 * np.pi / 3.0), z_h]
+            for k in range(3)
+        ]
+    )
+    bs_nh3 = _mock_bsym([7, 1, 1, 1], nh3)
+    grid_nh3 = octree_compatible_basin_symmetry(bs_nh3)
+    assert grid_nh3 is not None
+    assert grid_nh3.n_ops == 2
+    assert grid_nh3.n_orbits == 3
+    assert needs_post_symmetrization(bs_nh3)

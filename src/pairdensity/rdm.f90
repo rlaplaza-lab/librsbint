@@ -619,10 +619,10 @@ contains
     eps     = 1.0e-7_dp;           if (present(eps_fmm))          eps     = eps_fmm
     escreen = 0.0_dp;              if (present(eps_screen))       escreen = max(0.0_dp, eps_screen)
     do_loc  = .true.;              if (present(localize_core))    do_loc  = localize_core
-    b_cap   = 32_i32;              if (present(fmm_batch_cap))    b_cap   = max(1_i32, fmm_batch_cap)
+    b_cap   = 48_i32;              if (present(fmm_batch_cap))    b_cap   = max(1_i32, fmm_batch_cap)
     mem_mb  = 4096_i64;            if (present(max_mem_mb))       mem_mb  = max(64_i64, max_mem_mb)
     imode   = ISDF_MODE_OFF;       if (present(isdf_mode))        imode   = isdf_mode
-    r_fac   = 6.0_dp;              if (present(isdf_rank_factor)) r_fac   = max(1.0_dp, isdf_rank_factor)
+    r_fac   = 8.0_dp;              if (present(isdf_rank_factor)) r_fac   = max(1.0_dp, isdf_rank_factor)
 
     if (bk /= COULOMB_BACKEND_DIRECT .and. bk /= COULOMB_BACKEND_FMM .and. &
         bk /= COULOMB_BACKEND_OCTREE_FMM) then

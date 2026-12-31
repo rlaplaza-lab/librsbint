@@ -142,14 +142,18 @@ def hf_exchange(
     localize_mos: bool = True,
     eps_screen: float = 1e-6,
     max_memory_mb: int = 4096,
-    fmm_batch_cap: int = 32,
+    fmm_batch_cap: int = 48,
     isdf_mode: str = "auto",
-    isdf_rank_factor: float = 6.0,
+    isdf_rank_factor: float = 8.0,
     symmetry: BasinSymmetry | None = None,
     max_basins: int = 256,
 ) -> dict[str, np.ndarray | float | str | bool]:
     """Compute exact HF/KS exchange matrix X_AB and localization/delocalization indices."""
-    from .symmetry import active_basin_symmetry
+    from .symmetry import (
+        active_basin_symmetry,
+        needs_post_symmetrization,
+        symmetrize_basin_dict,
+    )
 
     ffi, lib = get_ffi_and_lib()
     resolved_backend = resolve_backend(backend)
@@ -197,7 +201,7 @@ def hf_exchange(
         )
     nb = _check_max_basins(int(out_nb[0]), max_basins, "hf_exchange")
     x_mat = x_buf[:nb, :nb].copy()
-    return {
+    out: dict[str, np.ndarray | float | str | bool] = {
         "basin_ids": bids[:nb].copy(),
         "x_matrix": x_mat,
         "e_exchange": float(e_x[0]),
@@ -208,6 +212,11 @@ def hf_exchange(
         "matrix_convention": "raw_ordered",
         "diagonal_includes_half": False,
     }
+    if symmetry is not None and needs_post_symmetrization(symmetry):
+        return symmetrize_basin_dict(
+            out, symmetry, vec_keys=("loc_idx",), mat_keys=("x_matrix", "deloc_matrix")
+        )
+    return out
 
 
 def run_iqa(
@@ -234,7 +243,7 @@ def run_iqa(
     localize_mos: bool = True,
     eps_screen: float = 1e-6,
     max_memory_mb: int = 4096,
-    fmm_batch_cap: int = 32,
+    fmm_batch_cap: int = 48,
     basin_groups: BasinGroupSpec | None = None,
     unmapped_basins: str = "error",
     duffy_order: int = 6,
@@ -251,7 +260,7 @@ def run_iqa(
     use_multipoles: bool = True,
     use_analytic_rowsum: bool = False,
     isdf_mode: str = "auto",
-    isdf_rank_factor: float = 6.0,
+    isdf_rank_factor: float = 8.0,
     use_symmetry: bool = True,
     symmetry: BasinSymmetry | None = None,
     symmetry_tol: float = 2e-3,
@@ -262,7 +271,9 @@ def run_iqa(
     from .symmetry import (
         active_basin_symmetry,
         adapt_basin_symmetry_for_groups,
+        needs_post_symmetrization,
         resolve_basin_symmetry,
+        symmetrize_results,
         symmetry_metadata,
     )
 
@@ -617,7 +628,7 @@ def run_iqa(
             if (grouped and group_labels is not None)
             else part.basin_labels(system, bids[:nb])
         )
-        return Results(
+        res = Results(
             method=method_key,
             backend=resolved_backend,
             nuclear_policy=nuclear_policy,
@@ -673,6 +684,13 @@ def run_iqa(
             partition_kind=part.kind,
             basin_labels=labels,
         )
+        if (
+            active_bsym is not None
+            and needs_post_symmetrization(active_bsym)
+            and nb == int(active_bsym.basin_ids.size)
+        ):
+            return symmetrize_results(res, active_bsym)
+        return res
     finally:
         sym_stack.close()
         if grouped:

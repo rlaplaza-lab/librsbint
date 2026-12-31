@@ -211,6 +211,7 @@ class SymmetryInfo:
     atom_orbits: tuple[tuple[int, ...], ...]
     atom_representatives: tuple[int, ...]
     molsymm_analysis: Any
+    bbox_center_bohr: np.ndarray | None = None
 
     @property
     def n_ops(self) -> int:
@@ -334,6 +335,13 @@ def analyze_symmetry(
     closed = _filter_closed_subgroup(ops_in, valid_idx, perms=all_perms)
     atom_perms = np.ascontiguousarray(all_perms[closed], dtype=np.int32)
     atom_orbits = _compute_orbits(atom_perms, natom)
+    bbox_center = (
+        np.ascontiguousarray(
+            0.5 * (np.min(coords_bohr, axis=0) + np.max(coords_bohr, axis=0)), dtype=np.float64
+        )
+        if natom > 0
+        else np.zeros(3, dtype=np.float64)
+    )
     return SymmetryInfo(
         point_group=detected_pg,
         active_subgroup=active_sg,
@@ -350,6 +358,7 @@ def analyze_symmetry(
         atom_orbits=atom_orbits,
         atom_representatives=tuple(orb[0] for orb in atom_orbits),
         molsymm_analysis=analysis,
+        bbox_center_bohr=bbox_center,
     )
 
 
@@ -805,27 +814,102 @@ def adapt_basin_symmetry_for_groups(
     )
 
 
+def _is_signed_permutation_matrix(rot: np.ndarray, tol: float = 1e-4) -> bool:
+    """Return True iff orthogonal ``rot`` (3x3) is an axis-aligned signed permutation."""
+    a = np.abs(rot)
+    row_max = np.max(a, axis=1)
+    col_max = np.max(a, axis=0)
+    return bool(
+        np.all(row_max >= 1.0 - tol)
+        and np.all(col_max >= 1.0 - tol)
+        and float(np.sum(a) - np.sum(row_max)) <= 6.0 * tol
+    )
+
+
+def octree_compatible_basin_symmetry(
+    basin_sym: BasinSymmetry | None,
+    *,
+    mat_tol: float = 1e-4,
+    center_tol: float = 1e-3,
+) -> BasinSymmetry | None:
+    """Return the largest closed subgroup of ``basin_sym`` preserving the Cartesian octree cube.
+
+    Non-cubic rotations (e.g. 60/120 deg in D6h/C3v or off-axis frames) map octree cells across
+    cell boundaries so representative-only integration amplifies anisotropic quadrature bias across
+    the orbit. Restricting Fortran integration to exact octree automorphisms (axis-aligned signed
+    permutations fixing the root cube center) and post-averaging over the full point group
+    guarantees both conservation and exact symmetry.
+    """
+    if basin_sym is None or basin_sym.n_ops <= 1:
+        return None
+    ops = basin_sym.operations_bohr
+    c_box = basin_sym.symmetry.bbox_center_bohr
+    origin = basin_sym.symmetry.origin_bohr
+    cand: list[int] = []
+    for g in range(basin_sym.n_ops):
+        rot = ops[g]
+        if not _is_signed_permutation_matrix(rot, tol=mat_tol):
+            continue
+        if c_box is not None:
+            mapped_c = origin + rot @ (c_box - origin)
+            if float(np.linalg.norm(mapped_c - c_box)) > center_tol:
+                continue
+        cand.append(g)
+
+    closed = _filter_closed_subgroup(ops, cand, perms=basin_sym.basin_permutations, mat_tol=mat_tol)
+    if len(closed) == basin_sym.n_ops:
+        return basin_sym
+    if len(closed) <= 1:
+        return None
+    keep = np.asarray(closed, dtype=np.int32)
+    b_perms = np.ascontiguousarray(basin_sym.basin_permutations[keep], dtype=np.int32)
+    nb = int(basin_sym.basin_ids.size)
+    orbits = _compute_orbits(b_perms, nb)
+    if len(orbits) >= nb:
+        return None
+    return replace(
+        basin_sym,
+        operations_bohr=np.ascontiguousarray(ops[keep], dtype=np.float64),
+        basin_permutations=b_perms,
+        atom_permutations=np.ascontiguousarray(basin_sym.atom_permutations[keep], dtype=np.int32),
+        basin_orbits=orbits,
+        basin_representatives=tuple(orb[0] for orb in orbits),
+        pair_orbits=_compute_pair_orbits(b_perms, nb),
+    )
+
+
+def needs_post_symmetrization(basin_sym: BasinSymmetry | None) -> bool:
+    """Return True when ``basin_sym`` has non-octree operations requiring post-averaging."""
+    if basin_sym is None or basin_sym.n_ops <= 1:
+        return False
+    if basin_sym.n_orbits >= int(basin_sym.basin_ids.size):
+        return False
+    grid_sym = octree_compatible_basin_symmetry(basin_sym)
+    return grid_sym is None or grid_sym.n_ops < basin_sym.n_ops
+
+
 @contextlib.contextmanager
 def active_basin_symmetry(basin_sym: BasinSymmetry | None) -> Iterator[bool]:
-    """Context manager activating ``basin_sym`` in the Fortran C ABI and always clearing on exit."""
+    """Context manager activating the octree-safe subgroup of ``basin_sym`` in Fortran C ABI."""
     ffi, lib = get_ffi_and_lib()
+    grid_sym = octree_compatible_basin_symmetry(basin_sym)
     activated = False
     if (
-        basin_sym is not None
-        and basin_sym.n_ops > 1
-        and basin_sym.n_orbits < int(basin_sym.basin_ids.size)
+        grid_sym is not None
+        and grid_sym.n_ops > 1
+        and grid_sym.n_orbits < int(grid_sym.basin_ids.size)
     ):
-        bids = np.ascontiguousarray(basin_sym.basin_ids, dtype=np.int64)
-        bperm_1 = np.ascontiguousarray(basin_sym.basin_permutations + 1, dtype=np.int32)
-        aperm_1 = np.ascontiguousarray(basin_sym.atom_permutations + 1, dtype=np.int32)
-        rots = np.ascontiguousarray(basin_sym.operations_bohr, dtype=np.float64)
-        orig = np.ascontiguousarray(basin_sym.symmetry.origin_bohr, dtype=np.float64)
+        bids = np.ascontiguousarray(grid_sym.basin_ids, dtype=np.int64)
+        bperm_1 = np.ascontiguousarray(grid_sym.basin_permutations + 1, dtype=np.int32)
+        aperm_1 = np.ascontiguousarray(grid_sym.atom_permutations + 1, dtype=np.int32)
+        rots = np.ascontiguousarray(grid_sym.operations_bohr, dtype=np.float64)
+        orig = np.ascontiguousarray(grid_sym.symmetry.origin_bohr, dtype=np.float64)
         natom = int(aperm_1.shape[1])
         check_status(
             lib.librsbint_set_basin_symmetry(
                 int(bids.size),
                 natom,
-                int(basin_sym.n_ops),
+                int(grid_sym.n_ops),
                 ffi.from_buffer("const int64_t *", bids),
                 ffi.from_buffer("const int32_t *", bperm_1),
                 ffi.from_buffer("const int32_t *", aperm_1) if natom > 0 else ffi.NULL,
@@ -843,12 +927,11 @@ def active_basin_symmetry(basin_sym: BasinSymmetry | None) -> Iterator[bool]:
             )
 
 
-def _align_basin_sym_slots(results: Results, basin_sym: BasinSymmetry) -> np.ndarray:
-    res_map = {int(b): i for i, b in enumerate(results.basin_ids)}
-    if int(results.basin_ids.size) != int(basin_sym.basin_ids.size):
+def _align_ids_to_basin_sym(basin_ids: np.ndarray, basin_sym: BasinSymmetry) -> np.ndarray:
+    res_map = {int(b): i for i, b in enumerate(basin_ids)}
+    if int(basin_ids.size) != int(basin_sym.basin_ids.size):
         raise ValueError(
-            f"Results has {results.basin_ids.size} basins, "
-            f"but BasinSymmetry has {basin_sym.basin_ids.size}"
+            f"Results has {basin_ids.size} basins, but BasinSymmetry has {basin_sym.basin_ids.size}"
         )
     idx = np.empty(basin_sym.basin_ids.size, dtype=np.int64)
     for i, b in enumerate(basin_sym.basin_ids):
@@ -856,6 +939,10 @@ def _align_basin_sym_slots(results: Results, basin_sym: BasinSymmetry) -> np.nda
             raise ValueError(f"Basin ID {int(b)} from BasinSymmetry not found in Results")
         idx[i] = res_map[int(b)]
     return idx
+
+
+def _align_basin_sym_slots(results: Results, basin_sym: BasinSymmetry) -> np.ndarray:
+    return _align_ids_to_basin_sym(results.basin_ids, basin_sym)
 
 
 def _basin_atom_orbits(basin_sym: BasinSymmetry, natom: int) -> list[set[tuple[int, int]]]:
@@ -1103,3 +1190,83 @@ def symmetrize_results(results: Results, basin_sym: BasinSymmetry) -> Results:
         vxc_intra=vxc_intra,
         w_matrix=w_mat,
     )
+
+
+def _avg_dipoles(
+    dipoles: np.ndarray, pops: np.ndarray, basin_sym: BasinSymmetry, slot_map: np.ndarray
+) -> np.ndarray:
+    orig = basin_sym.symmetry.origin_bohr
+    out = np.zeros_like(dipoles)
+    n_ops = basin_sym.n_ops
+    for g in range(n_ops):
+        rot = basin_sym.operations_bohr[g]
+        perm = basin_sym.basin_permutations[g]
+        for src in range(int(basin_sym.basin_ids.size)):
+            dst = int(perm[src])
+            s_idx = int(slot_map[src])
+            d_idx = int(slot_map[dst])
+            p_src = float(pops[s_idx])
+            out[d_idx] += p_src * orig + rot @ (dipoles[s_idx] - p_src * orig)
+    out /= float(n_ops)
+    return out
+
+
+def symmetrize_1e_dict(res: dict[str, Any], basin_sym: BasinSymmetry) -> dict[str, Any]:
+    """Conservation-preserving orbit-average of an ``integrate_1e`` result dictionary."""
+    bids = np.asarray(res["basin_ids"], dtype=np.int64)
+    if int(bids.size) != int(basin_sym.basin_ids.size):
+        return res
+    slot_map = _align_ids_to_basin_sym(bids, basin_sym)
+    orbits = basin_sym.basin_orbits
+    pa = _avg_1d(np.asarray(res["pop_alpha"], dtype=np.float64), orbits, slot_map)
+    pb = _avg_1d(np.asarray(res["pop_beta"], dtype=np.float64), orbits, slot_map)
+    pops = pa + pb
+    ven_in = np.asarray(res["v_en"], dtype=np.float64)
+    ven = ven_in.copy()
+    for orb in _basin_atom_orbits(basin_sym, int(ven_in.shape[1])):
+        mean_v = float(np.mean([ven_in[slot_map[bb], kk] for bb, kk in orb]))
+        for bb, kk in orb:
+            ven[slot_map[bb], kk] = mean_v
+    return {
+        **res,
+        "pop_alpha": pa,
+        "pop_beta": pb,
+        "populations": pops,
+        "kinetic_tau": _avg_1d(np.asarray(res["kinetic_tau"], dtype=np.float64), orbits, slot_map),
+        "kinetic_lap": _avg_1d(np.asarray(res["kinetic_lap"], dtype=np.float64), orbits, slot_map),
+        "v_en": ven,
+        "dipoles": _avg_dipoles(
+            np.asarray(res["dipoles"], dtype=np.float64),
+            np.asarray(res["populations"], dtype=np.float64),
+            basin_sym,
+            slot_map,
+        ),
+    }
+
+
+def symmetrize_basin_dict(
+    res: dict[str, Any],
+    basin_sym: BasinSymmetry,
+    *,
+    vec_keys: tuple[str, ...] = (),
+    mat_keys: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Conservation-preserving orbit-average of basin vectors and pair matrices in a dict."""
+    bids = np.asarray(res["basin_ids"], dtype=np.int64)
+    if int(bids.size) != int(basin_sym.basin_ids.size):
+        return res
+    slot_map = _align_ids_to_basin_sym(bids, basin_sym)
+    out = dict(res)
+    for k in vec_keys:
+        out[k] = _avg_1d(np.asarray(res[k], dtype=np.float64), basin_sym.basin_orbits, slot_map)
+    for k in mat_keys:
+        out[k] = _avg_2d(np.asarray(res[k], dtype=np.float64), basin_sym.pair_orbits, slot_map)
+    if "j_matrix" in mat_keys:
+        jm = np.asarray(out["j_matrix"], dtype=np.float64)
+        out["e_hartree"] = float(0.5 * np.sum(jm))
+        out["e_hartree_intra"] = 0.5 * np.diag(jm)
+    if "x_matrix" in mat_keys:
+        xm = np.asarray(out["x_matrix"], dtype=np.float64)
+        out["e_exchange"] = float(0.5 * np.sum(xm))
+        out["e_exchange_intra"] = 0.5 * np.diag(xm)
+    return out
