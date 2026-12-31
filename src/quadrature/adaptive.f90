@@ -97,10 +97,16 @@ contains
     end if
 
     used_cc = .false.
-    call eval_cell_error_pair(cell, part, order_lo, order_hi, integral_hi, abs_hi, &
-                              sdiff, bdiff, amb_hi, err, fld=fld, lut=lut, &
-                              n_beta=n_beta, beta_centers=beta_centers, beta_radii=beta_radii, &
-                              cutcell_mode=cutcell_mode, used_cutcell=used_cc)
+    if (present(n_beta) .and. present(beta_centers) .and. present(beta_radii)) then
+      call eval_cell_error_pair(cell, part, order_lo, order_hi, integral_hi, abs_hi, &
+                                sdiff, bdiff, amb_hi, err, fld=fld, lut=lut, &
+                                n_beta=n_beta, beta_centers=beta_centers, beta_radii=beta_radii, &
+                                cutcell_mode=cutcell_mode, used_cutcell=used_cc)
+    else
+      call eval_cell_error_pair(cell, part, order_lo, order_hi, integral_hi, abs_hi, &
+                                sdiff, bdiff, amb_hi, err, fld=fld, lut=lut, &
+                                cutcell_mode=cutcell_mode, used_cutcell=used_cc)
+    end if
     if (.not. err%is_ok()) return
 
     if (cell%state == CELL_STATE_INTERIOR) then
