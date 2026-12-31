@@ -14,6 +14,8 @@ module librsbint_attractors
   real(dp),     parameter :: QTAIM_MIN_FIELD_VAL   = 1.0e-5_dp
   real(dp),     parameter :: ELF_MIN_FIELD_VAL     = 0.25_dp
   real(dp),     parameter :: ELF_SHELL_SEED_RAD    = 0.7_dp
+  real(dp),     parameter :: ELF_PI_SEED_RAD       = 0.5_dp
+  real(dp),     parameter :: ELF_PI_BOND_MAX_DIST2 = 20.25_dp
   real(dp),     parameter :: BOND_SEED_MAX_DIST2   = 64.0_dp
   real(dp),     parameter :: NUCLEAR_MATCH_DIST2   = 0.15_dp * 0.15_dp
   real(dp),     parameter :: COORD_QUANT_SCALE     = 1.0e3_dp
@@ -36,7 +38,7 @@ contains
     real(dp),      intent(in), optional :: merge_tol, min_val
 
     integer(i32) :: ng, ix, iy, iz, i, j, k, natom, nseeds, max_seeds, idx, n_dm
-    real(dp) :: mtol, fmin, h(3), d2, ptol
+    real(dp) :: mtol, fmin, h(3), d2, ptol, bvec(3), bmid(3), u_perp(3), v_perp(3), blen, ulen
     integer(i32) :: nfound, istat
     logical :: is_dup, any_err
     real(dp), allocatable :: gpts(:,:), gvals(:), grid3d(:,:,:), seeds(:,:)
@@ -97,7 +99,7 @@ contains
       end do
     end do
 
-    max_seeds = natom + natom * natom + 12_i32 * natom + ng * ng * ng / 4_i32 + 64_i32
+    max_seeds = natom + 3_i32 * natom * natom + 12_i32 * natom + ng * ng * ng / 4_i32 + 64_i32
     allocate(seeds(3, max_seeds), cand(max_seeds), stat=istat)
     if (istat /= 0) then
       deallocate(gpts, gvals, grid3d)
@@ -121,10 +123,38 @@ contains
           end do
         end if
         do j = i + 1_i32, natom
-          if (sum((nuc_coords(:, i) - nuc_coords(:, j))**2) <= BOND_SEED_MAX_DIST2) then
+          bvec = nuc_coords(:, j) - nuc_coords(:, i)
+          d2   = sum(bvec * bvec)
+          if (d2 <= BOND_SEED_MAX_DIST2) then
+            bmid = 0.5_dp * (nuc_coords(:, i) + nuc_coords(:, j))
             if (nseeds < max_seeds) then
               nseeds = nseeds + 1_i32
-              seeds(:, nseeds) = 0.5_dp * (nuc_coords(:, i) + nuc_coords(:, j))
+              seeds(:, nseeds) = bmid
+            end if
+            ! For ELF, seed 4 orthogonal off-bond offsets around short bonds so pi-bond/banana
+            ! attractors above and below molecular symmetry planes are always seeded deterministically.
+            if (is_elf .and. d2 > 1.0e-6_dp .and. d2 <= ELF_PI_BOND_MAX_DIST2) then
+              blen = sqrt(d2)
+              bvec = bvec / blen
+              if (abs(bvec(3)) < 0.9_dp) then
+                u_perp = [-bvec(2), bvec(1), 0.0_dp]
+              else
+                u_perp = [0.0_dp, -bvec(3), bvec(2)]
+              end if
+              ulen = sqrt(sum(u_perp * u_perp))
+              if (ulen > 1.0e-12_dp) then
+                u_perp = u_perp / ulen
+                v_perp = [bvec(2)*u_perp(3) - bvec(3)*u_perp(2), &
+                          bvec(3)*u_perp(1) - bvec(1)*u_perp(3), &
+                          bvec(1)*u_perp(2) - bvec(2)*u_perp(1)]
+                if (nseeds + 4_i32 <= max_seeds) then
+                  seeds(:, nseeds + 1_i32) = bmid + ELF_PI_SEED_RAD * u_perp
+                  seeds(:, nseeds + 2_i32) = bmid - ELF_PI_SEED_RAD * u_perp
+                  seeds(:, nseeds + 3_i32) = bmid + ELF_PI_SEED_RAD * v_perp
+                  seeds(:, nseeds + 4_i32) = bmid - ELF_PI_SEED_RAD * v_perp
+                  nseeds = nseeds + 4_i32
+                end if
+              end if
             end if
           end if
         end do
