@@ -312,7 +312,9 @@ def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
         atoms.append(f"C {rcc * np.cos(th):.8f} {rcc * np.sin(th):.8f} 0.0")
         atoms.append(f"H {(rcc + rch) * np.cos(th):.8f} {(rcc + rch) * np.sin(th):.8f} 0.0")
     mol = gto.M(atom="; ".join(atoms), basis="sto-3g", unit="Bohr", verbose=0)
-    mf = scf.RHF(mol).run()
+    mf = scf.RHF(mol)
+    mf.conv_tol = 1e-11
+    mf.run()
     ref = pyscf_components(mol, mf)
 
     with lr.from_pyscf(mol, mf) as wf:
@@ -382,7 +384,7 @@ def test_benzene_d6h_symmetry_aim_and_elf(pyscf_components):
         assert float(np.mean(ortho)) > float(np.mean(para)) > float(np.mean(meta)) > 0.0
         assert np.ptp([float(ov_off["deloc_matrix"][c_idx[i], h_idx[i]]) for i in range(6)]) < 8e-3
 
-        with wf.partition("elf", ngrid_axis=11) as p_elf:
+        with wf.partition("elf", ngrid_axis=13) as p_elf:
             bsym_elf = p_elf.symmetry(wf)
             assert bsym_elf is not None
             assert bsym_elf.symmetry.point_group == "D6h"
@@ -482,7 +484,9 @@ def test_nh3_c3v_non_cubic_symmetry_conservation(pyscf_components):
         for k in range(3)
     ]
     mol = gto.M(atom="; ".join(atoms), basis="sto-3g", unit="Bohr", verbose=0)
-    mf = scf.RHF(mol).run()
+    mf = scf.RHF(mol)
+    mf.conv_tol = 1e-11
+    mf.run()
     ref = pyscf_components(mol, mf)
 
     with (

@@ -165,32 +165,29 @@ contains
   end function box_sphere_relation
 
   ! Refinement ratio for any nucleus inside cell c that is NOT covered by a PoU beta-sphere.
-  pure real(dp) function uncovered_nuc_ratio(c, n_beta, natom_in, rord_scale, &
-                                             nuc_coords, nuc_h_targets, nuc_covered) result(ratio)
+  pure real(dp) function uncovered_nuc_ratio(c, natom_in, rord_scale, &
+                                             nuc_coords, nuc_covered, nuc_h_targets) result(ratio)
     type(octree_cell_t), intent(in) :: c
-    integer(i32),        intent(in) :: n_beta, natom_in
+    integer(i32),        intent(in) :: natom_in
     real(dp),            intent(in) :: rord_scale
-    real(dp),            intent(in), optional :: nuc_coords(:,:), nuc_h_targets(:)
-    logical,             intent(in), optional :: nuc_covered(:)
+    real(dp),            intent(in) :: nuc_coords(:,:)
+    logical,             intent(in) :: nuc_covered(:)
+    real(dp),            intent(in), optional :: nuc_h_targets(:)
     integer(i32) :: k
 
     ratio = 0.0_dp
     if (.not. c%has_nucleus .or. c%nuc_h_target <= 0.0_dp) return
-    if (n_beta > 0_i32 .and. present(nuc_coords) .and. present(nuc_covered)) then
-      do k = 1_i32, natom_in
-        if (nuc_covered(k)) cycle
-        if (all(nuc_coords(:, k) >= c%xmin - 1.0e-9_dp .and. &
-                nuc_coords(:, k) <= c%xmax + 1.0e-9_dp)) then
-          if (present(nuc_h_targets)) then
-            ratio = max(ratio, c%side / (nuc_h_targets(k) * rord_scale))
-          else
-            ratio = max(ratio, c%side / (c%nuc_h_target * rord_scale))
-          end if
+    do k = 1_i32, natom_in
+      if (nuc_covered(k)) cycle
+      if (all(nuc_coords(:, k) >= c%xmin - 1.0e-9_dp .and. &
+              nuc_coords(:, k) <= c%xmax + 1.0e-9_dp)) then
+        if (present(nuc_h_targets)) then
+          ratio = max(ratio, c%side / (nuc_h_targets(k) * rord_scale))
+        else
+          ratio = max(ratio, c%side / (c%nuc_h_target * rord_scale))
         end if
-      end do
-    else
-      ratio = c%side / (c%nuc_h_target * rord_scale)
-    end if
+      end if
+    end do
   end function uncovered_nuc_ratio
 
   ! Build an error-controlled adaptive quadrature point cloud on an octree over [bbox_min, bbox_max].
@@ -396,7 +393,13 @@ contains
       return
     end if
 
-    call octree_classify_all(tree, part, err, nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
+    if (present(nuc_coords) .and. present(nuc_h_targets)) then
+      call octree_classify_all(tree, part, err, nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
+    else if (present(nuc_coords)) then
+      call octree_classify_all(tree, part, err, nuc_coords=nuc_coords)
+    else
+      call octree_classify_all(tree, part, err)
+    end if
     if (.not. err%is_ok()) then
       if (allocated(nuc_covered)) deallocate(nuc_covered)
       if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
@@ -449,12 +452,17 @@ contains
         do i = 1_i32, tree%ncells
           if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
           if (tree%cells(i)%level >= dmax) cycle
-          if (allocated(nuc_covered)) then
-            ratio_i = uncovered_nuc_ratio(tree%cells(i), n_beta, natom_in, rord_scale, &
-                                          nuc_coords, nuc_h_targets, nuc_covered)
+          if (.not. tree%cells(i)%has_nucleus .or. tree%cells(i)%nuc_h_target <= 0.0_dp) cycle
+          if (n_beta > 0_i32 .and. present(nuc_coords) .and. allocated(nuc_covered)) then
+            if (present(nuc_h_targets)) then
+              ratio_i = uncovered_nuc_ratio(tree%cells(i), natom_in, rord_scale, &
+                                            nuc_coords, nuc_covered, nuc_h_targets)
+            else
+              ratio_i = uncovered_nuc_ratio(tree%cells(i), natom_in, rord_scale, &
+                                            nuc_coords, nuc_covered)
+            end if
           else
-            ratio_i = uncovered_nuc_ratio(tree%cells(i), n_beta, natom_in, rord_scale, &
-                                          nuc_coords, nuc_h_targets)
+            ratio_i = tree%cells(i)%side / (tree%cells(i)%nuc_h_target * rord_scale)
           end if
           if (ratio_i > 1.0_dp .and. ratio_i > max_ratio) max_ratio = ratio_i
         end do
@@ -465,12 +473,17 @@ contains
           do i = 1_i32, tree%ncells
             if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
             if (tree%cells(i)%level >= dmax) cycle
-            if (allocated(nuc_covered)) then
-              ratio_i = uncovered_nuc_ratio(tree%cells(i), n_beta, natom_in, rord_scale, &
-                                            nuc_coords, nuc_h_targets, nuc_covered)
+            if (.not. tree%cells(i)%has_nucleus .or. tree%cells(i)%nuc_h_target <= 0.0_dp) cycle
+            if (n_beta > 0_i32 .and. present(nuc_coords) .and. allocated(nuc_covered)) then
+              if (present(nuc_h_targets)) then
+                ratio_i = uncovered_nuc_ratio(tree%cells(i), natom_in, rord_scale, &
+                                              nuc_coords, nuc_covered, nuc_h_targets)
+              else
+                ratio_i = uncovered_nuc_ratio(tree%cells(i), natom_in, rord_scale, &
+                                              nuc_coords, nuc_covered)
+              end if
             else
-              ratio_i = uncovered_nuc_ratio(tree%cells(i), n_beta, natom_in, rord_scale, &
-                                            nuc_coords, nuc_h_targets)
+              ratio_i = tree%cells(i)%side / (tree%cells(i)%nuc_h_target * rord_scale)
             end if
             if (ratio_i >= NUC_TIER_REL_BAND * max_ratio .and. ratio_i > 1.0_dp) then
               mask(i) = .true.
@@ -480,9 +493,7 @@ contains
           step_pts = 7_i64 * int(n_to_split, i64) * int(n_pts_int, i64)
           if (n_to_split > 0_i32 .and. n_to_split <= k_cap .and. &
               step_pts <= int(0.55_dp * real(pmax, dp), i64)) then
-            call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
-                                    nuc_h_targets=nuc_h_targets, &
-                                    max_level_cap=dmax, drop_exterior=drop_ext)
+            call refine_tree_masked(mask)
             deallocate(mask, inside_beta)
             if (.not. err%is_ok()) then
               if (allocated(nuc_covered)) deallocate(nuc_covered)
@@ -533,9 +544,7 @@ contains
           step_pts = 7_i64 * int(n_to_split, i64) * int(n_pts_int, i64)
           if (n_to_split > 0_i32 .and. n_to_split <= k_cap .and. &
               step_pts <= int(0.55_dp * real(pmax, dp), i64)) then
-            call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
-                                    nuc_h_targets=nuc_h_targets, &
-                                    max_level_cap=dmax, drop_exterior=drop_ext)
+            call refine_tree_masked(mask)
             deallocate(mask, inside_beta)
             if (.not. err%is_ok()) then
               if (allocated(nuc_covered)) deallocate(nuc_covered)
@@ -717,9 +726,7 @@ contains
         exit
       end if
 
-      call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
-                              nuc_h_targets=nuc_h_targets, &
-                              max_level_cap=dmax, drop_exterior=drop_ext)
+      call refine_tree_masked(mask)
       deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask, inside_beta)
       if (.not. err%is_ok()) return
     end do
@@ -960,6 +967,24 @@ contains
     if (allocated(nuc_covered)) deallocate(nuc_covered)
     if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
     call err%clear()
+
+  contains
+
+    subroutine refine_tree_masked(rmask)
+      logical, intent(in) :: rmask(:)
+      if (present(nuc_coords) .and. present(nuc_h_targets)) then
+        call octree_refine_mask(tree, rmask, part, err, nuc_coords=nuc_coords, &
+                                nuc_h_targets=nuc_h_targets, &
+                                max_level_cap=dmax, drop_exterior=drop_ext)
+      else if (present(nuc_coords)) then
+        call octree_refine_mask(tree, rmask, part, err, nuc_coords=nuc_coords, &
+                                max_level_cap=dmax, drop_exterior=drop_ext)
+      else
+        call octree_refine_mask(tree, rmask, part, err, &
+                                max_level_cap=dmax, drop_exterior=drop_ext)
+      end if
+    end subroutine refine_tree_masked
+
   end subroutine build_adaptive_quadrature
 
 end module librsbint_adaptive
