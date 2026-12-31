@@ -164,6 +164,35 @@ contains
     end if
   end function box_sphere_relation
 
+  ! Refinement ratio for any nucleus inside cell c that is NOT covered by a PoU beta-sphere.
+  pure real(dp) function uncovered_nuc_ratio(c, n_beta, natom_in, rord_scale, &
+                                             nuc_coords, nuc_h_targets, nuc_covered) result(ratio)
+    type(octree_cell_t), intent(in) :: c
+    integer(i32),        intent(in) :: n_beta, natom_in
+    real(dp),            intent(in) :: rord_scale
+    real(dp),            intent(in), optional :: nuc_coords(:,:), nuc_h_targets(:)
+    logical,             intent(in), optional :: nuc_covered(:)
+    integer(i32) :: k
+
+    ratio = 0.0_dp
+    if (.not. c%has_nucleus .or. c%nuc_h_target <= 0.0_dp) return
+    if (n_beta > 0_i32 .and. present(nuc_coords) .and. present(nuc_covered)) then
+      do k = 1_i32, natom_in
+        if (nuc_covered(k)) cycle
+        if (all(nuc_coords(:, k) >= c%xmin - 1.0e-9_dp .and. &
+                nuc_coords(:, k) <= c%xmax + 1.0e-9_dp)) then
+          if (present(nuc_h_targets)) then
+            ratio = max(ratio, c%side / (nuc_h_targets(k) * rord_scale))
+          else
+            ratio = max(ratio, c%side / (c%nuc_h_target * rord_scale))
+          end if
+        end if
+      end do
+    else
+      ratio = c%side / (c%nuc_h_target * rord_scale)
+    end if
+  end function uncovered_nuc_ratio
+
   ! Build an error-controlled adaptive quadrature point cloud on an octree over [bbox_min, bbox_max].
   ! Supports Saye (Algoim) cut-cell high-order quadrature, certified nuclear beta-spheres,
   ! inverted-coordinate R^3 exterior frusta, minimal interior cubatures, and Morton LUT short-circuiting.
@@ -358,14 +387,21 @@ contains
           end if
         end do
       end if
-      deallocate(nuc_covered)
     end if
 
     call octree_init_uniform(bbox_min, bbox_max, lvl0, tree, err, prune_outside=has_fld)
-    if (.not. err%is_ok()) return
+    if (.not. err%is_ok()) then
+      if (allocated(nuc_covered)) deallocate(nuc_covered)
+      if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
+      return
+    end if
 
     call octree_classify_all(tree, part, err, nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
-    if (.not. err%is_ok()) return
+    if (.not. err%is_ok()) then
+      if (allocated(nuc_covered)) deallocate(nuc_covered)
+      if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
+      return
+    end if
 
     drop_ext = (.not. part%exhaustive)
     max_iter = max(24_i32, 12_i32 * (dmax - lvl0 + 1_i32))
@@ -404,7 +440,62 @@ contains
       end do
       k_cap = int(max(1_i64, (pmax - nq_est) / (7_i64 * int(n_pts_int, i64))), i32)
 
-      ! Priority 0a: ensure octree cubes overlapping the active core (0.75 * R_beta) of any PoU
+      ! Priority 0a: resolve under-resolved nuclear-cusp tier for any nucleus NOT covered by a
+      ! beta-sphere (must precede PoU shell refinement so uncovered heavy-atom cusps such as ELF
+      ! C(O)/C(C) are never starved by light-atom beta-sphere shells).
+      if (iter < max_iter .and. nq_est < pmax) then
+        rord_scale = real(rord, dp) / 4.0_dp
+        max_ratio = 0.0_dp
+        do i = 1_i32, tree%ncells
+          if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
+          if (tree%cells(i)%level >= dmax) cycle
+          if (allocated(nuc_covered)) then
+            ratio_i = uncovered_nuc_ratio(tree%cells(i), n_beta, natom_in, rord_scale, &
+                                          nuc_coords, nuc_h_targets, nuc_covered)
+          else
+            ratio_i = uncovered_nuc_ratio(tree%cells(i), n_beta, natom_in, rord_scale, &
+                                          nuc_coords, nuc_h_targets)
+          end if
+          if (ratio_i > 1.0_dp .and. ratio_i > max_ratio) max_ratio = ratio_i
+        end do
+        if (max_ratio > 1.0_dp) then
+          allocate(mask(tree%ncells))
+          mask = .false.
+          n_to_split = 0_i32
+          do i = 1_i32, tree%ncells
+            if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
+            if (tree%cells(i)%level >= dmax) cycle
+            if (allocated(nuc_covered)) then
+              ratio_i = uncovered_nuc_ratio(tree%cells(i), n_beta, natom_in, rord_scale, &
+                                            nuc_coords, nuc_h_targets, nuc_covered)
+            else
+              ratio_i = uncovered_nuc_ratio(tree%cells(i), n_beta, natom_in, rord_scale, &
+                                            nuc_coords, nuc_h_targets)
+            end if
+            if (ratio_i >= NUC_TIER_REL_BAND * max_ratio .and. ratio_i > 1.0_dp) then
+              mask(i) = .true.
+              n_to_split = n_to_split + 1_i32
+            end if
+          end do
+          step_pts = 7_i64 * int(n_to_split, i64) * int(n_pts_int, i64)
+          if (n_to_split > 0_i32 .and. n_to_split <= k_cap .and. &
+              step_pts <= int(0.55_dp * real(pmax, dp), i64)) then
+            call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
+                                    nuc_h_targets=nuc_h_targets, &
+                                    max_level_cap=dmax, drop_exterior=drop_ext)
+            deallocate(mask, inside_beta)
+            if (.not. err%is_ok()) then
+              if (allocated(nuc_covered)) deallocate(nuc_covered)
+              if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
+              return
+            end if
+            cycle
+          end if
+          deallocate(mask)
+        end if
+      end if
+
+      ! Priority 0b: ensure octree cubes overlapping the active core (0.75 * R_beta) of any PoU
       ! beta-sphere resolve chi(r^2 / R_beta^2) before boundary refinement can starve them.
       if (iter < max_iter .and. nq_est < pmax .and. n_beta > 0_i32) then
         rord_scale = 0.42_dp * (real(rord, dp) / 4.0_dp)
@@ -446,64 +537,11 @@ contains
                                     nuc_h_targets=nuc_h_targets, &
                                     max_level_cap=dmax, drop_exterior=drop_ext)
             deallocate(mask, inside_beta)
-            if (.not. err%is_ok()) return
-            cycle
-          end if
-          deallocate(mask)
-        end if
-      end if
-
-      ! Priority 0b: resolve under-resolved nuclear-cusp tier for any nucleus NOT covered by a beta-sphere
-      if (iter < max_iter .and. nq_est < pmax) then
-        rord_scale = real(rord, dp) / 4.0_dp
-        max_ratio = 0.0_dp
-        do i = 1_i32, tree%ncells
-          if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
-          if (tree%cells(i)%has_nucleus .and. tree%cells(i)%nuc_h_target > 0.0_dp .and. &
-              tree%cells(i)%level < dmax) then
-            cell_in_beta = .false.
-            do k = 1_i32, n_beta
-              if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                      beta_centers(:, k), beta_radii(k)) <= 0_i32) then
-                cell_in_beta = .true.; exit
-              end if
-            end do
-            if (cell_in_beta) cycle
-            ratio_i = tree%cells(i)%side / (tree%cells(i)%nuc_h_target * rord_scale)
-            if (ratio_i > 1.0_dp .and. ratio_i > max_ratio) max_ratio = ratio_i
-          end if
-        end do
-        if (max_ratio > 1.0_dp) then
-          allocate(mask(tree%ncells))
-          mask = .false.
-          n_to_split = 0_i32
-          do i = 1_i32, tree%ncells
-            if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
-            if (tree%cells(i)%has_nucleus .and. tree%cells(i)%nuc_h_target > 0.0_dp .and. &
-                tree%cells(i)%level < dmax) then
-              cell_in_beta = .false.
-              do k = 1_i32, n_beta
-                if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                        beta_centers(:, k), beta_radii(k)) <= 0_i32) then
-                  cell_in_beta = .true.; exit
-                end if
-              end do
-              if (cell_in_beta) cycle
-              ratio_i = tree%cells(i)%side / (tree%cells(i)%nuc_h_target * rord_scale)
-              if (ratio_i >= NUC_TIER_REL_BAND * max_ratio .and. ratio_i > 1.0_dp) then
-                mask(i) = .true.
-                n_to_split = n_to_split + 1_i32
-              end if
+            if (.not. err%is_ok()) then
+              if (allocated(nuc_covered)) deallocate(nuc_covered)
+              if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
+              return
             end if
-          end do
-          step_pts = 7_i64 * int(n_to_split, i64) * int(n_pts_int, i64)
-          if (n_to_split > 0_i32 .and. n_to_split <= k_cap .and. &
-              step_pts <= int(0.55_dp * real(pmax, dp), i64)) then
-            call octree_refine_mask(tree, mask, part, err, nuc_coords=nuc_coords, &
-                                    nuc_h_targets=nuc_h_targets, &
-                                    max_level_cap=dmax, drop_exterior=drop_ext)
-            deallocate(mask, inside_beta)
-            if (.not. err%is_ok()) return
             cycle
           end if
           deallocate(mask)
@@ -919,6 +957,7 @@ contains
     quad%n_ambiguous_pts = n_amb
 
     deallocate(active_tree_idx, clouds, is_excised)
+    if (allocated(nuc_covered)) deallocate(nuc_covered)
     if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
     call err%clear()
   end subroutine build_adaptive_quadrature
