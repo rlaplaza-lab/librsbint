@@ -1146,7 +1146,7 @@ def symmetrize_results(results: Results, basin_sym: BasinSymmetry) -> Results:
             e_xc_term - (new_totals["e_xc_semi"] + hyb * new_totals["e_exchange_ks"])
         )
     if results.all_nuclei_assigned:
-        e_self, v_cl, e_inter = _reassemble_nuclear_iqa(
+        e_self, v_cl, _ = _reassemble_nuclear_iqa(
             kt,
             j_mat,
             x_mat,
@@ -1156,6 +1156,11 @@ def symmetrize_results(results: Results, basin_sym: BasinSymmetry) -> Results:
             results.nucleus_to_basin,
             vxc_intra if is_dft else None,
         )
+        e_self = _avg_1d(e_self, orbits, slot_map)
+        v_cl = _avg_2d(v_cl, porbits, slot_map)
+        np.fill_diagonal(v_cl, 0.0)
+        e_inter = v_cl + v_xc
+        np.fill_diagonal(e_inter, 0.0)
         e_asm = float(np.sum(e_self) + 0.5 * np.sum(e_inter))
         new_totals["e_total_assembled"] = e_asm
         new_diag["assembly_residual"] = abs(e_asm - e_comp)
