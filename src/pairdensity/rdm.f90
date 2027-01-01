@@ -21,7 +21,8 @@ module librsbint_rdm
                                         COULOMB_BACKEND_DIRECT, COULOMB_BACKEND_FMM, &
                                         COULOMB_BACKEND_OCTREE_FMM
   use librsbint_isdf,             only: compute_rdm2_isdf
-  use librsbint_mpi_context,      only: mpi_context_t, mpi_allreduce_sum_2d_dp, mpi_allreduce_max_i32
+  use librsbint_mpi_context,      only: mpi_context_t, mpi_allreduce_sum_2d_dp, &
+                                        mpi_allreduce_max_i32, mpi_bcast_1d_dp, mpi_bcast_2d_dp
   use librsbint_timers,           only: perf_counters_t
   implicit none
   private
@@ -327,6 +328,7 @@ contains
     integer(i64) :: iq, mem_mb
     integer(i32), allocatable :: my_k(:), nz_idx(:)
     real(dp),     allocatable :: f_batch(:,:), lam_batch(:), j_tmp(:,:), w_loc(:,:), nz_val(:)
+    real(dp),     allocatable :: vecs_sync(:,:), lam_sync(:)
     real(dp) :: eps, acc
     type(error_t) :: sync_err
 
@@ -391,6 +393,22 @@ contains
     w_loc = 0.0_dp
     call err%clear()
 
+    if (nprocs > 1_i32 .and. present(mpi_ctx)) then
+      allocate(vecs_sync(npair, factors%rank), lam_sync(factors%rank), stat=istat)
+      if (istat /= 0) then
+        deallocate(my_k, w_loc)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate MPI factor sync buffers")
+        return
+      end if
+      vecs_sync = factors%vecs(1:npair, 1:factors%rank)
+      lam_sync  = factors%lambda(1:factors%rank)
+      call mpi_bcast_2d_dp(mpi_ctx, vecs_sync, err)
+      if (err%is_ok()) call mpi_bcast_1d_dp(mpi_ctx, lam_sync, err)
+      if (.not. err%is_ok()) then
+        deallocate(vecs_sync, lam_sync, my_k, w_loc); return
+      end if
+    end if
+
     n_my = 0_i32
     do k = rank + 1_i32, factors%rank, nprocs
       n_my = n_my + 1_i32
@@ -410,10 +428,19 @@ contains
 
           do k = 1_i32, nb_k
             kk = my_k(k0 + k - 1_i32)
-            lam_batch(k) = factors%lambda(kk)
+            if (allocated(lam_sync)) then
+              lam_batch(k) = lam_sync(kk)
+            else
+              lam_batch(k) = factors%lambda(kk)
+            end if
             n_nz = 0_i32
             do ii = 1_i32, npair
-              if (abs(factors%vecs(ii, kk)) > 1.0e-15_dp) then
+              if (allocated(vecs_sync)) then
+                if (abs(vecs_sync(ii, kk)) > 1.0e-15_dp) then
+                  n_nz = n_nz + 1_i32
+                  nz_idx(n_nz) = ii; nz_val(n_nz) = vecs_sync(ii, kk)
+                end if
+              else if (abs(factors%vecs(ii, kk)) > 1.0e-15_dp) then
                 n_nz = n_nz + 1_i32
                 nz_idx(n_nz) = ii; nz_val(n_nz) = factors%vecs(ii, kk)
               end if
@@ -751,13 +778,32 @@ contains
     allocate(c_core(basis%nao, n_core), occ_core(n_core))
     occ_core = 1.0_dp
     if (do_loc .and. n_core >= 2_i32 .and. basis%natom >= 2_i32) then
-      call localize_occupied_mos_pm(basis, state%overlap, n_core, &
-                                    state%mo_coeff_alpha(:, 1:n_core), c_core, err)
+      if (present(mpi_ctx)) then
+        if (.not. mpi_ctx%enabled .or. mpi_ctx%nprocs <= 1_i32 .or. mpi_ctx%rank == 0_i32) then
+          call localize_occupied_mos_pm(basis, state%overlap, n_core, &
+                                        state%mo_coeff_alpha(:, 1:n_core), c_core, err)
+        else
+          c_core = 0.0_dp
+          call err%clear()
+        end if
+        if (mpi_ctx%enabled .and. mpi_ctx%nprocs > 1_i32) then
+          call mpi_bcast_2d_dp(mpi_ctx, c_core, err)
+        end if
+      else
+        call localize_occupied_mos_pm(basis, state%overlap, n_core, &
+                                      state%mo_coeff_alpha(:, 1:n_core), c_core, err)
+      end if
       if (.not. err%is_ok()) then
         deallocate(mo_act, c_core, occ_core); return
       end if
     else
       c_core = state%mo_coeff_alpha(:, 1:n_core)
+      if (present(mpi_ctx)) then
+        if (mpi_ctx%enabled .and. mpi_ctx%nprocs > 1_i32) then
+          call mpi_bcast_2d_dp(mpi_ctx, c_core, err)
+          if (.not. err%is_ok()) then; deallocate(mo_act, c_core, occ_core); return; end if
+        end if
+      end if
     end if
 
     call eval_mo_matrix_on_quad(quad, basis, n_core, c_core, mo_core, err)

@@ -10,7 +10,9 @@ module librsbint_isdf
                                       compute_cell_fmm_pair_batch_coulomb
   use librsbint_fmm_adapter,    only: compute_fmm_pair_batch_coulomb
   use librsbint_omp_utils,      only: omp_max_threads_safe
-  use librsbint_mpi_context,    only: mpi_context_t, mpi_allreduce_sum_2d_dp, mpi_allreduce_max_i32
+  use librsbint_mpi_context,    only: mpi_context_t, mpi_allreduce_sum_2d_dp, &
+                                      mpi_allreduce_max_i32, mpi_bcast_1d_dp, &
+                                      mpi_bcast_2d_dp, mpi_bcast_1d_i64
   use librsbint_timers,         only: perf_counters_t
   implicit none
   private
@@ -62,7 +64,8 @@ contains
   !   phi_i(r_q) * phi_j(r_q) ~= sum_{mu=1}^{r} zeta(q, mu) * phi_i(r_{idx(mu)}) * phi_j(r_{idx(mu)})
   ! Uses rank-1 separable Gaussian Khatri-Rao sketching + DGEQP3 pivoting (O(nq * n_mo * r)) and
   ! Hadamard-product normal equations (P_sub^o2) * zeta^T = (P_grid,sub^o2)^T (O(nq * r * n_mo + r^3)).
-  subroutine isdf_build_from_mos(nq, w, n_mo, mo_vals, rank_req, rank_out, interp_idx, zeta, err)
+  subroutine isdf_build_from_mos(nq, w, n_mo, mo_vals, rank_req, rank_out, interp_idx, zeta, err, &
+                                 mpi_ctx)
     integer(i64), intent(in)  :: nq
     integer(i32), intent(in)  :: n_mo, rank_req
     real(dp),     intent(in)  :: w(nq), mo_vals(nq, n_mo)
@@ -70,6 +73,7 @@ contains
     integer(i64), allocatable, intent(out) :: interp_idx(:)
     real(dp),     allocatable, intent(out) :: zeta(:,:) ! (nq, rank_out)
     type(error_t), intent(inout) :: err
+    type(mpi_context_t), intent(in), optional :: mpi_ctx
 
     integer(i32) :: r, r_ov, nq32, lwork, info, istat, mu
     integer(i32) :: nt, n_blk, ib, b_lo, b_hi, nb_k, k_loc, n_cand, cand_off
@@ -261,6 +265,15 @@ contains
       deallocate(jpvt)
     end if
 
+    if (present(mpi_ctx)) then
+      if (mpi_ctx%enabled .and. mpi_ctx%nprocs > 1_i32) then
+        call mpi_bcast_1d_i64(mpi_ctx, interp_idx(1:r), err)
+        if (.not. err%is_ok()) then
+          deallocate(interp_idx); return
+        end if
+      end if
+    end if
+
     allocate(mo_sub(r, n_mo), p_sub(r, r), p_gs(nq32, r), &
              gram(r, r), rhs(r, nq32), zeta(nq32, r), stat=istat)
     if (istat /= 0) then
@@ -380,7 +393,7 @@ contains
     nullify(tree_ptr)
     bk     = ISDF_BACKEND_FMM; if (present(backend))      bk     = backend
     eps    = 1.0e-7_dp;        if (present(eps_fmm))      eps    = eps_fmm
-    b_cap  = 32_i32;           if (present(max_batch_nd)) b_cap  = max(1_i32, max_batch_nd)
+    b_cap  = 48_i32;           if (present(max_batch_nd)) b_cap  = max(1_i32, max_batch_nd)
     mem_mb = 4096_i64;         if (present(max_mem_mb))   mem_mb = max(64_i64, max_mem_mb)
 
     rank = 0_i32; nprocs = 1_i32
@@ -413,6 +426,17 @@ contains
       deallocate(t_sym, eigs, local_mat)
       call err%set(LIBRSBINT_ERR_INTERNAL, "DSYEV failed on ISDF coefficient matrix T")
       return
+    end if
+
+    ! Broadcast eigendecomposition from rank 0 so all MPI ranks partition the exact same eigenbasis
+    ! (critical when T has degenerate eigenvalues or OpenMP BLAS ordering varies across ranks).
+    if (present(mpi_ctx)) then
+      if (mpi_ctx%enabled .and. mpi_ctx%nprocs > 1_i32) then
+        call mpi_bcast_2d_dp(mpi_ctx, t_sym, err)
+        if (.not. err%is_ok()) then; deallocate(t_sym, eigs, local_mat); return; end if
+        call mpi_bcast_1d_dp(mpi_ctx, eigs, err)
+        if (.not. err%is_ok()) then; deallocate(t_sym, eigs, local_mat); return; end if
+      end if
     end if
 
     max_e   = maxval(abs(eigs))
@@ -555,7 +579,8 @@ contains
     real(dp),     allocatable :: zeta(:,:), mo_sub(:,:), p_mat(:,:), t_mat(:,:)
 
     r_req = max(n_occ, min(int(quad%nq, i32), nint(rank_factor * real(n_occ, dp), i32)))
-    call isdf_build_from_mos(quad%nq, quad%w, n_occ, mo_vals, r_req, r_out, idx, zeta, err)
+    call isdf_build_from_mos(quad%nq, quad%w, n_occ, mo_vals, r_req, r_out, idx, zeta, err, &
+                             mpi_ctx=mpi_ctx)
     if (.not. err%is_ok()) return
     if (present(rank_used_out)) rank_used_out = r_out
 
@@ -605,7 +630,8 @@ contains
     real(dp),     allocatable :: zeta(:,:), phi_pair(:,:), d2_mat(:,:), tmp(:,:), t_mat(:,:)
 
     r_req = max(nmo, min(int(quad%nq, i32), nint(rank_factor * real(nmo, dp), i32)))
-    call isdf_build_from_mos(quad%nq, quad%w, nmo, mo_grid, r_req, r_out, idx, zeta, err)
+    call isdf_build_from_mos(quad%nq, quad%w, nmo, mo_grid, r_req, r_out, idx, zeta, err, &
+                             mpi_ctx=mpi_ctx)
     if (.not. err%is_ok()) return
     if (present(rank_used_out)) rank_used_out = r_out
 

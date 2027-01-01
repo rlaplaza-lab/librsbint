@@ -23,7 +23,8 @@ module librsbint_exchange_hf
   use librsbint_screening,        only: screening_report_t, pair_product_energy_bound, &
                                         screen_pairs_by_energy_bound
   use librsbint_isdf,             only: compute_hf_exchange_isdf
-  use librsbint_mpi_context,      only: mpi_context_t, mpi_allreduce_sum_2d_dp, mpi_allreduce_max_i32
+  use librsbint_mpi_context,      only: mpi_context_t, mpi_allreduce_sum_2d_dp, &
+                                        mpi_allreduce_max_i32, mpi_bcast_2d_dp
   use librsbint_timers,           only: perf_counters_t, wall_time_sec
   implicit none
   private
@@ -546,13 +547,31 @@ contains
       if (can_loc) then
         tl0 = wall_time_sec()
         allocate(c_loc(basis%nao, n_occ))
-        call localize_occupied_mos_pm(basis, state%overlap, n_occ, c_occ(:, 1:n_occ), c_loc, err)
+        if (present(mpi_ctx)) then
+          if (.not. mpi_ctx%enabled .or. mpi_ctx%nprocs <= 1_i32 .or. mpi_ctx%rank == 0_i32) then
+            call localize_occupied_mos_pm(basis, state%overlap, n_occ, c_occ(:, 1:n_occ), c_loc, err)
+          else
+            c_loc = 0.0_dp
+            call err%clear()
+          end if
+          if (mpi_ctx%enabled .and. mpi_ctx%nprocs > 1_i32) then
+            call mpi_bcast_2d_dp(mpi_ctx, c_loc, err)
+          end if
+        else
+          call localize_occupied_mos_pm(basis, state%overlap, n_occ, c_occ(:, 1:n_occ), c_loc, err)
+        end if
         tl1 = wall_time_sec()
         if (present(perf)) perf%t_localize = perf%t_localize + (tl1 - tl0)
         if (.not. err%is_ok()) then; deallocate(c_occ, occ_vals, c_loc); return; end if
         call eval_mo_matrix_on_quad(quad, basis, n_occ, c_loc, mo_vals, err)
         deallocate(c_loc)
       else
+        if (present(mpi_ctx)) then
+          if (mpi_ctx%enabled .and. mpi_ctx%nprocs > 1_i32) then
+            call mpi_bcast_2d_dp(mpi_ctx, c_occ(:, 1:n_occ), err)
+            if (.not. err%is_ok()) then; deallocate(c_occ, occ_vals); return; end if
+          end if
+        end if
         call eval_mo_matrix_on_quad(quad, basis, n_occ, c_occ(:, 1:n_occ), mo_vals, err)
       end if
       deallocate(c_occ)
