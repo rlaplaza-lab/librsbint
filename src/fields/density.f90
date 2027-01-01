@@ -1,9 +1,12 @@
 module librsbint_density
   use librsbint_kinds,         only: dp, i32
   use librsbint_utils,         only: dgemm
+  use librsbint_omp_utils,     only: omp_in_parallel_safe
   use librsbint_basis,         only: gaussian_basis_t
   use librsbint_gaussian_eval, only: eval_ao_batch_active, T3_A, T3_B, T3_C
-  use librsbint_orbitals,      only: electronic_state_t
+  use librsbint_orbitals,      only: electronic_state_t, REPR_GRID
+  use librsbint_periodic_grid, only: periodic_grid_eval_density_batch
+  use librsbint_periodic_gto,  only: eval_pbc_ao_images_active, assemble_pbc_d_sub
   implicit none
   private
 
@@ -38,6 +41,229 @@ contains
     real(dp), intent(in) :: tau, lap_rho
     k_dens = tau - 0.25_dp * lap_rho
   end function kinetic_lap_from_tau
+
+  ! OpenMP-safe dense product C = A * B (uses Fortran matmul inside OpenMP to prevent OpenBLAS pthread deadlocks)
+  subroutine safe_dgemm_nn(m, n, k, a, b, c)
+    integer(i32), intent(in)  :: m, n, k
+    real(dp),     intent(in)  :: a(m, k), b(k, n)
+    real(dp),     intent(out) :: c(m, n)
+    if (omp_in_parallel_safe() .or. n <= 8_i32 .or. m <= 16_i32) then
+      c = matmul(a, b)
+    else
+      call dgemm('N', 'N', int(m), int(n), int(k), 1.0_dp, a, int(m), b, int(k), 0.0_dp, c, int(m))
+    end if
+  end subroutine safe_dgemm_nn
+
+  subroutine safe_dgemm_tn(m, n, k, a, b, c)
+    integer(i32), intent(in)  :: m, n, k
+    real(dp),     intent(in)  :: a(k, m), b(k, n)
+    real(dp),     intent(out) :: c(m, n)
+    if (omp_in_parallel_safe() .or. n <= 8_i32 .or. m <= 16_i32) then
+      c = matmul(transpose(a), b)
+    else
+      call dgemm('T', 'N', int(m), int(n), int(k), 1.0_dp, a, int(k), b, int(k), 0.0_dp, c, int(m))
+    end if
+  end subroutine safe_dgemm_tn
+
+  ! Fast O(n_act * npts + nk * nao * n_occ * npts) Bloch MO evaluation for periodic GTO states.
+  ! Completely avoids O(n_act^2) density submatrix assembly and multiplication!
+  subroutine eval_pbc_spin_via_mos(basis, state, spin, n_act, npts, img_ao, img_t, &
+                                   ao_val, ao_grad, ao_lap, ao_hess, &
+                                   do_g, do_t, do_l, do_h, do_gt, &
+                                   rho, grad, tau, lap, hess, grad_tau)
+    type(gaussian_basis_t),   intent(in)  :: basis
+    type(electronic_state_t), intent(in)  :: state
+    integer(i32),             intent(in)  :: spin, n_act, npts, img_ao(n_act), img_t(3, n_act)
+    real(dp),                 intent(in)  :: ao_val(n_act, npts)
+    real(dp),                 intent(in)  :: ao_grad(:,:,:), ao_lap(:,:), ao_hess(:,:,:)
+    logical,                  intent(in)  :: do_g, do_t, do_l, do_h, do_gt
+    real(dp),                 intent(out) :: rho(:), grad(:,:), tau(:), lap(:), hess(:,:), grad_tau(:,:)
+
+    integer(i32) :: nao, nk, nmo, ik, ia, ao_i, m, n_occ, q, c, a_c, b_c
+    real(dp) :: wk, occ_v, t_cart(3), kd, w_m, t_val, l_term, gt_val
+    logical  :: need_g, need_l, need_h
+    complex(dp) :: ph
+    complex(dp), allocatable :: ph_arr(:), phi_v(:,:), phi_g(:,:,:), phi_l(:,:), phi_h(:,:,:)
+    complex(dp), allocatable :: c_occ(:,:), mo_v(:,:), mo_g(:,:,:), mo_l(:,:), mo_h(:,:,:)
+    real(dp),    allocatable :: mo_w(:)
+
+    nao    = basis%nao
+    nk     = state%nk
+    nmo    = state%nmo
+    need_g = do_g .or. do_t .or. do_l .or. do_h .or. do_gt
+    need_l = do_l
+    need_h = do_h .or. do_gt
+
+    rho(1:npts) = 0.0_dp
+    if (do_g)  grad(:, 1:npts)     = 0.0_dp
+    if (do_t)  tau(1:npts)         = 0.0_dp
+    if (do_l)  lap(1:npts)         = 0.0_dp
+    if (do_h)  hess(:, 1:npts)     = 0.0_dp
+    if (do_gt) grad_tau(:, 1:npts) = 0.0_dp
+    if (nk <= 0_i32 .or. nmo <= 0_i32 .or. n_act <= 0_i32) return
+
+    allocate(ph_arr(n_act), phi_v(nao, npts), c_occ(nao, nmo), mo_w(nmo))
+    if (need_g) then
+      allocate(phi_g(nao, npts, 3))
+    else
+      allocate(phi_g(1, 1, 1))
+    end if
+    if (need_l) then
+      allocate(phi_l(nao, npts))
+    else
+      allocate(phi_l(1, 1))
+    end if
+    if (need_h) then
+      allocate(phi_h(nao, npts, 6))
+    else
+      allocate(phi_h(1, 1, 1))
+    end if
+
+    do ik = 1_i32, nk
+      wk    = state%k_weights(ik)
+      n_occ = 0_i32
+      do m = 1_i32, nmo
+        occ_v = merge(state%mo_occ_k_beta(m, ik), state%mo_occ_k_alpha(m, ik), &
+                      spin == 2_i32 .and. .not. state%is_restricted)
+        if (occ_v > 1.0e-12_dp) then
+          n_occ = n_occ + 1_i32
+          mo_w(n_occ) = wk * occ_v
+          if (spin == 2_i32 .and. .not. state%is_restricted) then
+            c_occ(:, n_occ) = state%mo_k_beta(:, m, ik)
+          else
+            c_occ(:, n_occ) = state%mo_k_alpha(:, m, ik)
+          end if
+        end if
+      end do
+      if (n_occ <= 0_i32) cycle
+
+      do ia = 1_i32, n_act
+        t_cart = real(img_t(1, ia), dp)*basis%lattice%a(:,1) + &
+                 real(img_t(2, ia), dp)*basis%lattice%a(:,2) + &
+                 real(img_t(3, ia), dp)*basis%lattice%a(:,3)
+        kd = dot_product(state%kpts_cart(:, ik), t_cart)
+        ph_arr(ia) = cmplx(cos(kd), sin(kd), dp)
+      end do
+
+      ! Unit-stride cache-local O(n_act * npts) folding with zero-skipping
+      phi_v = (0.0_dp, 0.0_dp)
+      if (need_g) phi_g = (0.0_dp, 0.0_dp)
+      if (need_l) phi_l = (0.0_dp, 0.0_dp)
+      if (need_h) phi_h = (0.0_dp, 0.0_dp)
+
+      do q = 1_i32, npts
+        do ia = 1_i32, n_act
+          if (abs(ao_val(ia, q)) <= 1.0e-30_dp) then
+            if (.not. need_g) cycle
+            if (abs(ao_grad(ia, q, 1)) + abs(ao_grad(ia, q, 2)) + abs(ao_grad(ia, q, 3)) <= 1.0e-30_dp) cycle
+          end if
+          ao_i = img_ao(ia)
+          ph   = ph_arr(ia)
+          phi_v(ao_i, q) = phi_v(ao_i, q) + ph * ao_val(ia, q)
+          if (need_g) then
+            phi_g(ao_i, q, 1) = phi_g(ao_i, q, 1) + ph * ao_grad(ia, q, 1)
+            phi_g(ao_i, q, 2) = phi_g(ao_i, q, 2) + ph * ao_grad(ia, q, 2)
+            phi_g(ao_i, q, 3) = phi_g(ao_i, q, 3) + ph * ao_grad(ia, q, 3)
+          end if
+          if (need_l) phi_l(ao_i, q) = phi_l(ao_i, q) + ph * ao_lap(ia, q)
+          if (need_h) then
+            do c = 1_i32, 6_i32
+              phi_h(ao_i, q, c) = phi_h(ao_i, q, c) + ph * ao_hess(ia, q, c)
+            end do
+          end if
+        end do
+      end do
+
+      allocate(mo_v(n_occ, npts))
+      mo_v = matmul(transpose(c_occ(1:nao, 1:n_occ)), phi_v)
+      do q = 1_i32, npts
+        do m = 1_i32, n_occ
+          rho(q) = rho(q) + mo_w(m) * real(conjg(mo_v(m, q)) * mo_v(m, q), dp)
+        end do
+      end do
+
+      if (need_g) then
+        allocate(mo_g(n_occ, npts, 3))
+        do c = 1_i32, 3_i32
+          mo_g(:, :, c) = matmul(transpose(c_occ(1:nao, 1:n_occ)), phi_g(:, :, c))
+        end do
+        if (do_g) then
+          do q = 1_i32, npts
+            do c = 1_i32, 3_i32
+              do m = 1_i32, n_occ
+                grad(c, q) = grad(c, q) + 2.0_dp * mo_w(m) * real(conjg(mo_v(m, q)) * mo_g(m, q, c), dp)
+              end do
+            end do
+          end do
+        end if
+        if (need_l) then
+          allocate(mo_l(n_occ, npts))
+          mo_l = matmul(transpose(c_occ(1:nao, 1:n_occ)), phi_l)
+        end if
+        if (do_t .or. do_l) then
+          do q = 1_i32, npts
+            t_val = 0.0_dp
+            do m = 1_i32, n_occ
+              w_m = mo_w(m)
+              t_val = t_val + 0.5_dp * w_m * ( &
+                real(conjg(mo_g(m, q, 1)) * mo_g(m, q, 1), dp) + &
+                real(conjg(mo_g(m, q, 2)) * mo_g(m, q, 2), dp) + &
+                real(conjg(mo_g(m, q, 3)) * mo_g(m, q, 3), dp) )
+            end do
+            if (do_t) tau(q) = tau(q) + t_val
+            if (do_l) then
+              l_term = 0.0_dp
+              do m = 1_i32, n_occ
+                l_term = l_term + 2.0_dp * mo_w(m) * real(conjg(mo_v(m, q)) * mo_l(m, q), dp)
+              end do
+              lap(q) = lap(q) + l_term + 4.0_dp * t_val
+            end if
+          end do
+        end if
+        if (need_l) deallocate(mo_l)
+        if (need_h) then
+          allocate(mo_h(n_occ, npts, 6))
+          do c = 1_i32, 6_i32
+            mo_h(:, :, c) = matmul(transpose(c_occ(1:nao, 1:n_occ)), phi_h(:, :, c))
+          end do
+          if (do_h) then
+            do q = 1_i32, npts
+              do c = 1_i32, 6_i32
+                do m = 1_i32, n_occ
+                  hess(c, q) = hess(c, q) + 2.0_dp * mo_w(m) * ( &
+                    real(conjg(mo_v(m, q)) * mo_h(m, q, c), dp) + &
+                    real(conjg(mo_g(m, q, H_I(c))) * mo_g(m, q, H_J(c)), dp) )
+                end do
+              end do
+            end do
+          end if
+          if (do_gt) then
+            do q = 1_i32, npts
+              do a_c = 1_i32, 3_i32
+                gt_val = 0.0_dp
+                do b_c = 1_i32, 3_i32
+                  do m = 1_i32, n_occ
+                    gt_val = gt_val + mo_w(m) * real(conjg(mo_g(m, q, b_c)) * mo_h(m, q, H_MAP(a_c, b_c)), dp)
+                  end do
+                end do
+                grad_tau(a_c, q) = grad_tau(a_c, q) + gt_val
+              end do
+            end do
+          end if
+          deallocate(mo_h)
+        end if
+        deallocate(mo_g)
+      end if
+      deallocate(mo_v)
+    end do
+
+    do q = 1_i32, npts
+      if (rho(q) < 0.0_dp) rho(q) = 0.0_dp
+      if (do_t .and. tau(q) < 0.0_dp) tau(q) = 0.0_dp
+    end do
+
+    deallocate(ph_arr, phi_v, phi_g, phi_l, phi_h, c_occ, mo_w)
+  end subroutine eval_pbc_spin_via_mos
 
   ! Evaluate one spin channel from active AOs using occupied MOs C_occ (O(n_act * n_occ * npts))
   subroutine eval_spin_via_mos(n_act, npts, n_occ, ao_idx, c_occ, ao_val, &
@@ -76,8 +302,7 @@ contains
       c_sub(:, i) = c_occ(ao_idx(1:n_act), i)
     end do
 
-    call dgemm('T', 'N', int(n_occ), int(npts), int(n_act), 1.0_dp, &
-               c_sub, int(n_act), ao_val, int(n_act), 0.0_dp, mo_v, int(n_occ))
+    call safe_dgemm_tn(n_occ, npts, n_act, c_sub, ao_val, mo_v)
 
     do q = 1_i32, npts
       rho(q) = max(0.0_dp, dot_product(mo_v(:, q), mo_v(:, q)))
@@ -86,8 +311,7 @@ contains
     if (do_g .or. do_t .or. do_l .or. do_h .or. do_gt .or. need_t3_calc) then
       allocate(mo_g(n_occ, npts, 3))
       do c = 1_i32, 3_i32
-        call dgemm('T', 'N', int(n_occ), int(npts), int(n_act), 1.0_dp, &
-                   c_sub, int(n_act), ao_grad(:, :, c), int(n_act), 0.0_dp, mo_g(:, :, c), int(n_occ))
+        call safe_dgemm_tn(n_occ, npts, n_act, c_sub, ao_grad(:, :, c), mo_g(:, :, c))
       end do
       if (do_g) then
         do q = 1_i32, npts
@@ -98,8 +322,7 @@ contains
       end if
       if (do_l) then
         allocate(mo_l(n_occ, npts))
-        call dgemm('T', 'N', int(n_occ), int(npts), int(n_act), 1.0_dp, &
-                   c_sub, int(n_act), ao_lap, int(n_act), 0.0_dp, mo_l, int(n_occ))
+        call safe_dgemm_tn(n_occ, npts, n_act, c_sub, ao_lap, mo_l)
       else
         allocate(mo_l(1, 1))
       end if
@@ -191,34 +414,27 @@ contains
     deallocate(c_sub, mo_v)
   end subroutine eval_spin_via_mos
 
-  ! Evaluate one spin channel from compressed active-AO density submatrix D_sub(n_act, n_act)
-  subroutine eval_spin_via_dm(n_act, npts, ao_idx, dm_full, ao_val, &
-                              ao_grad, ao_lap, ao_hess, ao_third, &
-                              do_g, do_t, do_l, do_h, do_gt, do_t3, do_ht, do_gl, &
-                              rho, grad, tau, lap, hess, grad_tau, third, hess_tau, grad_lap)
-    integer(i32), intent(in)  :: n_act, npts, ao_idx(n_act)
-    real(dp),     intent(in)  :: dm_full(:,:), ao_val(n_act, npts)
+  ! Evaluate one spin channel from a pre-assembled symmetric active density submatrix d_sub(n_act, n_act)
+  subroutine eval_spin_via_dsub(n_act, npts, d_sub, ao_val, &
+                                ao_grad, ao_lap, ao_hess, ao_third, &
+                                do_g, do_t, do_l, do_h, do_gt, do_t3, do_ht, do_gl, &
+                                rho, grad, tau, lap, hess, grad_tau, third, hess_tau, grad_lap)
+    integer(i32), intent(in)  :: n_act, npts
+    real(dp),     intent(in)  :: d_sub(n_act, n_act), ao_val(n_act, npts)
     real(dp),     intent(in)  :: ao_grad(:,:,:), ao_lap(:,:), ao_hess(:,:,:), ao_third(:,:,:)
     logical,      intent(in)  :: do_g, do_t, do_l, do_h, do_gt, do_t3, do_ht, do_gl
     real(dp),     intent(out) :: rho(:), grad(:,:), tau(:), lap(:), hess(:,:), grad_tau(:,:)
     real(dp),     intent(out) :: third(:,:), hess_tau(:,:), grad_lap(:,:)
 
-    integer(i32) :: i, j, q, c, a_c, b_c, c_c, d_c
-    real(dp), allocatable :: d_sub(:,:), m_val(:,:), m_grad(:,:,:), m_hess(:,:,:)
+    integer(i32) :: q, c, a_c, b_c, c_c, d_c
+    real(dp), allocatable :: m_val(:,:), m_grad(:,:,:), m_hess(:,:,:)
     real(dp) :: t_val, l_term, gt_val, ht_val, t3_loc(10)
     logical :: need_t3_calc
 
     need_t3_calc = do_t3 .or. do_ht .or. do_gl
 
-    allocate(d_sub(n_act, n_act), m_val(n_act, npts))
-    do j = 1_i32, n_act
-      do i = 1_i32, n_act
-        d_sub(i, j) = dm_full(ao_idx(i), ao_idx(j))
-      end do
-    end do
-
-    call dgemm('N', 'N', int(n_act), int(npts), int(n_act), 1.0_dp, &
-               d_sub, int(n_act), ao_val, int(n_act), 0.0_dp, m_val, int(n_act))
+    allocate(m_val(n_act, npts))
+    call safe_dgemm_nn(n_act, npts, n_act, d_sub, ao_val, m_val)
 
     do q = 1_i32, npts
       rho(q) = max(0.0_dp, dot_product(ao_val(:, q), m_val(:, q)))
@@ -235,8 +451,7 @@ contains
     if (do_t .or. do_l .or. do_h .or. do_gt .or. need_t3_calc) then
       allocate(m_grad(n_act, npts, 3))
       do c = 1_i32, 3_i32
-        call dgemm('N', 'N', int(n_act), int(npts), int(n_act), 1.0_dp, &
-                   d_sub, int(n_act), ao_grad(:, :, c), int(n_act), 0.0_dp, m_grad(:, :, c), int(n_act))
+        call safe_dgemm_nn(n_act, npts, n_act, d_sub, ao_grad(:, :, c), m_grad(:, :, c))
       end do
       if (do_t .or. do_l) then
         do q = 1_i32, npts
@@ -313,7 +528,34 @@ contains
       deallocate(m_grad)
     end if
 
-    deallocate(d_sub, m_val)
+    deallocate(m_val)
+  end subroutine eval_spin_via_dsub
+
+  ! Evaluate one spin channel from compressed active-AO density submatrix D_sub(n_act, n_act)
+  subroutine eval_spin_via_dm(n_act, npts, ao_idx, dm_full, ao_val, &
+                              ao_grad, ao_lap, ao_hess, ao_third, &
+                              do_g, do_t, do_l, do_h, do_gt, do_t3, do_ht, do_gl, &
+                              rho, grad, tau, lap, hess, grad_tau, third, hess_tau, grad_lap)
+    integer(i32), intent(in)  :: n_act, npts, ao_idx(n_act)
+    real(dp),     intent(in)  :: dm_full(:,:), ao_val(n_act, npts)
+    real(dp),     intent(in)  :: ao_grad(:,:,:), ao_lap(:,:), ao_hess(:,:,:), ao_third(:,:,:)
+    logical,      intent(in)  :: do_g, do_t, do_l, do_h, do_gt, do_t3, do_ht, do_gl
+    real(dp),     intent(out) :: rho(:), grad(:,:), tau(:), lap(:), hess(:,:), grad_tau(:,:)
+    real(dp),     intent(out) :: third(:,:), hess_tau(:,:), grad_lap(:,:)
+
+    integer(i32) :: i, j
+    real(dp), allocatable :: d_sub(:,:)
+
+    allocate(d_sub(n_act, n_act))
+    do j = 1_i32, n_act
+      do i = 1_i32, n_act
+        d_sub(i, j) = dm_full(ao_idx(i), ao_idx(j))
+      end do
+    end do
+    call eval_spin_via_dsub(n_act, npts, d_sub, ao_val, ao_grad, ao_lap, ao_hess, ao_third, &
+                            do_g, do_t, do_l, do_h, do_gt, do_t3, do_ht, do_gl, &
+                            rho, grad, tau, lap, hess, grad_tau, third, hess_tau, grad_lap)
+    deallocate(d_sub)
   end subroutine eval_spin_via_dm
 
   ! Batched spin-resolved electron density, gradient, tau, Laplacian, Hessian, 3rd derivs,
@@ -342,15 +584,30 @@ contains
     logical :: do_ga, do_ta, do_la, do_ha, do_gta, do_t3a, do_hta, do_gla
     logical :: do_gb, do_tb, do_lb, do_hb, do_gtb, do_t3b, do_htb, do_glb
     integer(i32) :: npts, n_act
-    integer(i32), allocatable :: ao_idx(:)
+    integer(i32), allocatable :: ao_idx(:), img_t(:,:)
     real(dp), allocatable :: ao_val(:,:), ao_grad(:,:,:), ao_lap(:,:), ao_hess(:,:,:), ao_third(:,:,:)
     real(dp), allocatable :: ga_buf(:,:), ta_buf(:), la_buf(:), ha_buf(:,:), gta_buf(:,:)
-    real(dp), allocatable :: t3a_buf(:,:), hta_buf(:,:), gla_buf(:,:)
+    real(dp), allocatable :: t3a_buf(:,:), hta_buf(:,:), gla_buf(:,:), d_sub(:,:)
     real(dp), allocatable :: gb_buf(:,:), tb_buf(:), lb_buf(:), hb_buf(:,:), gtb_buf(:,:)
     real(dp), allocatable :: t3b_buf(:,:), htb_buf(:,:), glb_buf(:,:)
 
     npts = size(pts, 2, kind=i32)
     if (npts <= 0_i32) return
+
+    ! Fast path 1: Periodic 3D B-spline grid / FFTed plane-wave state (O(64) FLOPs/pt)
+    if (state%repr_kind == REPR_GRID .and. associated(state%pgrid)) then
+      call periodic_grid_eval_density_batch(state%pgrid, pts, rho_a, rho_b, &
+             grad_a=grad_a, grad_b=grad_b, tau_a=tau_a, tau_b=tau_b, &
+             lap_a=lap_a, lap_b=lap_b, hess_tot=hess_tot, hess_a=hess_a, hess_b=hess_b, &
+             grad_tau_a=grad_tau_a, grad_tau_b=grad_tau_b)
+      if (present(third_a))    third_a(:, 1:npts)    = 0.0_dp
+      if (present(third_b))    third_b(:, 1:npts)    = 0.0_dp
+      if (present(hess_tau_a)) hess_tau_a(:, 1:npts) = 0.0_dp
+      if (present(hess_tau_b)) hess_tau_b(:, 1:npts) = 0.0_dp
+      if (present(grad_lap_a)) grad_lap_a(:, 1:npts) = 0.0_dp
+      if (present(grad_lap_b)) grad_lap_b(:, 1:npts) = 0.0_dp
+      return
+    end if
 
     need_grad      = present(grad_a)     .or. present(grad_b)
     need_tau       = present(tau_a)      .or. present(tau_b)
@@ -367,28 +624,54 @@ contains
     need_ao_lap   = need_lap
     need_ao_grad  = need_grad .or. need_tau .or. need_lap .or. need_ao_hess
 
-    if (need_ao_third) then
-      if (need_ao_lap) then
-        call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, &
-                                  ao_grad=ao_grad, ao_lap=ao_lap, ao_hess=ao_hess, ao_third=ao_third)
+    if (basis%is_periodic) then
+      if (need_ao_third) then
+        if (need_ao_lap) then
+          call eval_pbc_ao_images_active(basis, pts, n_act, ao_idx, img_t, ao_val, &
+                                         ao_grad=ao_grad, ao_lap=ao_lap, ao_hess=ao_hess, ao_third=ao_third)
+        else
+          call eval_pbc_ao_images_active(basis, pts, n_act, ao_idx, img_t, ao_val, &
+                                         ao_grad=ao_grad, ao_hess=ao_hess, ao_third=ao_third)
+        end if
+      else if (need_ao_hess) then
+        if (need_ao_lap) then
+          call eval_pbc_ao_images_active(basis, pts, n_act, ao_idx, img_t, ao_val, &
+                                         ao_grad=ao_grad, ao_lap=ao_lap, ao_hess=ao_hess)
+        else
+          call eval_pbc_ao_images_active(basis, pts, n_act, ao_idx, img_t, ao_val, &
+                                         ao_grad=ao_grad, ao_hess=ao_hess)
+        end if
+      else if (need_ao_lap) then
+        call eval_pbc_ao_images_active(basis, pts, n_act, ao_idx, img_t, ao_val, ao_grad=ao_grad, ao_lap=ao_lap)
+      else if (need_ao_grad) then
+        call eval_pbc_ao_images_active(basis, pts, n_act, ao_idx, img_t, ao_val, ao_grad=ao_grad)
       else
-        call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, &
-                                  ao_grad=ao_grad, ao_hess=ao_hess, ao_third=ao_third)
+        call eval_pbc_ao_images_active(basis, pts, n_act, ao_idx, img_t, ao_val)
       end if
-    else if (need_ao_hess) then
-      if (need_ao_lap) then
-        call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, &
-                                  ao_grad=ao_grad, ao_lap=ao_lap, ao_hess=ao_hess)
-      else
-        call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, &
-                                  ao_grad=ao_grad, ao_hess=ao_hess)
-      end if
-    else if (need_ao_lap) then
-      call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, ao_grad=ao_grad, ao_lap=ao_lap)
-    else if (need_ao_grad) then
-      call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, ao_grad=ao_grad)
     else
-      call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val)
+      if (need_ao_third) then
+        if (need_ao_lap) then
+          call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, &
+                                    ao_grad=ao_grad, ao_lap=ao_lap, ao_hess=ao_hess, ao_third=ao_third)
+        else
+          call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, &
+                                    ao_grad=ao_grad, ao_hess=ao_hess, ao_third=ao_third)
+        end if
+      else if (need_ao_hess) then
+        if (need_ao_lap) then
+          call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, &
+                                    ao_grad=ao_grad, ao_lap=ao_lap, ao_hess=ao_hess)
+        else
+          call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, &
+                                    ao_grad=ao_grad, ao_hess=ao_hess)
+        end if
+      else if (need_ao_lap) then
+        call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, ao_grad=ao_grad, ao_lap=ao_lap)
+      else if (need_ao_grad) then
+        call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val, ao_grad=ao_grad)
+      else
+        call eval_ao_batch_active(basis, pts, n_act, ao_idx, ao_val)
+      end if
     end if
 
     if (n_act <= 0_i32) then
@@ -411,6 +694,7 @@ contains
       if (present(grad_lap_a)) grad_lap_a(:, 1:npts) = 0.0_dp
       if (present(grad_lap_b)) grad_lap_b(:, 1:npts) = 0.0_dp
       deallocate(ao_idx, ao_val)
+      if (allocated(img_t))    deallocate(img_t)
       if (allocated(ao_grad))  deallocate(ao_grad)
       if (allocated(ao_lap))   deallocate(ao_lap)
       if (allocated(ao_hess))  deallocate(ao_hess)
@@ -423,8 +707,8 @@ contains
     if (.not. allocated(ao_hess))  allocate(ao_hess(1, 1, 1))
     if (.not. allocated(ao_third)) allocate(ao_third(1, 1, 1))
 
-    use_mo_a = state%mo_matches_dm .and. (state%n_occ_alpha <= n_act)
-    use_mo_b = state%mo_matches_dm .and. (state%n_occ_beta  <= n_act)
+    use_mo_a = (.not. basis%is_periodic) .and. state%mo_matches_dm .and. (state%n_occ_alpha <= n_act)
+    use_mo_b = (.not. basis%is_periodic) .and. state%mo_matches_dm .and. (state%n_occ_beta  <= n_act)
 
     if (state%is_restricted) then
       do_ga  = present(grad_a)     .or. present(grad_b)
@@ -451,7 +735,22 @@ contains
              gta_buf(3, merge(npts, 1_i32, do_gta)),  t3a_buf(10, merge(npts, 1_i32, do_t3a)), &
              hta_buf(6, merge(npts, 1_i32, do_hta)),  gla_buf(3, merge(npts, 1_i32, do_gla)))
 
-    if (use_mo_a) then
+    if (basis%is_periodic) then
+      if (state%is_periodic_k .and. state%has_mo .and. &
+          .not. (do_t3a .or. do_hta .or. do_gla)) then
+        call eval_pbc_spin_via_mos(basis, state, 1_i32, n_act, npts, ao_idx, img_t, &
+                                   ao_val, ao_grad, ao_lap, ao_hess, &
+                                   do_ga, do_ta, do_la, do_ha, do_gta, &
+                                   rho_a, ga_buf, ta_buf, la_buf, ha_buf, gta_buf)
+      else
+        allocate(d_sub(n_act, n_act))
+        call assemble_pbc_d_sub(n_act, ao_idx, img_t, state, 1_i32, d_sub)
+        call eval_spin_via_dsub(n_act, npts, d_sub, ao_val, ao_grad, ao_lap, ao_hess, ao_third, &
+                                do_ga, do_ta, do_la, do_ha, do_gta, do_t3a, do_hta, do_gla, &
+                                rho_a, ga_buf, ta_buf, la_buf, ha_buf, gta_buf, t3a_buf, hta_buf, gla_buf)
+        deallocate(d_sub)
+      end if
+    else if (use_mo_a) then
       call eval_spin_via_mos(n_act, npts, state%n_occ_alpha, ao_idx, state%c_occ_alpha, ao_val, &
                              ao_grad, ao_lap, ao_hess, ao_third, &
                              do_ga, do_ta, do_la, do_ha, do_gta, do_t3a, do_hta, do_gla, &
@@ -498,7 +797,22 @@ contains
                gtb_buf(3, merge(npts, 1_i32, do_gtb)),  t3b_buf(10, merge(npts, 1_i32, do_t3b)), &
                htb_buf(6, merge(npts, 1_i32, do_htb)),  glb_buf(3, merge(npts, 1_i32, do_glb)))
 
-      if (use_mo_b) then
+      if (basis%is_periodic) then
+        if (state%is_periodic_k .and. state%has_mo .and. &
+            .not. (do_t3b .or. do_htb .or. do_glb)) then
+          call eval_pbc_spin_via_mos(basis, state, 2_i32, n_act, npts, ao_idx, img_t, &
+                                     ao_val, ao_grad, ao_lap, ao_hess, &
+                                     do_gb, do_tb, do_lb, do_hb, do_gtb, &
+                                     rho_b, gb_buf, tb_buf, lb_buf, hb_buf, gtb_buf)
+        else
+          allocate(d_sub(n_act, n_act))
+          call assemble_pbc_d_sub(n_act, ao_idx, img_t, state, 2_i32, d_sub)
+          call eval_spin_via_dsub(n_act, npts, d_sub, ao_val, ao_grad, ao_lap, ao_hess, ao_third, &
+                                  do_gb, do_tb, do_lb, do_hb, do_gtb, do_t3b, do_htb, do_glb, &
+                                  rho_b, gb_buf, tb_buf, lb_buf, hb_buf, gtb_buf, t3b_buf, htb_buf, glb_buf)
+          deallocate(d_sub)
+        end if
+      else if (use_mo_b) then
         call eval_spin_via_mos(n_act, npts, state%n_occ_beta, ao_idx, state%c_occ_beta, ao_val, &
                                ao_grad, ao_lap, ao_hess, ao_third, &
                                do_gb, do_tb, do_lb, do_hb, do_gtb, do_t3b, do_htb, do_glb, &
@@ -523,6 +837,7 @@ contains
       deallocate(gb_buf, tb_buf, lb_buf, hb_buf, gtb_buf, t3b_buf, htb_buf, glb_buf)
     end if
 
+    if (allocated(img_t)) deallocate(img_t)
     deallocate(ao_idx, ao_val, ao_grad, ao_lap, ao_hess, ao_third, &
                ga_buf, ta_buf, la_buf, ha_buf, gta_buf, t3a_buf, hta_buf, gla_buf)
   end subroutine eval_density_batch

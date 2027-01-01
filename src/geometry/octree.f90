@@ -3,6 +3,7 @@ module librsbint_octree
   use librsbint_constants,  only: DEFAULT_NUC_H_TARGET
   use librsbint_errors,     only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
   use librsbint_labels,     only: CLASS_OK, CLASS_OUTSIDE, BASIN_NONE
+  use librsbint_lattice,    only: lattice_tile_to_cart
   use librsbint_cell,       only: octree_cell_t, octree_lookup_t, cell_make, OCTREE_MAX_LEVEL, &
                                   CELL_STATE_BOUNDARY, CELL_STATE_AMBIGUOUS, CELL_STATE_EXTERIOR, &
                                   octree_lookup_build_from_cells
@@ -34,16 +35,17 @@ contains
   ! Initialize a cubic octree uniformly at init_level (2^init_level cells per axis).
   ! When prune_outside=.true., drops empty level-init_level cubes completely outside [bbox_min, bbox_max]
   ! (saves memory/work on elongated molecules and orthorhombic cells while preserving exact Morton codes).
-  subroutine octree_init_uniform(bbox_min, bbox_max, init_level, tree, err, prune_outside)
+  subroutine octree_init_uniform(bbox_min, bbox_max, init_level, tree, err, &
+                                 prune_outside, origin_at_bbox_min)
     real(dp),     intent(in)  :: bbox_min(3), bbox_max(3)
     integer(i32), intent(in)  :: init_level
     type(octree_t), intent(out) :: tree
     type(error_t),  intent(inout) :: err
-    logical,      intent(in), optional :: prune_outside
+    logical,      intent(in), optional :: prune_outside, origin_at_bbox_min
 
     real(dp) :: center(3), spans(3), side, h_init, cmin(3), cmax(3)
     integer(i32) :: naxis, ix, iy, iz, idx, istat
-    logical :: do_prune
+    logical :: do_prune, pin_origin
 
     if (init_level < 0_i32 .or. init_level > 6_i32) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "init_level must be in [0, 6]")
@@ -55,13 +57,17 @@ contains
       return
     end if
 
-    do_prune = .false.
-    if (present(prune_outside)) do_prune = prune_outside
+    do_prune   = .false.; if (present(prune_outside))      do_prune   = prune_outside
+    pin_origin = .false.; if (present(origin_at_bbox_min)) pin_origin = origin_at_bbox_min
 
     side   = maxval(spans)
     center = 0.5_dp * (bbox_min + bbox_max)
     tree%root_side = side
-    tree%root_min  = center - 0.5_dp * side
+    if (pin_origin) then
+      tree%root_min = bbox_min
+    else
+      tree%root_min = center - 0.5_dp * side
+    end if
     tree%max_level = init_level
 
     naxis  = ishft(1_i32, init_level)
@@ -74,7 +80,11 @@ contains
           if (do_prune) then
             cmin = tree%root_min + [real(ix, dp), real(iy, dp), real(iz, dp)] * h_init
             cmax = cmin + h_init
-            if (any(cmax < bbox_min - 1.0e-12_dp) .or. any(cmin > bbox_max + 1.0e-12_dp)) cycle
+            if (pin_origin) then
+              if (any(cmax <= bbox_min + 1.0e-12_dp) .or. any(cmin >= bbox_max - 1.0e-12_dp)) cycle
+            else
+              if (any(cmax < bbox_min - 1.0e-12_dp) .or. any(cmin > bbox_max + 1.0e-12_dp)) cycle
+            end if
           end if
           idx = idx + 1_i32
         end do
@@ -95,7 +105,11 @@ contains
           if (do_prune) then
             cmin = tree%root_min + [real(ix, dp), real(iy, dp), real(iz, dp)] * h_init
             cmax = cmin + h_init
-            if (any(cmax < bbox_min - 1.0e-12_dp) .or. any(cmin > bbox_max + 1.0e-12_dp)) cycle
+            if (pin_origin) then
+              if (any(cmax <= bbox_min + 1.0e-12_dp) .or. any(cmin >= bbox_max - 1.0e-12_dp)) cycle
+            else
+              if (any(cmax < bbox_min - 1.0e-12_dp) .or. any(cmin > bbox_max + 1.0e-12_dp)) cycle
+            end if
           end if
           idx = idx + 1_i32
           tree%cells(idx) = cell_make(tree%root_min, tree%root_side, init_level, ix, iy, iz)
@@ -328,6 +342,9 @@ contains
           uniq_pts(1, n_uniq) = root_min(1) + real(gx, dp) * h_fine
           uniq_pts(2, n_uniq) = root_min(2) + real(gy, dp) * h_fine
           uniq_pts(3, n_uniq) = root_min(3) + real(gz, dp) * h_fine
+          if (part%lattice%is_periodic) then
+            uniq_pts(:, n_uniq) = lattice_tile_to_cart(part%lattice, uniq_pts(:, n_uniq))
+          end if
         end if
       end do
 
@@ -432,6 +449,9 @@ contains
             uniq_pts(1, n_uniq) = root_min(1) + real(gx, dp) * h_fine
             uniq_pts(2, n_uniq) = root_min(2) + real(gy, dp) * h_fine
             uniq_pts(3, n_uniq) = root_min(3) + real(gz, dp) * h_fine
+            if (part%lattice%is_periodic) then
+              uniq_pts(:, n_uniq) = lattice_tile_to_cart(part%lattice, uniq_pts(:, n_uniq))
+            end if
           end if
         end do
 

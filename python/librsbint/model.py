@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -12,11 +13,12 @@ from ._ffi import _OwnedHandle, check_status, get_ffi_and_lib
 from .io import read_state_hdf5
 
 if TYPE_CHECKING:
+    from .pbc import PeriodicGrid
     from .symmetry import SymmetryInfo
 
 
 class System(_OwnedHandle):
-    """Molecular system backed by a Fortran system_t handle."""
+    """Molecular or periodic (0D/1D/2D slab/3D solid) system backed by a Fortran handle."""
 
     def __init__(
         self,
@@ -25,6 +27,9 @@ class System(_OwnedHandle):
         nuclear_charges: np.ndarray | None = None,
         net_charge: float = 0.0,
         spin_mult: int = 1,
+        *,
+        lattice_bohr: np.ndarray | None = None,
+        pbc: Sequence[bool | int] | None = None,
     ) -> None:
         ffi, lib = get_ffi_and_lib()
         z_int = np.ascontiguousarray(atomic_numbers, dtype=np.int32)
@@ -42,17 +47,49 @@ class System(_OwnedHandle):
             raise ValueError("coords_bohr must have shape (natom, 3)")
 
         handle_out = ffi.new("librsbint_handle_t *")
-        check_status(
-            lib.librsbint_create_system(
-                int(z_int.shape[0]),
-                ffi.from_buffer("const int32_t *", z_int),
-                ffi.from_buffer("const double *", z_chg),
-                ffi.from_buffer("const double *", coords),
-                float(net_charge),
-                int(spin_mult),
-                handle_out,
+        if lattice_bohr is not None:
+            lat = np.ascontiguousarray(lattice_bohr, dtype=np.float64)
+            if lat.shape != (3, 3):
+                raise ValueError(f"lattice_bohr must have shape (3, 3), got {lat.shape}")
+            pbc_arr = np.ascontiguousarray(
+                [1, 1, 1] if pbc is None else [1 if x else 0 for x in pbc],
+                dtype=np.int32,
             )
-        )
+            if pbc_arr.shape != (3,):
+                raise ValueError("pbc must have length 3")
+            check_status(
+                lib.librsbint_create_system_pbc(
+                    int(z_int.shape[0]),
+                    ffi.from_buffer("const int32_t *", z_int),
+                    ffi.from_buffer("const double *", z_chg),
+                    ffi.from_buffer("const double *", coords),
+                    ffi.from_buffer("const double *", lat),
+                    ffi.from_buffer("const int32_t *", pbc_arr),
+                    float(net_charge),
+                    int(spin_mult),
+                    handle_out,
+                )
+            )
+            self.lattice_bohr: np.ndarray | None = lat.copy()
+            self.pbc: tuple[bool, bool, bool] = (
+                bool(pbc_arr[0]),
+                bool(pbc_arr[1]),
+                bool(pbc_arr[2]),
+            )
+        else:
+            check_status(
+                lib.librsbint_create_system(
+                    int(z_int.shape[0]),
+                    ffi.from_buffer("const int32_t *", z_int),
+                    ffi.from_buffer("const double *", z_chg),
+                    ffi.from_buffer("const double *", coords),
+                    float(net_charge),
+                    int(spin_mult),
+                    handle_out,
+                )
+            )
+            self.lattice_bohr = None
+            self.pbc = (False, False, False)
 
         self._handle = int(handle_out[0])
         self.atomic_numbers = z_int.copy()
@@ -64,6 +101,10 @@ class System(_OwnedHandle):
         self._nuclear_repulsion: float | None = None
         self._point_group: str | None = None
 
+    @property
+    def is_periodic(self) -> bool:
+        return self.lattice_bohr is not None and any(self.pbc)
+
     @classmethod
     def from_hdf5(cls, path: str | Path) -> System:
         s = read_state_hdf5(path)["system"]
@@ -73,6 +114,8 @@ class System(_OwnedHandle):
             nuclear_charges=s["nuclear_charges"],
             net_charge=s["net_charge"],
             spin_mult=s["spin_mult"],
+            lattice_bohr=s.get("lattice_bohr"),
+            pbc=s.get("pbc"),
         )
 
     @property
@@ -193,6 +236,11 @@ class GaussianBasis(_OwnedHandle):
             check_status(lib.librsbint_basis_nao(h, n))
             self._nao = int(n[0])
         return self._nao
+
+    def set_lattice(self, system: System, *, r_cut: float = 0.0) -> None:
+        """Attach periodic lattice translation vectors from ``system`` to this Gaussian basis."""
+        _, lib = get_ffi_and_lib()
+        check_status(lib.librsbint_basis_set_lattice(self.handle, system.handle, float(r_cut)))
 
     def eval_ao(
         self, pts_bohr: np.ndarray, *, grad: bool = False, lap: bool = False
@@ -341,9 +389,132 @@ class ElectronicState(_OwnedHandle):
             mo_occ_beta=e.get("mo_occ_beta"),
         )
 
+    @classmethod
+    def from_bloch(
+        cls,
+        basis: GaussianBasis,
+        kpts_cart: np.ndarray,
+        k_weights: np.ndarray,
+        overlap_k: np.ndarray,
+        dm_k_alpha: np.ndarray,
+        dm_k_beta: np.ndarray,
+        n_alpha: float,
+        n_beta: float,
+        *,
+        is_restricted: bool = False,
+        mo_k_alpha: np.ndarray | None = None,
+        mo_occ_k_alpha: np.ndarray | None = None,
+        mo_k_beta: np.ndarray | None = None,
+        mo_occ_k_beta: np.ndarray | None = None,
+        tol_norm: float = 1e-6,
+    ) -> ElectronicState:
+        """Construct a Bloch k-point electronic state on a periodic ``GaussianBasis``."""
+        ffi, lib = get_ffi_and_lib()
+        kpts = np.ascontiguousarray(kpts_cart, dtype=np.float64)
+        kw = np.ascontiguousarray(k_weights, dtype=np.float64)
+        ov = np.ascontiguousarray(overlap_k, dtype=np.complex128)
+        da = np.ascontiguousarray(dm_k_alpha, dtype=np.complex128)
+        db = np.ascontiguousarray(dm_k_beta, dtype=np.complex128)
+        nk, nao = int(kpts.shape[0]), int(ov.shape[1])
+        if kpts.shape != (nk, 3) or kw.shape != (nk,):
+            raise ValueError("kpts_cart must be (nk, 3) and k_weights must be (nk,)")
+        if ov.shape != (nk, nao, nao) or da.shape != ov.shape or db.shape != ov.shape:
+            raise ValueError("overlap_k, dm_k_alpha, dm_k_beta must have shape (nk, nao, nao)")
+
+        ov_re, ov_im = np.ascontiguousarray(ov.real), np.ascontiguousarray(ov.imag)
+        da_re, da_im = np.ascontiguousarray(da.real), np.ascontiguousarray(da.imag)
+        db_re, db_im = np.ascontiguousarray(db.real), np.ascontiguousarray(db.imag)
+
+        nmo = 0
+        ca_re = ca_im = oa = cb_re = cb_im = ob = None
+        if mo_k_alpha is not None and mo_occ_k_alpha is not None:
+            ca = np.ascontiguousarray(mo_k_alpha, dtype=np.complex128)
+            oa = np.ascontiguousarray(mo_occ_k_alpha, dtype=np.float64)
+            if ca.ndim != 3 or ca.shape[0] != nk or ca.shape[1] != nao:
+                raise ValueError(f"mo_k_alpha must have shape ({nk}, {nao}, nmo), got {ca.shape}")
+            nmo = int(ca.shape[2])
+            if oa.shape != (nk, nmo):
+                raise ValueError(f"mo_occ_k_alpha must have shape ({nk}, {nmo}), got {oa.shape}")
+            # Transpose (nk, nao, nmo) -> (nk, nmo, nao) C-order == (nao, nmo, nk) F-order
+            ca_t = np.ascontiguousarray(np.swapaxes(ca, 1, 2))
+            ca_re, ca_im = np.ascontiguousarray(ca_t.real), np.ascontiguousarray(ca_t.imag)
+            if mo_k_beta is not None and mo_occ_k_beta is not None:
+                cb = np.ascontiguousarray(mo_k_beta, dtype=np.complex128)
+                ob = np.ascontiguousarray(mo_occ_k_beta, dtype=np.float64)
+                if cb.shape != ca.shape or ob.shape != oa.shape:
+                    raise ValueError("mo_k_beta and mo_occ_k_beta must match alpha shapes")
+                cb_t = np.ascontiguousarray(np.swapaxes(cb, 1, 2))
+                cb_re, cb_im = np.ascontiguousarray(cb_t.real), np.ascontiguousarray(cb_t.imag)
+
+        h_out = ffi.new("librsbint_handle_t *")
+        check_status(
+            lib.librsbint_create_state_bloch(
+                basis.handle,
+                nao,
+                nk,
+                ffi.from_buffer("const double *", kpts),
+                ffi.from_buffer("const double *", kw),
+                ffi.from_buffer("const double *", ov_re),
+                ffi.from_buffer("const double *", ov_im),
+                ffi.from_buffer("const double *", da_re),
+                ffi.from_buffer("const double *", da_im),
+                ffi.from_buffer("const double *", db_re),
+                ffi.from_buffer("const double *", db_im),
+                float(n_alpha),
+                float(n_beta),
+                1 if is_restricted else 0,
+                nmo,
+                ffi.from_buffer("const double *", ca_re) if ca_re is not None else ffi.NULL,
+                ffi.from_buffer("const double *", ca_im) if ca_im is not None else ffi.NULL,
+                ffi.from_buffer("const double *", oa) if oa is not None else ffi.NULL,
+                ffi.from_buffer("const double *", cb_re) if cb_re is not None else ffi.NULL,
+                ffi.from_buffer("const double *", cb_im) if cb_im is not None else ffi.NULL,
+                ffi.from_buffer("const double *", ob) if ob is not None else ffi.NULL,
+                float(tol_norm),
+                h_out,
+            )
+        )
+        obj = cls.__new__(cls)
+        obj._handle = int(h_out[0])
+        obj._nao = nao
+        obj.n_alpha = float(n_alpha)
+        obj.n_beta = float(n_beta)
+        obj.is_restricted = bool(is_restricted)
+        obj.mo_coeff_alpha = None
+        return obj
+
+    @classmethod
+    def from_grid(
+        cls,
+        periodic_grid: PeriodicGrid,
+        n_alpha: float,
+        n_beta: float,
+        *,
+        is_restricted: bool = True,
+    ) -> ElectronicState:
+        """Construct an electronic state backed by a periodic 3D B-spline grid/PW handle."""
+        ffi, lib = get_ffi_and_lib()
+        h_out = ffi.new("librsbint_handle_t *")
+        check_status(
+            lib.librsbint_create_state_from_grid(
+                periodic_grid.handle,
+                float(n_alpha),
+                float(n_beta),
+                h_out,
+            )
+        )
+        obj = cls.__new__(cls)
+        obj._handle = int(h_out[0])
+        obj._nao = 0
+        obj.n_alpha = float(n_alpha)
+        obj.n_beta = float(n_beta)
+        obj.is_restricted = bool(is_restricted)
+        obj.mo_coeff_alpha = None
+        return obj
+
     def eval_fields(
         self,
-        basis: GaussianBasis,
+        basis: GaussianBasis | None,
         pts_bohr: np.ndarray,
         *,
         grad: bool = False,
@@ -364,7 +535,7 @@ class ElectronicState(_OwnedHandle):
         elfv = np.empty(npts, dtype=np.float64) if elf else None
         check_status(
             lib.librsbint_eval_density_fields(
-                basis.handle,
+                0 if basis is None else basis.handle,
                 self.handle,
                 int(npts),
                 ffi.from_buffer("const double *", pts),

@@ -1,6 +1,7 @@
 module librsbint_attractors
   use librsbint_kinds,           only: dp, i32, i64
   use librsbint_errors,          only: error_t, LIBRSBINT_ERR_ALLOC, LIBRSBINT_ERR_INTERNAL
+  use librsbint_lattice,         only: lattice_frac_to_cart, lattice_wrap_cart, lattice_mic_vec
   use librsbint_field_api,       only: field_t, FIELD_ELF, field_eval_batch, field_eval_flow_batch
   use librsbint_partition,       only: partition_t, basin_t, PART_KIND_ELF, partition_update_hash
   use librsbint_critical_points, only: find_critical_point, CP_MODE_MAXIMUM, CP_TYPE_ATTRACTOR
@@ -72,16 +73,35 @@ contains
 
     h = (bbox_max - bbox_min) / real(ng - 1_i32, dp)
     idx = 0_i32
-    do iz = 1_i32, ng
-      do iy = 1_i32, ng
-        do ix = 1_i32, ng
-          idx = idx + 1_i32
-          gpts(1, idx) = bbox_min(1) + real(ix - 1_i32, dp) * h(1)
-          gpts(2, idx) = bbox_min(2) + real(iy - 1_i32, dp) * h(2)
-          gpts(3, idx) = bbox_min(3) + real(iz - 1_i32, dp) * h(3)
+    if (fld%lattice%is_periodic) then
+      block
+        real(dp) :: s_pt(3), den(3)
+        den(1) = real(merge(ng, max(1_i32, ng - 1_i32), fld%lattice%pbc(1)), dp)
+        den(2) = real(merge(ng, max(1_i32, ng - 1_i32), fld%lattice%pbc(2)), dp)
+        den(3) = real(merge(ng, max(1_i32, ng - 1_i32), fld%lattice%pbc(3)), dp)
+        do iz = 1_i32, ng
+          do iy = 1_i32, ng
+            do ix = 1_i32, ng
+              idx = idx + 1_i32
+              s_pt = [real(ix - 1_i32, dp) / den(1), real(iy - 1_i32, dp) / den(2), &
+                      real(iz - 1_i32, dp) / den(3)]
+              gpts(:, idx) = lattice_frac_to_cart(fld%lattice, s_pt)
+            end do
+          end do
+        end do
+      end block
+    else
+      do iz = 1_i32, ng
+        do iy = 1_i32, ng
+          do ix = 1_i32, ng
+            idx = idx + 1_i32
+            gpts(1, idx) = bbox_min(1) + real(ix - 1_i32, dp) * h(1)
+            gpts(2, idx) = bbox_min(2) + real(iy - 1_i32, dp) * h(2)
+            gpts(3, idx) = bbox_min(3) + real(iz - 1_i32, dp) * h(3)
+          end do
         end do
       end do
-    end do
+    end if
 
     call field_eval_batch(fld, gpts, gvals, err=err)
     if (.not. err%is_ok()) then
@@ -123,10 +143,15 @@ contains
           end do
         end if
         do j = i + 1_i32, natom
-          bvec = nuc_coords(:, j) - nuc_coords(:, i)
-          d2   = sum(bvec * bvec)
-          if (d2 <= BOND_SEED_MAX_DIST2) then
+          if (fld%lattice%is_periodic) then
+            call lattice_mic_vec(fld%lattice, nuc_coords(:, i), nuc_coords(:, j), bvec)
+            bmid = lattice_wrap_cart(fld%lattice, nuc_coords(:, i) + 0.5_dp * bvec)
+          else
+            bvec = nuc_coords(:, j) - nuc_coords(:, i)
             bmid = 0.5_dp * (nuc_coords(:, i) + nuc_coords(:, j))
+          end if
+          d2 = sum(bvec * bvec)
+          if (d2 <= BOND_SEED_MAX_DIST2) then
             if (nseeds < max_seeds) then
               nseeds = nseeds + 1_i32
               seeds(:, nseeds) = bmid
@@ -164,16 +189,37 @@ contains
     ! Discrete Morse + 0D superlevel-set persistence seeding (filters flat-plateau noise)
     ptol = merge(1.0e-3_dp, 1.0e-7_dp, is_elf)
     allocate(dm_ijk(3, max_seeds), dm_val(max_seeds), dm_pers(max_seeds))
-    call discrete_morse_3d_maxima_persistence(ng, ng, ng, grid3d, fmin, ptol, &
-                                              max_seeds, n_dm, dm_ijk, dm_val, dm_pers)
-    do i = 1_i32, n_dm
-      if (nseeds < max_seeds) then
-        nseeds = nseeds + 1_i32
-        seeds(1, nseeds) = bbox_min(1) + real(dm_ijk(1, i) - 1_i32, dp) * h(1)
-        seeds(2, nseeds) = bbox_min(2) + real(dm_ijk(2, i) - 1_i32, dp) * h(2)
-        seeds(3, nseeds) = bbox_min(3) + real(dm_ijk(3, i) - 1_i32, dp) * h(3)
-      end if
-    end do
+    if (fld%lattice%is_periodic) then
+      call discrete_morse_3d_maxima_persistence(ng, ng, ng, grid3d, fmin, ptol, &
+                                                max_seeds, n_dm, dm_ijk, dm_val, dm_pers, &
+                                                pbc=fld%lattice%pbc)
+      block
+        real(dp) :: s_pt(3), den(3)
+        den(1) = real(merge(ng, max(1_i32, ng - 1_i32), fld%lattice%pbc(1)), dp)
+        den(2) = real(merge(ng, max(1_i32, ng - 1_i32), fld%lattice%pbc(2)), dp)
+        den(3) = real(merge(ng, max(1_i32, ng - 1_i32), fld%lattice%pbc(3)), dp)
+        do i = 1_i32, n_dm
+          if (nseeds < max_seeds) then
+            nseeds = nseeds + 1_i32
+            s_pt = [real(dm_ijk(1, i) - 1_i32, dp) / den(1), &
+                    real(dm_ijk(2, i) - 1_i32, dp) / den(2), &
+                    real(dm_ijk(3, i) - 1_i32, dp) / den(3)]
+            seeds(:, nseeds) = lattice_frac_to_cart(fld%lattice, s_pt)
+          end if
+        end do
+      end block
+    else
+      call discrete_morse_3d_maxima_persistence(ng, ng, ng, grid3d, fmin, ptol, &
+                                                max_seeds, n_dm, dm_ijk, dm_val, dm_pers)
+      do i = 1_i32, n_dm
+        if (nseeds < max_seeds) then
+          nseeds = nseeds + 1_i32
+          seeds(1, nseeds) = bbox_min(1) + real(dm_ijk(1, i) - 1_i32, dp) * h(1)
+          seeds(2, nseeds) = bbox_min(2) + real(dm_ijk(2, i) - 1_i32, dp) * h(2)
+          seeds(3, nseeds) = bbox_min(3) + real(dm_ijk(3, i) - 1_i32, dp) * h(3)
+        end if
+      end do
+    end if
     deallocate(dm_ijk, dm_val, dm_pers)
 
     ! 2. Converge independent seeds in parallel, then deduplicate deterministically
@@ -214,9 +260,15 @@ contains
     nfound = 0_i32
     do i = 1_i32, nseeds
       if (.not. seed_conv(i) .or. seed_type(i) /= CP_TYPE_ATTRACTOR .or. seed_val(i) < fmin) cycle
+      if (fld%lattice%is_periodic) seed_pos(:, i) = lattice_wrap_cart(fld%lattice, seed_pos(:, i))
       is_dup = .false.
       do j = 1_i32, nfound
-        d2 = sum((seed_pos(:, i) - cand(j)%attractor_pos)**2)
+        if (fld%lattice%is_periodic) then
+          call lattice_mic_vec(fld%lattice, seed_pos(:, i), cand(j)%attractor_pos, bvec)
+          d2 = sum(bvec * bvec)
+        else
+          d2 = sum((seed_pos(:, i) - cand(j)%attractor_pos)**2)
+        end if
         if (d2 < mtol * mtol) then
           is_dup = .true.
           if (seed_val(i) > cand(j)%attractor_val) then
@@ -237,7 +289,13 @@ contains
         cand(nfound)%nucleus_idx   = 0_i32
         if (present(nuc_coords)) then
           do k = 1_i32, natom
-            if (sum((seed_pos(:, i) - nuc_coords(:, k))**2) < NUCLEAR_MATCH_DIST2) then
+            if (fld%lattice%is_periodic) then
+              call lattice_mic_vec(fld%lattice, seed_pos(:, i), nuc_coords(:, k), bvec)
+              d2 = sum(bvec * bvec)
+            else
+              d2 = sum((seed_pos(:, i) - nuc_coords(:, k))**2)
+            end if
+            if (d2 < NUCLEAR_MATCH_DIST2) then
               cand(nfound)%is_nuclear  = .true.
               cand(nfound)%nucleus_idx = k
               exit
@@ -324,6 +382,7 @@ contains
 
     part%kind       = kind_id
     part%field      => fld
+    part%lattice    = fld%lattice
     part%bbox_min   = bbox_min
     part%bbox_max   = bbox_max
     part%exhaustive = .true.
@@ -396,9 +455,18 @@ contains
       if (.not. err%is_ok()) return
 
       d_other = R_TRAP_MAX / 0.45_dp
+      if (fld%lattice%is_periodic) d_other = min(d_other, 2.0_dp * fld%lattice%r_ws_in)
       do j = 1_i32, nbasins
         if (j == k) cycle
-        d_k = sqrt(sum((basins(k)%attractor_pos - basins(j)%attractor_pos)**2))
+        if (fld%lattice%is_periodic) then
+          block
+            real(dp) :: dr_m(3)
+            call lattice_mic_vec(fld%lattice, basins(k)%attractor_pos, basins(j)%attractor_pos, dr_m)
+            d_k = sqrt(dot_product(dr_m, dr_m))
+          end block
+        else
+          d_k = sqrt(sum((basins(k)%attractor_pos - basins(j)%attractor_pos)**2))
+        end if
         if (d_k < d_other) d_other = d_k
       end do
       r_hi = min(R_TRAP_MAX, 0.85_dp * d_other)
@@ -475,9 +543,20 @@ contains
     ! Enforce strict pairwise disjointness of certified nuclear beta-spheres (r_i + r_j <= 0.90 * d_ij)
     do k = 1_i32, nbasins
       if (basins(k)%beta_radius <= 0.0_dp) cycle
+      if (fld%lattice%is_periodic .and. fld%lattice%r_ws_in > 0.0_dp) then
+        basins(k)%beta_radius = min(basins(k)%beta_radius, 0.45_dp * fld%lattice%r_ws_in)
+      end if
       do j = k + 1_i32, nbasins
         if (basins(j)%beta_radius <= 0.0_dp) cycle
-        d_k = sqrt(sum((basins(k)%attractor_pos - basins(j)%attractor_pos)**2))
+        if (fld%lattice%is_periodic) then
+          block
+            real(dp) :: dr_m(3)
+            call lattice_mic_vec(fld%lattice, basins(k)%attractor_pos, basins(j)%attractor_pos, dr_m)
+            d_k = sqrt(dot_product(dr_m, dr_m))
+          end block
+        else
+          d_k = sqrt(sum((basins(k)%attractor_pos - basins(j)%attractor_pos)**2))
+        end if
         if (basins(k)%beta_radius + basins(j)%beta_radius > 0.90_dp * d_k .and. d_k > 1.0e-12_dp) then
           r_mid = (0.90_dp * d_k) / (basins(k)%beta_radius + basins(j)%beta_radius)
           basins(k)%beta_radius = basins(k)%beta_radius * r_mid

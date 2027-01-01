@@ -2,6 +2,7 @@ module librsbint_critical_points
   use librsbint_kinds,     only: dp, i32
   use librsbint_errors,    only: error_t
   use librsbint_utils,     only: dsyev
+  use librsbint_lattice,   only: lattice_wrap_cart, lattice_cart_to_frac
   use librsbint_density,   only: hess6_to_mat3
   use librsbint_field_api, only: field_t, field_eval_point, field_eval_flow_point
   implicit none
@@ -256,7 +257,28 @@ contains
       end if
 
       r_try = r + step
-      if (any(r_try < bbox_min) .or. any(r_try > bbox_max)) then
+      if (fld%lattice%is_periodic) then
+        r_try = lattice_wrap_cart(fld%lattice, r_try)
+        block
+          real(dp) :: s_try(3)
+          integer(i32) :: ax
+          logical :: oob
+          oob = .false.
+          if (fld%lattice%pbc_dim < 3_i32) then
+            s_try = lattice_cart_to_frac(fld%lattice, r_try)
+            do ax = 1_i32, 3_i32
+              if (.not. fld%lattice%pbc(ax) .and. (s_try(ax) < -0.5_dp .or. s_try(ax) > 1.5_dp)) then
+                oob = .true.; exit
+              end if
+            end do
+          end if
+          if (oob) then
+            delta = delta * 0.5_dp
+            if (delta < 1.0e-9_dp) exit
+            cycle
+          end if
+        end block
+      else if (any(r_try < bbox_min) .or. any(r_try > bbox_max)) then
         delta = delta * 0.5_dp
         if (delta < 1.0e-9_dp) exit
         cycle

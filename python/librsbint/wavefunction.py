@@ -185,10 +185,14 @@ class Wavefunction:
             self.close()
 
 
-def from_hdf5(path: str | Path, *, tol_norm: float = 1e-6) -> Wavefunction:
-    """Load a canonical ``librsbint`` HDF5 v0.1 file as a :class:`Wavefunction`."""
+def from_hdf5(path: str | Path, *, tol_norm: float = 1e-6) -> Any:
+    """Load a canonical ``librsbint`` HDF5 v0.1 (molecular) or v0.2 (periodic) file."""
     data = read_state_hdf5(path)
     data.setdefault("metadata", {})["source_format"] = "hdf5"
+    if "lattice_bohr" in data["system"] or "grid" in data:
+        from .pbc import PeriodicWavefunction
+
+        return PeriodicWavefunction(data, tol_norm=tol_norm)
     return Wavefunction(data, tol_norm=tol_norm)
 
 
@@ -357,14 +361,19 @@ def from_density_matrix(
     return Wavefunction(data, tol_norm=tol_norm)
 
 
-def load(source: Any, *args: Any, **kwargs: Any) -> Wavefunction:
-    """Auto-detect and load a :class:`Wavefunction` from file path or in-memory QC objects."""
+def load(source: Any, *args: Any, **kwargs: Any) -> Any:
+    """Auto-detect and load a :class:`Wavefunction` or :class:`PeriodicWavefunction`."""
     if isinstance(source, (str, Path)):
         if args:
             raise TypeError(f"load(path) takes no extra positional arguments, got {len(args)}")
         p = Path(source)
         name_low = p.name.lower()
+        name_up = p.name.upper()
         suf = p.suffix.lower()
+        if p.is_dir() and ((p / "data-file-schema.xml").exists() or name_low.endswith(".save")):
+            from .pbc import from_qe
+
+            return from_qe(p, **kwargs)
         if suf in (".h5", ".hdf5"):
             return from_hdf5(p, **kwargs)
         if suf == ".wfn":
@@ -375,10 +384,33 @@ def load(source: Any, *args: Any, **kwargs: Any) -> Wavefunction:
             return from_fchk(p, **kwargs)
         if suf in (".molden", ".mld") or name_low.endswith(".molden.input"):
             return from_molden(p, **kwargs)
+        if suf in (".cube", ".cub"):
+            from .pbc import from_cube
+
+            return from_cube(p, **kwargs)
+        if suf == ".xsf":
+            from .pbc import from_xsf
+
+            return from_xsf(p, **kwargs)
+        if (
+            name_up.startswith(("CHGCAR", "AECCAR", "ELFCAR", "LOCPOT", "PARCHG", "WAVECAR"))
+            or name_up == "CHG"
+        ):
+            from .pbc import from_vasp
+
+            return from_vasp(p, **kwargs)
         raise ValueError(
             f"Unsupported wavefunction file extension for {p.name!r}; "
-            "supported: .h5, .hdf5, .wfn, .wfx, .fchk, .fch, .molden, .molden.input, .mld"
+            "supported: .h5, .hdf5, .wfn, .wfx, .fchk, .fch, .molden, .molden.input, .mld, "
+            ".cube, .xsf, VASP CHGCAR/AECCAR*/ELFCAR/WAVECAR, QE *.save"
         )
+
+    if hasattr(source, "lattice_vectors") and hasattr(source, "pbc_intor"):
+        if len(args) != 1:
+            raise TypeError("load(cell, mf) requires a PySCF-PBC Cell and mean-field object")
+        from .pbc import from_pyscf_pbc
+
+        return from_pyscf_pbc(source, args[0], **kwargs)
 
     if hasattr(source, "intor") and hasattr(source, "bas_angular"):
         if len(args) > 1:

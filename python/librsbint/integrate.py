@@ -15,7 +15,12 @@ from ._common import (
     write_hdf5_strings,
 )
 from ._ffi import _OwnedHandle, check_status, get_ffi_and_lib
-from .basins import Partition, _unpack_wf_and_partition, _unpack_wf_or_sbs
+from .basins import (
+    Partition,
+    _unpack_wf_and_partition,
+    _unpack_wf_and_partition_opt,
+    _unpack_wf_or_sbs_opt,
+)
 from .model import ElectronicState, GaussianBasis
 from .results import _FluctuationMixin, compute_population_fluctuations, format_delocalization_table
 
@@ -113,7 +118,7 @@ class Grid(_OwnedHandle):
         use_tail_frusta: bool = False,
     ) -> Grid:
         """Build an adaptive octree quadrature grid for a partition."""
-        _, system, basis, st, part = _unpack_wf_and_partition(
+        _, system, basis, st, part = _unpack_wf_and_partition_opt(
             wf_or_system, basis_or_partition, state, partition, caller="Grid.build"
         )
         cm_key = cutcell_mode.strip().lower()
@@ -157,7 +162,7 @@ class Grid(_OwnedHandle):
         check_status(
             lib.librsbint_build_quadrature_electronic(
                 system.handle,
-                basis.handle,
+                0 if basis is None else basis.handle,
                 st.handle,
                 part.handle,
                 r_atol,
@@ -212,16 +217,21 @@ def integrate_1e(
         symmetrize_1e_dict,
     )
 
-    system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state)
-    bsym = resolve_basin_symmetry(
-        system,
-        partition,
-        bas,
-        st,
-        use_symmetry=use_symmetry,
-        symmetry=symmetry,
-        tol_bohr=symmetry_tol,
-        tol_density=symmetry_density_tol,
+    system, bas, st = _unpack_wf_or_sbs_opt(wf_or_system, basis, state)
+    eff_use_sym = bool(use_symmetry) and not getattr(system, "is_periodic", False)
+    bsym = (
+        None
+        if bas is None or not eff_use_sym
+        else resolve_basin_symmetry(
+            system,
+            partition,
+            bas,
+            st,
+            use_symmetry=eff_use_sym,
+            symmetry=symmetry,
+            tol_bohr=symmetry_tol,
+            tol_density=symmetry_density_tol,
+        )
     )
 
     ffi, lib = get_ffi_and_lib()
@@ -243,7 +253,7 @@ def integrate_1e(
                 grid.handle,
                 partition.handle,
                 system.handle,
-                bas.handle,
+                0 if bas is None else bas.handle,
                 st.handle,
                 int(duffy_order),
                 int(max_basins),

@@ -608,6 +608,21 @@ def _unpack_wf_or_sbs(
     raise TypeError("Expected either a Wavefunction object or (system, basis, state) handles")
 
 
+def _unpack_wf_or_sbs_opt(
+    first: Any,
+    basis: GaussianBasis | None = None,
+    state: ElectronicState | None = None,
+) -> tuple[System, GaussianBasis | None, ElectronicState]:
+    """Like ``_unpack_wf_or_sbs`` but allows ``basis=None`` (periodic grid/PW states)."""
+    if hasattr(first, "system") and hasattr(first, "basis") and hasattr(first, "state"):
+        if basis is not None or state is not None:
+            raise TypeError("Pass either Wavefunction alone or (system, basis, state), not both")
+        return first.system, first.basis, first.state
+    if isinstance(first, System) and state is not None:
+        return first, basis, state
+    raise TypeError("Expected either a Wavefunction object or (system, basis, state) handles")
+
+
 def _unpack_wf_and_partition(
     wf_or_system: Any,
     basis_or_partition: Any,
@@ -630,6 +645,33 @@ def _unpack_wf_and_partition(
             raise TypeError(f"{caller}: expected Partition as second argument with Wavefunction")
         return wf_or_system, wf_or_system.system, wf_or_system.basis, wf_or_system.state, part
     system, basis, st = _unpack_wf_or_sbs(wf_or_system, basis_or_partition, state)
+    if partition is None:
+        raise TypeError(f"Missing Partition argument in {caller}")
+    return None, system, basis, st, partition
+
+
+def _unpack_wf_and_partition_opt(
+    wf_or_system: Any,
+    basis_or_partition: Any,
+    state: ElectronicState | None = None,
+    partition: Partition | None = None,
+    *,
+    caller: str,
+) -> tuple[Any | None, System, GaussianBasis | None, ElectronicState, Partition]:
+    """Like ``_unpack_wf_and_partition`` but allows ``basis=None`` (periodic grid/PW states)."""
+    if hasattr(wf_or_system, "system") and hasattr(wf_or_system, "basis"):
+        if state is not None:
+            raise TypeError(f"{caller}: unexpected state argument when passing Wavefunction")
+        if isinstance(basis_or_partition, Partition):
+            if partition is not None:
+                raise TypeError(f"{caller}: duplicate Partition argument")
+            part = basis_or_partition
+        elif basis_or_partition is None and partition is not None:
+            part = partition
+        else:
+            raise TypeError(f"{caller}: expected Partition as second argument with Wavefunction")
+        return wf_or_system, wf_or_system.system, wf_or_system.basis, wf_or_system.state, part
+    system, basis, st = _unpack_wf_or_sbs_opt(wf_or_system, basis_or_partition, state)
     if partition is None:
         raise TypeError(f"Missing Partition argument in {caller}")
     return None, system, basis, st, partition
@@ -691,8 +733,8 @@ class Partition(_OwnedHandle):
             system, basis, st = wf_or_system.system, wf_or_system.basis, wf_or_system.state
             resolved_field = field if field is not None else str(field_or_basis)
         else:
-            if not isinstance(wf_or_system, System) or not isinstance(
-                field_or_basis, GaussianBasis
+            if not isinstance(wf_or_system, System) or (
+                field_or_basis is not None and not isinstance(field_or_basis, GaussianBasis)
             ):
                 raise TypeError(
                     "Expected Partition.from_field(wf, field) or "
@@ -730,7 +772,7 @@ class Partition(_OwnedHandle):
             lib.librsbint_create_partition_field(
                 int(fk),
                 system.handle,
-                basis.handle,
+                0 if basis is None else basis.handle,
                 st.handle,
                 ffi.from_buffer("const double *", bmin),
                 ffi.from_buffer("const double *", bmax),
@@ -739,6 +781,30 @@ class Partition(_OwnedHandle):
             )
         )
         return cls(int(h_out[0]), kind=canonical_kind, field_name=canonical_kind)
+
+    @classmethod
+    def from_grid(
+        cls,
+        system: System,
+        periodic_grid: Any,
+        *,
+        ngrid_axis: int = 11,
+        use_log_flow: bool = True,
+        kind: str = "aim",
+    ) -> Partition:
+        """Create a real-space partition directly from a periodic B-spline grid handle."""
+        ffi, lib = get_ffi_and_lib()
+        h_out = ffi.new("librsbint_handle_t *")
+        check_status(
+            lib.librsbint_create_partition_grid(
+                system.handle,
+                periodic_grid.handle,
+                int(ngrid_axis),
+                1 if use_log_flow else 0,
+                h_out,
+            )
+        )
+        return cls(int(h_out[0]), kind=kind, field_name=kind)
 
     @classmethod
     def qtaim(
@@ -948,8 +1014,18 @@ class Partition(_OwnedHandle):
             coords_all = attr["coords"]
             # Assign each nucleus exclusively to its single closest attractor within tolerance
             best_for_atom: dict[int, tuple[float, int]] = {}
+            lat = getattr(system, "lattice_bohr", None)
+            pbc = getattr(system, "pbc", (False, False, False))
+            lat_inv = np.linalg.inv(lat) if (lat is not None and any(pbc)) else None
             for bid, pos in zip(ids_all, coords_all, strict=True):
-                dists = np.linalg.norm(system.coords_bohr - pos[None, :], axis=1)
+                diff = system.coords_bohr - pos[None, :]
+                if lat is not None and lat_inv is not None:
+                    frac = diff @ lat_inv
+                    for ax in range(3):
+                        if pbc[ax]:
+                            frac[:, ax] -= np.round(frac[:, ax])
+                    diff = frac @ lat
+                dists = np.linalg.norm(diff, axis=1)
                 k = int(np.argmin(dists))
                 dk = float(dists[k])
                 if dk < NUCLEUS_MATCH_TOL_BOHR and (

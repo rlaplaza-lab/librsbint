@@ -4,6 +4,7 @@ module librsbint_cell_rules
                                       CUTCELL_MODE_OFF, CUTCELL_MODE_ALL
   use librsbint_errors,         only: error_t
   use librsbint_labels,         only: CLASS_OK, BASIN_OUTSIDE, BASIN_AMBIGUOUS
+  use librsbint_lattice,        only: lattice_t, lattice_map_tile_pts_wts, lattice_mic_vec
   use librsbint_cell,           only: octree_cell_t, octree_lookup_t, CELL_STATE_INTERIOR, &
                                       CELL_STATE_EXTERIOR, CELL_STATE_BOUNDARY, CELL_STATE_AMBIGUOUS
   use librsbint_partition,      only: partition_t, PART_KIND_QTAIM, PART_KIND_ELF, PART_KIND_GRADIENT_FIELD
@@ -57,6 +58,9 @@ contains
         npts = order * order * order
         call box_tensor_rule(cell%xmin, cell%xmax, order, pts(:, 1:npts), wts(1:npts))
       end if
+      if (part%lattice%is_periodic) then
+        call lattice_map_tile_pts_wts(part%lattice, npts, pts(:, 1:npts), wts(1:npts))
+      end if
       bids(1:npts)     = cell%basin_id
       statuses(1:npts) = CLASS_OK
       call err%clear()
@@ -65,6 +69,9 @@ contains
 
     npts = order * order * order
     call box_tensor_rule(cell%xmin, cell%xmax, order, pts(:, 1:npts), wts(1:npts))
+    if (part%lattice%is_periodic) then
+      call lattice_map_tile_pts_wts(part%lattice, npts, pts(:, 1:npts), wts(1:npts))
+    end if
 
     allocate(confs(npts))
     call classify_points_cell_batch(part, pts(:, 1:npts), bids(1:npts), confs(1:npts), &
@@ -117,19 +124,27 @@ contains
   end subroutine eval_cell_rule_scalar
 
   ! Apply smooth C^infty octree partition-of-unity weight (1 - sum_k chi_k) to integrand values
-  pure subroutine apply_octree_pou_weights(npts, pts, n_beta, beta_centers, beta_radii, fvals)
+  pure subroutine apply_octree_pou_weights(npts, pts, n_beta, beta_centers, beta_radii, fvals, lat)
     integer(i32), intent(in)    :: npts, n_beta
     real(dp),     intent(in)    :: pts(3, npts), beta_centers(:,:), beta_radii(:)
     real(dp),     intent(inout) :: fvals(npts)
+    type(lattice_t), intent(in), optional :: lat
     integer(i32) :: q, kb
-    real(dp) :: dx, dy, dz, r_b, w_oct
+    real(dp) :: dx, dy, dz, r_b, w_oct, dr_m(3)
+    logical :: per
+    per = .false.; if (present(lat)) per = lat%is_periodic
     do q = 1_i32, npts
       w_oct = 1.0_dp
       do kb = 1_i32, n_beta
-        dx = pts(1, q) - beta_centers(1, kb)
-        dy = pts(2, q) - beta_centers(2, kb)
-        dz = pts(3, q) - beta_centers(3, kb)
-        r_b = sqrt(dx*dx + dy*dy + dz*dz)
+        if (per) then
+          call lattice_mic_vec(lat, beta_centers(:, kb), pts(:, q), dr_m)
+          r_b = sqrt(dot_product(dr_m, dr_m))
+        else
+          dx = pts(1, q) - beta_centers(1, kb)
+          dy = pts(2, q) - beta_centers(2, kb)
+          dz = pts(3, q) - beta_centers(3, kb)
+          r_b = sqrt(dx*dx + dy*dy + dz*dz)
+        end if
         if (r_b < beta_radii(kb)) w_oct = w_oct - beta_pou_chi(r_b / beta_radii(kb))
       end do
       fvals(q) = fvals(q) * max(0.0_dp, w_oct)
@@ -181,13 +196,18 @@ contains
     if (cell%state == CELL_STATE_INTERIOR .and. cell%basin_id > 0_i64) then
       if (order_hi == 5_i32 .and. order_lo <= 3_i32) then
         call box_gk5_nested_rule(cell%xmin, cell%xmax, pts_gk, w_hi_gk, w_lo_gk)
+        if (part%lattice%is_periodic) then
+          call lattice_map_tile_pts_wts(part%lattice, 125_i32, pts_gk, w_hi_gk)
+          w_lo_gk = w_lo_gk * part%lattice%tile_jac
+        end if
         if (present(fld)) then
           call field_eval_batch(fld, pts_gk, fv_gk, err=err)
           if (.not. err%is_ok()) return
         else
           fv_gk = 1.0_dp
         end if
-        if (nb_exc > 0_i32) call apply_octree_pou_weights(125_i32, pts_gk, nb_exc, beta_centers, beta_radii, fv_gk)
+        if (nb_exc > 0_i32) call apply_octree_pou_weights(125_i32, pts_gk, nb_exc, &
+                                                          beta_centers, beta_radii, fv_gk, lat=part%lattice)
         i_hi_tot = sum(w_hi_gk * fv_gk)
         i_lo     = sum(w_lo_gk * fv_gk)
         abs_hi   = sum(w_hi_gk * abs(fv_gk))
@@ -202,6 +222,10 @@ contains
       allocate(pts_lo(3, n_lo), w_lo(n_lo), f_lo(n_lo), pts_hi(3, n_hi), w_hi(n_hi), f_hi(n_hi))
       call box_tensor_rule(cell%xmin, cell%xmax, order_lo, pts_lo, w_lo)
       call box_tensor_rule(cell%xmin, cell%xmax, order_hi, pts_hi, w_hi)
+      if (part%lattice%is_periodic) then
+        call lattice_map_tile_pts_wts(part%lattice, n_lo, pts_lo, w_lo)
+        call lattice_map_tile_pts_wts(part%lattice, n_hi, pts_hi, w_hi)
+      end if
       if (present(fld)) then
         call field_eval_batch(fld, pts_lo, f_lo, err=err)
         if (.not. err%is_ok()) then; deallocate(pts_lo, w_lo, f_lo, pts_hi, w_hi, f_hi); return; end if
@@ -211,8 +235,8 @@ contains
         f_lo = 1.0_dp; f_hi = 1.0_dp
       end if
       if (nb_exc > 0_i32) then
-        call apply_octree_pou_weights(n_lo, pts_lo, nb_exc, beta_centers, beta_radii, f_lo)
-        call apply_octree_pou_weights(n_hi, pts_hi, nb_exc, beta_centers, beta_radii, f_hi)
+        call apply_octree_pou_weights(n_lo, pts_lo, nb_exc, beta_centers, beta_radii, f_lo, lat=part%lattice)
+        call apply_octree_pou_weights(n_hi, pts_hi, nb_exc, beta_centers, beta_radii, f_hi, lat=part%lattice)
       end if
       i_lo        = sum(w_lo * f_lo)
       integral_hi = sum(w_hi * f_hi)
@@ -227,7 +251,8 @@ contains
     ! fits the local IAS phi(u)=0 once and compares order_lo vs order_hi Algoim rules (O(h^{2p})!).
     is_grad = (part%kind == PART_KIND_QTAIM .or. part%kind == PART_KIND_ELF .or. &
                part%kind == PART_KIND_GRADIENT_FIELD)
-    if (cmode == CUTCELL_MODE_ALL .and. is_grad .and. cell%state == CELL_STATE_BOUNDARY) then
+    if (cmode == CUTCELL_MODE_ALL .and. is_grad .and. cell%state == CELL_STATE_BOUNDARY .and. &
+        .not. part%lattice%is_periodic) then
       call algoim_fit_gradient_flow_phi(cell, part, qphi, b1_a, b2_a, ok_fit, err, lut=lut)
       if (.not. err%is_ok()) return
       if (ok_fit) then
@@ -312,8 +337,8 @@ contains
       f_lo = 1.0_dp; f_hi = 1.0_dp
     end if
     if (nb_exc > 0_i32) then
-      call apply_octree_pou_weights(n_lo, pts_lo, nb_exc, beta_centers, beta_radii, f_lo)
-      call apply_octree_pou_weights(n_hi, pts_hi, nb_exc, beta_centers, beta_radii, f_hi)
+      call apply_octree_pou_weights(n_lo, pts_lo, nb_exc, beta_centers, beta_radii, f_lo, lat=part%lattice)
+      call apply_octree_pou_weights(n_hi, pts_hi, nb_exc, beta_centers, beta_radii, f_hi, lat=part%lattice)
     end if
 
     nb_loc = 0_i32; sum_lo = 0.0_dp; sum_hi = 0.0_dp

@@ -150,9 +150,12 @@ set(LIBRSBINT_SOURCES
   src/core/utils.f90
   src/geometry/molsymm_adapter.f90
   src/geometry/symmetry.f90
+  src/geometry/lattice.f90
+  src/fields/periodic_grid.f90
   src/fields/basis.f90
   src/fields/gaussian_eval.f90
   src/fields/orbitals.f90
+  src/fields/periodic_gto.f90
   src/fields/density.f90
   src/fields/elf.f90
   src/fields/field_api.f90
@@ -174,6 +177,7 @@ set(LIBRSBINT_SOURCES
   src/quadrature/tail_frusta.f90
   src/quadrature/cell_rules.f90
   src/quadrature/adaptive.f90
+  src/quadrature/yt_grid.f90
   src/electrostatics/exp_sum_coulomb.f90
   src/electrostatics/multipole_basins.f90
   src/electrostatics/analytic_potential.f90
@@ -181,11 +185,14 @@ set(LIBRSBINT_SOURCES
   src/electrostatics/direct_coulomb.f90
   src/electrostatics/cell_fmm.f90
   src/electrostatics/fmm_adapter.f90
+  src/electrostatics/ewald_coulomb.f90
   src/pairdensity/orbital_products.f90
+  src/pairdensity/bloch_overlaps.f90
   src/pairdensity/localization.f90
   src/pairdensity/screening.f90
   src/pairdensity/isdf.f90
   src/pairdensity/hf_exchange.f90
+  src/pairdensity/pbc_exchange.f90
   src/pairdensity/rdm.f90
   src/dft/libxc_adapter.f90
   src/dft/ks_energy.f90

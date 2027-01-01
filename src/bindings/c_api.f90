@@ -16,19 +16,26 @@ module librsbint_c_api
   use librsbint_provenance, only: build_provenance_summary
   use librsbint_handles,    only: HANDLE_KIND_SYSTEM, HANDLE_KIND_BASIS, HANDLE_KIND_STATE, &
                                   HANDLE_KIND_PARTITION, HANDLE_KIND_QUADRATURE, &
+                                  HANDLE_KIND_PERIODIC_GRID, &
                                   handle_registry_init, handle_registry_shutdown, &
                                   handle_register, handle_lookup, handle_destroy, &
                                   handle_active_count
-  use librsbint_basis,      only: gaussian_basis_t, basis_build, basis_atom_nuclear_h_targets
+  use librsbint_lattice,    only: lattice_t, lattice_init, lattice_wrap_cart, lattice_mic_vec, &
+                                  ewald_nuclear_repulsion
+  use librsbint_periodic_grid, only: periodic_grid_t, periodic_grid_init, &
+                                     periodic_grid_set_tau, periodic_grid_set_bloch
+  use librsbint_basis,      only: gaussian_basis_t, basis_build, basis_set_lattice, &
+                                  basis_atom_nuclear_h_targets
   use librsbint_gaussian_eval, only: eval_ao_batch
-  use librsbint_orbitals,   only: electronic_state_t, state_build, state_cache_occ_mos, &
-                                  check_mo_orthonormality
+  use librsbint_orbitals,   only: electronic_state_t, state_build, state_build_bloch, &
+                                  state_build_from_grid, state_build_realspace_dm_dt, &
+                                  state_cache_occ_mos, check_mo_orthonormality, REPR_GRID
   use librsbint_density,    only: eval_density_batch
   use librsbint_elf,        only: elf_from_spin_ingredients, &
                                   ELF_DEFAULT_RHO_MIN, ELF_DEFAULT_REG_EPS
   use librsbint_field_api,  only: field_t, FIELD_RHO, FIELD_RHO_ALPHA, FIELD_RHO_BETA, &
                                   FIELD_TAU, FIELD_LAP_RHO, FIELD_ELF, FIELD_NEG_LAP_RHO, &
-                                  FIELD_ENERGY_PROXY, field_make_electronic
+                                  FIELD_ENERGY_PROXY, field_make_electronic, field_make_periodic_grid
   use librsbint_partition,  only: partition_t, PART_KIND_QTAIM, PART_KIND_ELF, &
                                   PART_KIND_GRADIENT_FIELD, &
                                   partition_make_implicit, partition_make_boolean
@@ -36,6 +43,7 @@ module librsbint_c_api
   use librsbint_saddle_dynamics, only: cp_network_t, discover_all_critical_points
   use librsbint_classifier, only: classify_points_batch
   use librsbint_adaptive,   only: quadrature_t, build_adaptive_quadrature
+  use librsbint_yt_grid,    only: yt_results_t, yt_partition_and_integrate
   use librsbint_one_electron, only: one_electron_results_t, select_molecular_domain, &
                                     integrate_one_electron
   use librsbint_nearfield,  only: nearfield_kernel_t, nearfield_kernel_init, &
@@ -44,8 +52,11 @@ module librsbint_c_api
   use librsbint_cell_fmm,       only: cell_fmm_tree_t, cell_fmm_tree_build, cell_fmm_tree_destroy, &
                                       compute_cell_fmm_coulomb_matrix
   use librsbint_fmm_adapter,    only: compute_fmm_coulomb_matrix
+  use librsbint_ewald_coulomb,  only: compute_ewald_coulomb_and_ven
   use librsbint_orbital_products, only: compute_basin_overlaps_and_deloc
+  use librsbint_bloch_overlaps,   only: compute_bloch_delocalization
   use librsbint_exchange_hf,    only: compute_hf_exchange_matrix
+  use librsbint_pbc_exchange,   only: compute_pbc_hf_exchange_matrix
   use librsbint_two_electron,   only: compute_hf_two_electron
   use librsbint_rdm,            only: rdm2_factors_t, rdm2_diagnostics_t, &
                                       rdm2_validate_and_factorize, &
@@ -75,8 +86,10 @@ module librsbint_c_api
     real(dp)     :: net_charge = 0.0_dp
     integer(i32) :: spin_mult  = 1_i32
     real(dp)     :: v_nn       = 0.0_dp
+    type(lattice_t) :: lattice
   end type system_t
 
+  type(gaussian_basis_t), target :: empty_basis_dummy
   type(mpi_context_t)    :: global_mpi_ctx
   type(runtime_config_t) :: global_cfg
   type(perf_counters_t)  :: last_perf
@@ -104,7 +117,11 @@ module librsbint_c_api
             c_hf_exchange, c_run_hf_iqa, c_libxc_version, c_run_dft_iqa, c_run_rdm2_iqa, &
             c_basin_overlaps, c_set_iqa_options, c_set_advanced_options, &
             c_find_critical_points, c_get_last_perf, c_set_basin_groups, &
-            c_run_cas_rdm2_iqa, c_system_symmetry, c_set_basin_symmetry
+            c_run_cas_rdm2_iqa, c_system_symmetry, c_set_basin_symmetry, &
+            c_create_system_pbc, c_basis_set_lattice, c_create_state_bloch, &
+            c_create_periodic_grid, c_periodic_grid_set_tau, c_periodic_grid_set_bloch, &
+            c_create_state_from_grid, c_create_partition_grid, c_yt_integrate_grid, &
+            c_bloch_delocalization, c_pbc_ewald_coulomb, c_pbc_hf_exchange, c_pbc_semilocal_xc
 
 contains
 
@@ -200,6 +217,16 @@ contains
     end if
   end subroutine quadrature_dtor
 
+  subroutine periodic_grid_dtor(ptr)
+    type(c_ptr), intent(inout) :: ptr
+    type(periodic_grid_t), pointer :: g
+    if (c_associated(ptr)) then
+      call c_f_pointer(ptr, g)
+      deallocate(g)
+      ptr = c_null_ptr
+    end if
+  end subroutine periodic_grid_dtor
+
   subroutine lookup_qbs_handles(quad_h, basis_h, state_h, q, bas, st, err)
     integer(c_int64_t), intent(in)  :: quad_h, basis_h, state_h
     type(quadrature_t),       pointer, intent(out) :: q
@@ -211,13 +238,17 @@ contains
     nullify(q, bas, st)
     call handle_lookup(int(quad_h,  i64), HANDLE_KIND_QUADRATURE, qp,  err)
     if (.not. err%is_ok()) return
-    call handle_lookup(int(basis_h, i64), HANDLE_KIND_BASIS,      bp,  err)
-    if (.not. err%is_ok()) return
     call handle_lookup(int(state_h, i64), HANDLE_KIND_STATE,      stp, err)
     if (.not. err%is_ok()) return
     call c_f_pointer(qp,  q)
-    call c_f_pointer(bp,  bas)
     call c_f_pointer(stp, st)
+    if (basis_h == 0_c_int64_t .and. st%repr_kind == REPR_GRID) then
+      bas => empty_basis_dummy
+    else
+      call handle_lookup(int(basis_h, i64), HANDLE_KIND_BASIS, bp, err)
+      if (.not. err%is_ok()) return
+      call c_f_pointer(bp, bas)
+    end if
   end subroutine lookup_qbs_handles
 
   subroutine lookup_iqa_handles(quad_h, part_h, sys_h, basis_h, state_h, &
@@ -826,16 +857,19 @@ contains
       rc = fail_rc(err); return
     end if
 
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, bptr, err)
-    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE, sptr, err)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
-
-    call c_f_pointer(bptr, bas)
     call c_f_pointer(sptr, st)
-    if (bas%nao /= st%nao) then
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Basis and state nao mismatch")
-      rc = fail_rc(err); return
+    if (basis_handle == 0_c_int64_t .and. st%repr_kind == REPR_GRID) then
+      bas => empty_basis_dummy
+    else
+      call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, bptr, err)
+      if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+      call c_f_pointer(bptr, bas)
+      if (bas%nao /= st%nao) then
+        call err%set(LIBRSBINT_ERR_INVALID_ARG, "Basis and state nao mismatch")
+        rc = fail_rc(err); return
+      end if
     end if
 
     call c_f_pointer(pts_bohr,  pts, [3, int(npts)])
@@ -900,14 +934,17 @@ contains
 
     call handle_lookup(int(sys_handle, i64), HANDLE_KIND_SYSTEM, sys_p, err)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, bas_p, err)
-    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE, st_p, err)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
-
     call c_f_pointer(sys_p, sys)
-    call c_f_pointer(bas_p, bas)
     call c_f_pointer(st_p, st)
+    if (basis_handle == 0_c_int64_t .and. st%repr_kind == REPR_GRID) then
+      bas => empty_basis_dummy
+    else
+      call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, bas_p, err)
+      if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+      call c_f_pointer(bas_p, bas)
+    end if
 
     allocate(fld, part, stat=istat)
     if (istat /= 0) then
@@ -1184,39 +1221,45 @@ contains
 
     call handle_lookup(int(sys_handle,   i64), HANDLE_KIND_SYSTEM,    sys_p, err)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
-    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,     bas_p, err)
-    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call handle_lookup(int(state_handle, i64), HANDLE_KIND_STATE,     st_p,  err)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     call handle_lookup(int(part_handle,  i64), HANDLE_KIND_PARTITION, pt_p,  err)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
     call c_f_pointer(sys_p, sys)
-    call c_f_pointer(bas_p, bas)
     call c_f_pointer(st_p,  st)
     call c_f_pointer(pt_p,  part)
+    if (basis_handle == 0_c_int64_t .and. st%repr_kind == REPR_GRID) then
+      bas => empty_basis_dummy
+    else
+      call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, bas_p, err)
+      if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+      call c_f_pointer(bas_p, bas)
+    end if
 
     call field_make_electronic(merge(FIELD_ENERGY_PROXY, FIELD_RHO, &
-                                     part%kind == PART_KIND_QTAIM .or. part%kind == PART_KIND_ELF), &
+                                     (part%kind == PART_KIND_QTAIM .or. part%kind == PART_KIND_ELF) .and. &
+                                     st%repr_kind /= REPR_GRID), &
                                bas, st, rho_fld, err, &
                                nuc_coords=sys%coords, nuc_charges=sys%nuclear_charges)
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
 
-    call select_molecular_domain(sys%coords, bas%alpha_min, &
+    call select_molecular_domain(sys%coords, merge(0.5_dp, bas%alpha_min, st%repr_kind == REPR_GRID), &
                                  max(1.0e-8_dp, real(atol, dp) * 0.1_dp), bmin, bmax)
 
-    allocate(quad, nuc_h(max(1_i32, bas%natom)), stat=istat)
+    allocate(quad, nuc_h(max(1_i32, sys%natom)), stat=istat)
     if (istat /= 0) then
       if (associated(quad)) deallocate(quad)
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate quadrature_t")
       rc = fail_rc(err); return
     end if
-    if (bas%natom > 0_i32) call basis_atom_nuclear_h_targets(bas, nuc_h(1:bas%natom))
+    nuc_h = 0.35_dp
+    if (bas%natom > 0_i32 .and. bas%natom == sys%natom) call basis_atom_nuclear_h_targets(bas, nuc_h(1:sys%natom))
 
     call build_adaptive_quadrature(part, bmin, bmax, quad, err, &
                                    fld=rho_fld, nuc_coords=sys%coords, &
                                    nuc_charges=sys%nuclear_charges, &
-                                   nuc_h_targets=nuc_h(1:bas%natom), &
+                                   nuc_h_targets=nuc_h(1:sys%natom), &
                                    atol=real(atol, dp), rtol=real(rtol, dp), &
                                    init_level=int(init_level, i32), max_depth=int(max_depth, i32), &
                                    max_points=int(max_points, i64), rule_order=int(rule_order, i32), &
@@ -2680,5 +2723,769 @@ contains
     if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
     rc = LIBRSBINT_OK
   end function c_set_basin_symmetry
+
+  ! ================= Periodic Boundary Conditions (0D / 1D / 2D Slab / 3D Solid) =================
+
+  integer(c_int32_t) function c_create_system_pbc(natom, z_ptr, q_ptr, coords_ptr, &
+      lattice_ptr, pbc_ptr, net_charge, spin_mult, out_handle) &
+      bind(C, name="librsbint_create_system_pbc") result(rc)
+    integer(c_int32_t), value, intent(in) :: natom, spin_mult
+    type(c_ptr),        value, intent(in) :: z_ptr, q_ptr, coords_ptr, lattice_ptr, pbc_ptr
+    real(c_double),     value, intent(in) :: net_charge
+    integer(c_int64_t),        intent(out) :: out_handle
+
+    integer(c_int32_t), pointer :: z_c(:), pbc_c(:)
+    real(c_double),     pointer :: q_c(:), xyz_c(:,:), lat_c(:,:)
+    type(system_t),     pointer :: sys
+    type(error_t) :: err
+    real(dp) :: dr(3)
+    integer(i32) :: i, j, na, istat
+    logical :: pbc_f(3)
+
+    call clear_last_error()
+    out_handle = 0_c_int64_t
+    if (natom <= 0_c_int32_t .or. .not. c_associated(z_ptr) .or. .not. c_associated(q_ptr) .or. &
+        .not. c_associated(coords_ptr) .or. .not. c_associated(lattice_ptr) .or. &
+        .not. c_associated(pbc_ptr)) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid arguments to librsbint_create_system_pbc")
+      rc = fail_rc(err); return
+    end if
+
+    na = int(natom, i32)
+    call c_f_pointer(z_ptr,       z_c,   [int(na)])
+    call c_f_pointer(q_ptr,       q_c,   [int(na)])
+    call c_f_pointer(coords_ptr,  xyz_c, [3, int(na)])
+    call c_f_pointer(lattice_ptr, lat_c, [3, 3])
+    call c_f_pointer(pbc_ptr,     pbc_c, [3])
+
+    allocate(sys, stat=istat)
+    if (istat /= 0) then
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate periodic system_t")
+      rc = fail_rc(err); return
+    end if
+
+    pbc_f = (pbc_c /= 0_c_int32_t)
+    call lattice_init(real(lat_c, dp), pbc_f, sys%lattice, err)
+    if (.not. err%is_ok()) then
+      deallocate(sys); rc = fail_rc(err); return
+    end if
+
+    sys%natom      = na
+    sys%net_charge = real(net_charge, dp)
+    sys%spin_mult  = int(spin_mult, i32)
+    allocate(sys%atomic_numbers(na), sys%nuclear_charges(na), sys%coords(3, na), stat=istat)
+    if (istat /= 0) then
+      deallocate(sys)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate periodic system arrays")
+      rc = fail_rc(err); return
+    end if
+    sys%atomic_numbers  = int(z_c, i32)
+    sys%nuclear_charges = real(q_c, dp)
+    do i = 1_i32, na
+      sys%coords(:, i) = lattice_wrap_cart(sys%lattice, real(xyz_c(:, i), dp))
+    end do
+
+    do i = 1_i32, na - 1_i32
+      do j = i + 1_i32, na
+        call lattice_mic_vec(sys%lattice, sys%coords(:, i), sys%coords(:, j), dr)
+        if (dot_product(dr, dr) < COINCIDENT_NUC_R2_TOL) then
+          deallocate(sys)
+          call err%set(LIBRSBINT_ERR_INVALID_ARG, "Coincident periodic nuclei detected")
+          rc = fail_rc(err); return
+        end if
+      end do
+    end do
+
+    if (sys%lattice%pbc_dim == 3_i32 .or. sys%lattice%pbc_dim == 2_i32) then
+      call ewald_nuclear_repulsion(sys%lattice, na, sys%nuclear_charges, sys%coords, sys%v_nn, err)
+      if (.not. err%is_ok()) then
+        deallocate(sys); rc = fail_rc(err); return
+      end if
+    else
+      sys%v_nn = system_compute_vnn(na, sys%nuclear_charges, sys%coords)
+    end if
+
+    call handle_register(c_loc(sys), HANDLE_KIND_SYSTEM, system_dtor, out_handle, err)
+    if (.not. err%is_ok()) then
+      deallocate(sys); rc = fail_rc(err); return
+    end if
+    rc = LIBRSBINT_OK
+  end function c_create_system_pbc
+
+  integer(c_int32_t) function c_basis_set_lattice(basis_handle, sys_handle, r_cut_override) &
+      bind(C, name="librsbint_basis_set_lattice") result(rc)
+    integer(c_int64_t), value, intent(in) :: basis_handle, sys_handle
+    real(c_double),     value, intent(in) :: r_cut_override
+    type(c_ptr) :: bp, sp
+    type(gaussian_basis_t), pointer :: bas
+    type(system_t),         pointer :: sys
+    type(error_t) :: err
+
+    call clear_last_error()
+    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS,  bp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call handle_lookup(int(sys_handle,   i64), HANDLE_KIND_SYSTEM, sp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(bp, bas)
+    call c_f_pointer(sp, sys)
+
+    if (r_cut_override > 0.0_c_double) then
+      call basis_set_lattice(bas, sys%lattice, err, r_cut_override=real(r_cut_override, dp))
+    else
+      call basis_set_lattice(bas, sys%lattice, err)
+    end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    rc = LIBRSBINT_OK
+  end function c_basis_set_lattice
+
+  integer(c_int32_t) function c_create_state_bloch(basis_handle, nao, nk, kpts_ptr, kw_ptr, &
+      ov_re_ptr, ov_im_ptr, dma_re_ptr, dma_im_ptr, dmb_re_ptr, dmb_im_ptr, &
+      n_alpha, n_beta, is_restricted, nmo, moa_re_ptr, moa_im_ptr, occa_ptr, &
+      mob_re_ptr, mob_im_ptr, occb_ptr, tol_norm, out_handle) &
+      bind(C, name="librsbint_create_state_bloch") result(rc)
+    integer(c_int64_t), value, intent(in) :: basis_handle
+    integer(c_int32_t), value, intent(in) :: nao, nk, is_restricted, nmo
+    real(c_double),     value, intent(in) :: n_alpha, n_beta, tol_norm
+    type(c_ptr),        value, intent(in) :: kpts_ptr, kw_ptr, ov_re_ptr, ov_im_ptr
+    type(c_ptr),        value, intent(in) :: dma_re_ptr, dma_im_ptr, dmb_re_ptr, dmb_im_ptr
+    type(c_ptr),        value, intent(in) :: moa_re_ptr, moa_im_ptr, occa_ptr
+    type(c_ptr),        value, intent(in) :: mob_re_ptr, mob_im_ptr, occb_ptr
+    integer(c_int64_t),        intent(out) :: out_handle
+
+    type(c_ptr) :: bp
+    type(gaussian_basis_t),   pointer :: bas
+    type(electronic_state_t), pointer :: st
+    real(c_double), pointer :: kp_c(:,:), kw_c(:), ovr(:,:,:), ovi(:,:,:)
+    real(c_double), pointer :: dar(:,:,:), dai(:,:,:), dbr(:,:,:), dbi(:,:,:)
+    real(c_double), pointer :: mar(:,:,:), mai(:,:,:), oa(:,:), mbr(:,:,:), mbi(:,:,:), ob(:,:)
+    complex(dp), allocatable :: ov_k(:,:,:), dma_k(:,:,:), dmb_k(:,:,:), moa_k(:,:,:), mob_k(:,:,:)
+    type(error_t) :: err
+    integer(i32) :: na, nkf, nm, ik, i, j, istat
+
+    call clear_last_error()
+    out_handle = 0_c_int64_t
+    if (nao <= 0_c_int32_t .or. nk <= 0_c_int32_t .or. .not. c_associated(kpts_ptr) .or. &
+        .not. c_associated(kw_ptr) .or. .not. c_associated(ov_re_ptr) .or. &
+        .not. c_associated(dma_re_ptr) .or. .not. c_associated(dmb_re_ptr)) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid arguments to librsbint_create_state_bloch")
+      rc = fail_rc(err); return
+    end if
+
+    call handle_lookup(int(basis_handle, i64), HANDLE_KIND_BASIS, bp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(bp, bas)
+
+    na  = int(nao, i32)
+    nkf = int(nk, i32)
+    call c_f_pointer(kpts_ptr,   kp_c, [3, int(nkf)])
+    call c_f_pointer(kw_ptr,     kw_c, [int(nkf)])
+    call c_f_pointer(ov_re_ptr,  ovr,  [int(na), int(na), int(nkf)])
+    call c_f_pointer(ov_im_ptr,  ovi,  [int(na), int(na), int(nkf)])
+    call c_f_pointer(dma_re_ptr, dar,  [int(na), int(na), int(nkf)])
+    call c_f_pointer(dma_im_ptr, dai,  [int(na), int(na), int(nkf)])
+    call c_f_pointer(dmb_re_ptr, dbr,  [int(na), int(na), int(nkf)])
+    call c_f_pointer(dmb_im_ptr, dbi,  [int(na), int(na), int(nkf)])
+
+    allocate(st, ov_k(na, na, nkf), dma_k(na, na, nkf), dmb_k(na, na, nkf), stat=istat)
+    if (istat /= 0) then
+      if (associated(st)) deallocate(st)
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate Bloch state buffers")
+      rc = fail_rc(err); return
+    end if
+
+    ! C-order (nk, nao, nao) maps to F-order (nao, nao, nk) with matrix transpose (j, i, k)
+    do ik = 1_i32, nkf
+      do j = 1_i32, na
+        do i = 1_i32, na
+          ov_k(i, j, ik)  = cmplx(real(ovr(j, i, ik), dp), real(ovi(j, i, ik), dp), dp)
+          dma_k(i, j, ik) = cmplx(real(dar(j, i, ik), dp), real(dai(j, i, ik), dp), dp)
+          dmb_k(i, j, ik) = cmplx(real(dbr(j, i, ik), dp), real(dbi(j, i, ik), dp), dp)
+        end do
+      end do
+    end do
+
+    nm = int(nmo, i32)
+    if (nm > 0_i32 .and. c_associated(moa_re_ptr) .and. c_associated(moa_im_ptr) .and. &
+        c_associated(occa_ptr)) then
+      call c_f_pointer(moa_re_ptr, mar, [int(na), int(nm), int(nkf)])
+      call c_f_pointer(moa_im_ptr, mai, [int(na), int(nm), int(nkf)])
+      call c_f_pointer(occa_ptr,   oa,  [int(nm), int(nkf)])
+      allocate(moa_k(na, nm, nkf))
+      moa_k = cmplx(real(mar, dp), real(mai, dp), dp)
+      if (c_associated(mob_re_ptr) .and. c_associated(mob_im_ptr) .and. c_associated(occb_ptr)) then
+        call c_f_pointer(mob_re_ptr, mbr, [int(na), int(nm), int(nkf)])
+        call c_f_pointer(mob_im_ptr, mbi, [int(na), int(nm), int(nkf)])
+        call c_f_pointer(occb_ptr,   ob,  [int(nm), int(nkf)])
+        allocate(mob_k(na, nm, nkf))
+        mob_k = cmplx(real(mbr, dp), real(mbi, dp), dp)
+        call state_build_bloch(na, nkf, real(kp_c, dp), real(kw_c, dp), ov_k, dma_k, dmb_k, &
+                               real(n_alpha, dp), real(n_beta, dp), (is_restricted /= 0_c_int32_t), &
+                               st, err, nmo=nm, mo_k_alpha=moa_k, mo_occ_k_alpha=real(oa, dp), &
+                               mo_k_beta=mob_k, mo_occ_k_beta=real(ob, dp), tol_norm=real(tol_norm, dp))
+        deallocate(mob_k)
+      else
+        call state_build_bloch(na, nkf, real(kp_c, dp), real(kw_c, dp), ov_k, dma_k, dmb_k, &
+                               real(n_alpha, dp), real(n_beta, dp), (is_restricted /= 0_c_int32_t), &
+                               st, err, nmo=nm, mo_k_alpha=moa_k, mo_occ_k_alpha=real(oa, dp), &
+                               tol_norm=real(tol_norm, dp))
+      end if
+      deallocate(moa_k)
+    else
+      call state_build_bloch(na, nkf, real(kp_c, dp), real(kw_c, dp), ov_k, dma_k, dmb_k, &
+                             real(n_alpha, dp), real(n_beta, dp), (is_restricted /= 0_c_int32_t), &
+                             st, err, tol_norm=real(tol_norm, dp))
+    end if
+    deallocate(ov_k, dma_k, dmb_k)
+    if (.not. err%is_ok()) then
+      deallocate(st); rc = fail_rc(err); return
+    end if
+
+    if (bas%is_periodic .and. bas%n_trans > 0_i32) then
+      call state_build_realspace_dm_dt(st, bas%lattice, bas%n_trans, bas%trans_int, err)
+      if (.not. err%is_ok()) then
+        deallocate(st); rc = fail_rc(err); return
+      end if
+    end if
+
+    call handle_register(c_loc(st), HANDLE_KIND_STATE, state_dtor, out_handle, err)
+    if (.not. err%is_ok()) then
+      deallocate(st); rc = fail_rc(err); return
+    end if
+    rc = LIBRSBINT_OK
+  end function c_create_state_bloch
+
+  integer(c_int32_t) function c_create_periodic_grid(sys_handle, nx, ny, nz, val_a_ptr, &
+      val_b_ptr, out_handle) bind(C, name="librsbint_create_periodic_grid") result(rc)
+    integer(c_int64_t), value, intent(in) :: sys_handle
+    integer(c_int32_t), value, intent(in) :: nx, ny, nz
+    type(c_ptr),        value, intent(in) :: val_a_ptr, val_b_ptr
+    integer(c_int64_t),        intent(out) :: out_handle
+
+    type(c_ptr) :: sp
+    type(system_t),        pointer :: sys
+    type(periodic_grid_t), pointer :: grid
+    real(c_double),        pointer :: va(:,:,:), vb(:,:,:)
+    type(error_t) :: err
+    integer :: istat
+
+    call clear_last_error()
+    out_handle = 0_c_int64_t
+    if (.not. c_associated(val_a_ptr) .or. nx < 3_c_int32_t .or. ny < 3_c_int32_t .or. nz < 3_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid arguments to librsbint_create_periodic_grid")
+      rc = fail_rc(err); return
+    end if
+    call handle_lookup(int(sys_handle, i64), HANDLE_KIND_SYSTEM, sp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(sp, sys)
+    call c_f_pointer(val_a_ptr, va, [int(nx), int(ny), int(nz)])
+
+    allocate(grid, stat=istat)
+    if (istat /= 0) then
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate periodic_grid_t")
+      rc = fail_rc(err); return
+    end if
+
+    if (c_associated(val_b_ptr)) then
+      call c_f_pointer(val_b_ptr, vb, [int(nx), int(ny), int(nz)])
+      call periodic_grid_init(sys%lattice, int(nx, i32), int(ny, i32), int(nz, i32), &
+                              real(va, dp), grid, err, val_b=real(vb, dp))
+    else
+      call periodic_grid_init(sys%lattice, int(nx, i32), int(ny, i32), int(nz, i32), &
+                              real(va, dp), grid, err)
+    end if
+    if (.not. err%is_ok()) then
+      deallocate(grid); rc = fail_rc(err); return
+    end if
+    call handle_register(c_loc(grid), HANDLE_KIND_PERIODIC_GRID, periodic_grid_dtor, out_handle, err)
+    if (.not. err%is_ok()) then
+      deallocate(grid); rc = fail_rc(err); return
+    end if
+    rc = LIBRSBINT_OK
+  end function c_create_periodic_grid
+
+  integer(c_int32_t) function c_periodic_grid_set_tau(grid_handle, tau_a_ptr, tau_b_ptr) &
+      bind(C, name="librsbint_periodic_grid_set_tau") result(rc)
+    integer(c_int64_t), value, intent(in) :: grid_handle
+    type(c_ptr),        value, intent(in) :: tau_a_ptr, tau_b_ptr
+    type(c_ptr) :: gp
+    type(periodic_grid_t), pointer :: grid
+    real(c_double),        pointer :: ta(:,:,:), tb(:,:,:)
+    type(error_t) :: err
+
+    call clear_last_error()
+    if (.not. c_associated(tau_a_ptr)) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "NULL tau_a in librsbint_periodic_grid_set_tau")
+      rc = fail_rc(err); return
+    end if
+    call handle_lookup(int(grid_handle, i64), HANDLE_KIND_PERIODIC_GRID, gp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(gp, grid)
+    call c_f_pointer(tau_a_ptr, ta, [int(grid%nx), int(grid%ny), int(grid%nz)])
+    if (c_associated(tau_b_ptr)) then
+      call c_f_pointer(tau_b_ptr, tb, [int(grid%nx), int(grid%ny), int(grid%nz)])
+      call periodic_grid_set_tau(grid, real(ta, dp), err, tau_b=real(tb, dp))
+    else
+      call periodic_grid_set_tau(grid, real(ta, dp), err)
+    end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    rc = LIBRSBINT_OK
+  end function c_periodic_grid_set_tau
+
+  integer(c_int32_t) function c_periodic_grid_set_bloch(grid_handle, unx, uny, unz, nk, nband_a, &
+      kpts_ptr, kw_ptr, occ_a_ptr, ua_re_ptr, ua_im_ptr, nband_b, occ_b_ptr, ub_re_ptr, ub_im_ptr) &
+      bind(C, name="librsbint_periodic_grid_set_bloch") result(rc)
+    integer(c_int64_t), value, intent(in) :: grid_handle
+    integer(c_int32_t), value, intent(in) :: unx, uny, unz, nk, nband_a, nband_b
+    type(c_ptr),        value, intent(in) :: kpts_ptr, kw_ptr, occ_a_ptr, ua_re_ptr, ua_im_ptr
+    type(c_ptr),        value, intent(in) :: occ_b_ptr, ub_re_ptr, ub_im_ptr
+
+    type(c_ptr) :: gp
+    type(periodic_grid_t), pointer :: grid
+    real(c_double), pointer :: kp(:,:), kw(:), oa(:,:), uar(:,:,:,:,:), uai(:,:,:,:,:)
+    real(c_double), pointer :: ob(:,:), ubr(:,:,:,:,:), ubi(:,:,:,:,:)
+    complex(dp), allocatable :: ua(:,:,:,:,:), ub(:,:,:,:,:)
+    type(error_t) :: err
+
+    call clear_last_error()
+    if (.not. c_associated(kpts_ptr) .or. .not. c_associated(kw_ptr) .or. &
+        .not. c_associated(occ_a_ptr) .or. .not. c_associated(ua_re_ptr) .or. &
+        .not. c_associated(ua_im_ptr)) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "NULL pointer in librsbint_periodic_grid_set_bloch")
+      rc = fail_rc(err); return
+    end if
+    call handle_lookup(int(grid_handle, i64), HANDLE_KIND_PERIODIC_GRID, gp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(gp, grid)
+
+    call c_f_pointer(kpts_ptr,  kp,  [3, int(nk)])
+    call c_f_pointer(kw_ptr,    kw,  [int(nk)])
+    call c_f_pointer(occ_a_ptr, oa,  [int(nband_a), int(nk)])
+    call c_f_pointer(ua_re_ptr, uar, [int(unx), int(uny), int(unz), int(nband_a), int(nk)])
+    call c_f_pointer(ua_im_ptr, uai, [int(unx), int(uny), int(unz), int(nband_a), int(nk)])
+    allocate(ua(unx, uny, unz, nband_a, nk))
+    ua = cmplx(real(uar, dp), real(uai, dp), dp)
+
+    if (nband_b > 0_c_int32_t .and. c_associated(occ_b_ptr) .and. &
+        c_associated(ub_re_ptr) .and. c_associated(ub_im_ptr)) then
+      call c_f_pointer(occ_b_ptr, ob,  [int(nband_b), int(nk)])
+      call c_f_pointer(ub_re_ptr, ubr, [int(unx), int(uny), int(unz), int(nband_b), int(nk)])
+      call c_f_pointer(ub_im_ptr, ubi, [int(unx), int(uny), int(unz), int(nband_b), int(nk)])
+      allocate(ub(unx, uny, unz, nband_b, nk))
+      ub = cmplx(real(ubr, dp), real(ubi, dp), dp)
+      call periodic_grid_set_bloch(grid, int(unx, i32), int(uny, i32), int(unz, i32), &
+                                   int(nk, i32), int(nband_a, i32), real(kp, dp), real(kw, dp), &
+                                   real(oa, dp), ua, err, nband_b=int(nband_b, i32), &
+                                   occ_b=real(ob, dp), u_b=ub)
+      deallocate(ub)
+    else
+      call periodic_grid_set_bloch(grid, int(unx, i32), int(uny, i32), int(unz, i32), &
+                                   int(nk, i32), int(nband_a, i32), real(kp, dp), real(kw, dp), &
+                                   real(oa, dp), ua, err)
+    end if
+    deallocate(ua)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    rc = LIBRSBINT_OK
+  end function c_periodic_grid_set_bloch
+
+  integer(c_int32_t) function c_create_state_from_grid(grid_handle, n_alpha, n_beta, out_handle) &
+      bind(C, name="librsbint_create_state_from_grid") result(rc)
+    integer(c_int64_t), value, intent(in) :: grid_handle
+    real(c_double),     value, intent(in) :: n_alpha, n_beta
+    integer(c_int64_t),        intent(out) :: out_handle
+    type(c_ptr) :: gp
+    type(periodic_grid_t),    pointer :: grid
+    type(electronic_state_t), pointer :: st
+    type(error_t) :: err
+    integer :: istat
+
+    call clear_last_error()
+    out_handle = 0_c_int64_t
+    call handle_lookup(int(grid_handle, i64), HANDLE_KIND_PERIODIC_GRID, gp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(gp, grid)
+
+    allocate(st, stat=istat)
+    if (istat /= 0) then
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate grid electronic_state_t")
+      rc = fail_rc(err); return
+    end if
+    call state_build_from_grid(grid, real(n_alpha, dp), real(n_beta, dp), st, err)
+    if (.not. err%is_ok()) then
+      deallocate(st); rc = fail_rc(err); return
+    end if
+    call handle_register(c_loc(st), HANDLE_KIND_STATE, state_dtor, out_handle, err)
+    if (.not. err%is_ok()) then
+      deallocate(st); rc = fail_rc(err); return
+    end if
+    rc = LIBRSBINT_OK
+  end function c_create_state_from_grid
+
+  integer(c_int32_t) function c_create_partition_grid(sys_handle, grid_handle, ngrid_axis, &
+      use_log_flow, out_handle) bind(C, name="librsbint_create_partition_grid") result(rc)
+    integer(c_int64_t), value, intent(in) :: sys_handle, grid_handle
+    integer(c_int32_t), value, intent(in) :: ngrid_axis, use_log_flow
+    integer(c_int64_t),        intent(out) :: out_handle
+
+    type(c_ptr) :: sp, gp
+    type(system_t),        pointer :: sys
+    type(periodic_grid_t), pointer :: grid
+    type(field_t),         pointer :: fld
+    type(partition_t),     pointer :: part
+    type(error_t) :: err
+    real(dp) :: bmin(3), bmax(3)
+    integer :: istat
+
+    call clear_last_error()
+    out_handle = 0_c_int64_t
+    call handle_lookup(int(sys_handle,  i64), HANDLE_KIND_SYSTEM,        sp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call handle_lookup(int(grid_handle, i64), HANDLE_KIND_PERIODIC_GRID, gp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(sp, sys)
+    call c_f_pointer(gp, grid)
+
+    allocate(fld, part, stat=istat)
+    if (istat /= 0) then
+      call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate periodic grid partition")
+      rc = fail_rc(err); return
+    end if
+    call field_make_periodic_grid(grid, fld, err, use_log_flow=(use_log_flow /= 0_c_int32_t))
+    if (.not. err%is_ok()) then
+      deallocate(fld, part); rc = fail_rc(err); return
+    end if
+
+    bmin = 0.0_dp
+    bmax = real(grid%lattice%tile, dp)
+    call partition_from_field(PART_KIND_QTAIM, fld, bmin, bmax, part, err, &
+                              nuc_coords=sys%coords, ngrid_axis=int(ngrid_axis, i32))
+    if (.not. err%is_ok()) then
+      deallocate(fld, part); rc = fail_rc(err); return
+    end if
+    call handle_register(c_loc(part), HANDLE_KIND_PARTITION, partition_dtor, out_handle, err)
+    if (.not. err%is_ok()) then
+      deallocate(fld, part); rc = fail_rc(err); return
+    end if
+    rc = LIBRSBINT_OK
+  end function c_create_partition_grid
+
+  integer(c_int32_t) function c_yt_integrate_grid(sys_handle, nx, ny, nz, ref_ptr, n_extra, &
+      extra_ptr, rho_vac, merge_tol, max_basins, out_nbasins, attr_coords, attr_vals, &
+      volumes, ref_ints, extra_ints_ptr, stats_out) &
+      bind(C, name="librsbint_yt_integrate_grid") result(rc)
+    integer(c_int64_t), value, intent(in) :: sys_handle
+    integer(c_int32_t), value, intent(in) :: nx, ny, nz, n_extra, max_basins
+    type(c_ptr),        value, intent(in) :: ref_ptr, extra_ptr, extra_ints_ptr
+    real(c_double),     value, intent(in) :: rho_vac, merge_tol
+    integer(c_int32_t),        intent(out) :: out_nbasins
+    real(c_double),            intent(out) :: attr_coords(*), attr_vals(*), volumes(*), ref_ints(*)
+    real(c_double),            intent(out) :: stats_out(*)
+
+    type(c_ptr) :: sp
+    type(system_t), pointer :: sys
+    real(c_double), pointer :: ref_c(:,:,:), ext_c(:,:,:,:), eout_c(:,:)
+    type(yt_results_t) :: res
+    type(error_t) :: err
+    integer(i32) :: nb, k, ie
+
+    call clear_last_error()
+    out_nbasins = 0_c_int32_t
+    if (.not. c_associated(ref_ptr) .or. max_basins <= 0_c_int32_t) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid arguments to librsbint_yt_integrate_grid")
+      rc = fail_rc(err); return
+    end if
+    call handle_lookup(int(sys_handle, i64), HANDLE_KIND_SYSTEM, sp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(sp, sys)
+    call c_f_pointer(ref_ptr, ref_c, [int(nx), int(ny), int(nz)])
+
+    if (n_extra > 0_c_int32_t .and. c_associated(extra_ptr)) then
+      call c_f_pointer(extra_ptr, ext_c, [int(nx), int(ny), int(nz), int(n_extra)])
+      call yt_partition_and_integrate(sys%lattice, int(nx, i32), int(ny, i32), int(nz, i32), &
+                                      real(ref_c, dp), res, err, extra_grids=real(ext_c, dp), &
+                                      rho_vac=real(rho_vac, dp), merge_tol=real(merge_tol, dp))
+    else
+      call yt_partition_and_integrate(sys%lattice, int(nx, i32), int(ny, i32), int(nz, i32), &
+                                      real(ref_c, dp), res, err, &
+                                      rho_vac=real(rho_vac, dp), merge_tol=real(merge_tol, dp))
+    end if
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+
+    out_nbasins = int(res%nbasins, c_int32_t)
+    nb = min(res%nbasins, int(max_basins, i32))
+    do k = 1_i32, nb
+      attr_coords(3*(k-1) + 1) = real(res%attractor_coords(1, k), c_double)
+      attr_coords(3*(k-1) + 2) = real(res%attractor_coords(2, k), c_double)
+      attr_coords(3*(k-1) + 3) = real(res%attractor_coords(3, k), c_double)
+      attr_vals(k)             = real(res%attractor_vals(k), c_double)
+      volumes(k)               = real(res%volumes(k), c_double)
+      ref_ints(k)              = real(res%ref_integrals(k), c_double)
+    end do
+    if (n_extra > 0_c_int32_t .and. c_associated(extra_ints_ptr) .and. nb > 0_i32) then
+      call c_f_pointer(extra_ints_ptr, eout_c, [int(max_basins), int(n_extra)])
+      do ie = 1_i32, int(n_extra, i32)
+        do k = 1_i32, nb
+          eout_c(k, ie) = real(res%extra_integrals(k, ie), c_double)
+        end do
+      end do
+    end if
+    stats_out(1) = real(res%n_active_voxels, c_double)
+    stats_out(2) = real(res%n_boundary_voxels, c_double)
+    stats_out(3) = real(res%n_vacuum_voxels, c_double)
+    stats_out(4) = real(res%vacuum_volume, c_double)
+    stats_out(5) = real(res%vacuum_ref_int, c_double)
+    rc = LIBRSBINT_OK
+  end function c_yt_integrate_grid
+
+  integer(c_int32_t) function c_bloch_delocalization(quad_handle, basis_handle, state_handle, &
+      r_max, max_basins, max_t, out_nbasins, out_nt, basin_ids, loc_idx, t_int_out, t_cart_out, &
+      deloc_t_out) bind(C, name="librsbint_bloch_delocalization") result(rc)
+    integer(c_int64_t), value, intent(in) :: quad_handle, basis_handle, state_handle
+    real(c_double),     value, intent(in) :: r_max
+    integer(c_int32_t), value, intent(in) :: max_basins, max_t
+    integer(c_int32_t),        intent(out) :: out_nbasins, out_nt
+    integer(c_int64_t),        intent(out) :: basin_ids(*)
+    real(c_double),            intent(out) :: loc_idx(*), t_cart_out(*), deloc_t_out(*)
+    integer(c_int32_t),        intent(out) :: t_int_out(*)
+
+    type(quadrature_t),       pointer :: q
+    type(gaussian_basis_t),   pointer :: bas
+    type(electronic_state_t), pointer :: st
+    integer(i64), allocatable :: uniq_ids(:)
+    integer(i32), allocatable :: ti(:,:)
+    real(dp),     allocatable :: loc_f(:), tc(:,:), dt(:,:,:)
+    integer(i32) :: nb, nt_f, nbc, ntc, a, b, it, idx
+    type(error_t) :: err
+
+    call clear_last_error()
+    out_nbasins = 0_c_int32_t; out_nt = 0_c_int32_t
+    call lookup_qbs_handles(quad_handle, basis_handle, state_handle, q, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+
+    call collect_unique_basins(q, uniq_ids, nb)
+    allocate(loc_f(max(1_i32, nb)))
+    call compute_bloch_delocalization(q, bas, st, uniq_ids, nb, real(r_max, dp), &
+                                      loc_f, nt_f, ti, tc, dt, err, mpi_ctx=global_mpi_ctx)
+    if (.not. err%is_ok()) then
+      deallocate(uniq_ids, loc_f); rc = fail_rc(err); return
+    end if
+
+    out_nbasins = int(nb, c_int32_t)
+    out_nt      = int(nt_f, c_int32_t)
+    nbc = min(nb,   int(max_basins, i32))
+    ntc = min(nt_f, int(max_t, i32))
+    do a = 1_i32, nbc
+      basin_ids(a) = int(uniq_ids(a), c_int64_t)
+      loc_idx(a)   = real(loc_f(a), c_double)
+    end do
+    do it = 1_i32, ntc
+      t_int_out(3*(it-1) + 1)  = int(ti(1, it), c_int32_t)
+      t_int_out(3*(it-1) + 2)  = int(ti(2, it), c_int32_t)
+      t_int_out(3*(it-1) + 3)  = int(ti(3, it), c_int32_t)
+      t_cart_out(3*(it-1) + 1) = real(tc(1, it), c_double)
+      t_cart_out(3*(it-1) + 2) = real(tc(2, it), c_double)
+      t_cart_out(3*(it-1) + 3) = real(tc(3, it), c_double)
+      do a = 1_i32, nbc
+        do b = 1_i32, nbc
+          ! C-order (max_t, max_basins, max_basins): slot = ((it-1)*max_b + (a-1))*max_b + b
+          idx = ((it - 1_i32) * int(max_basins, i32) + (a - 1_i32)) * int(max_basins, i32) + b
+          deloc_t_out(idx) = real(dt(a, b, it), c_double)
+        end do
+      end do
+    end do
+    deallocate(uniq_ids, loc_f, ti, tc, dt)
+    rc = LIBRSBINT_OK
+  end function c_bloch_delocalization
+
+  integer(c_int32_t) function c_pbc_ewald_coulomb(quad_handle, sys_handle, basis_handle, &
+      state_handle, eta_override, max_basins, out_nbasins, basin_ids, j_out, ven_out, &
+      j_self_out, ven_self_out, scalars_out) bind(C, name="librsbint_pbc_ewald_coulomb") result(rc)
+    integer(c_int64_t), value, intent(in) :: quad_handle, sys_handle, basis_handle, state_handle
+    real(c_double),     value, intent(in) :: eta_override
+    integer(c_int32_t), value, intent(in) :: max_basins
+    integer(c_int32_t),        intent(out) :: out_nbasins
+    integer(c_int64_t),        intent(out) :: basin_ids(*)
+    real(c_double),            intent(out) :: j_out(*), ven_out(*), j_self_out(*), ven_self_out(*)
+    real(c_double),            intent(out) :: scalars_out(*)
+
+    type(c_ptr) :: sp
+    type(quadrature_t),       pointer :: q
+    type(system_t),           pointer :: sys
+    type(gaussian_basis_t),   pointer :: bas
+    type(electronic_state_t), pointer :: st
+    integer(i64), allocatable :: uniq_ids(:)
+    real(dp),     allocatable :: rho_tot(:), ra(:), rb(:), j_mat(:,:), ven(:,:), jb(:), vens(:,:)
+    integer(i32) :: nb, nbc, ic, npts_c, a, b, k
+    integer(i64) :: q0, q1
+    real(dp) :: eh, even
+    type(error_t) :: err
+
+    call clear_last_error()
+    out_nbasins = 0_c_int32_t
+    call lookup_qbs_handles(quad_handle, basis_handle, state_handle, q, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call handle_lookup(int(sys_handle, i64), HANDLE_KIND_SYSTEM, sp, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+    call c_f_pointer(sp, sys)
+
+    call collect_unique_basins(q, uniq_ids, nb)
+    allocate(rho_tot(max(1_i64, q%nq)), j_mat(max(1_i32, nb), max(1_i32, nb)), &
+             ven(max(1_i32, nb), max(1_i32, sys%natom)), jb(max(1_i32, nb)), &
+             vens(max(1_i32, nb), max(1_i32, sys%natom)))
+
+    !$omp parallel default(none) shared(q, bas, st, rho_tot) private(ic, q0, q1, npts_c, ra, rb)
+    !$omp do schedule(dynamic, 4)
+    do ic = 1_i32, q%ncells
+      q0 = q%cell_offsets(ic); q1 = q%cell_offsets(ic + 1_i32) - 1_i64
+      npts_c = int(q1 - q0 + 1_i64, i32)
+      if (npts_c <= 0_i32) cycle
+      allocate(ra(npts_c), rb(npts_c))
+      call eval_density_batch(bas, st, q%x(:, q0:q1), ra, rb)
+      rho_tot(q0:q1) = ra + rb
+      deallocate(ra, rb)
+    end do
+    !$omp end do
+    !$omp end parallel
+
+    if (eta_override > 0.0_c_double) then
+      call compute_ewald_coulomb_and_ven(q, rho_tot, sys%natom, sys%nuclear_charges, sys%coords, &
+                                         uniq_ids, nb, j_mat, ven, err, eta_in=real(eta_override, dp), &
+                                         mpi_ctx=global_mpi_ctx, j_self_bare=jb, v_en_self=vens)
+    else
+      call compute_ewald_coulomb_and_ven(q, rho_tot, sys%natom, sys%nuclear_charges, sys%coords, &
+                                         uniq_ids, nb, j_mat, ven, err, &
+                                         mpi_ctx=global_mpi_ctx, j_self_bare=jb, v_en_self=vens)
+    end if
+    if (.not. err%is_ok()) then
+      deallocate(uniq_ids, rho_tot, j_mat, ven, jb, vens)
+      rc = fail_rc(err); return
+    end if
+
+    out_nbasins = int(nb, c_int32_t)
+    nbc = min(nb, int(max_basins, i32))
+    do a = 1_i32, nbc
+      basin_ids(a)  = int(uniq_ids(a), c_int64_t)
+      j_self_out(a) = real(jb(a), c_double)
+      do b = 1_i32, nbc
+        j_out((a - 1_i32) * int(max_basins, i32) + b) = real(j_mat(a, b), c_double)
+      end do
+      do k = 1_i32, sys%natom
+        ven_out((a - 1_i32) * sys%natom + k)      = real(ven(a, k), c_double)
+        ven_self_out((a - 1_i32) * sys%natom + k) = real(vens(a, k), c_double)
+      end do
+    end do
+    eh   = 0.5_dp * sum(j_mat(1:nb, 1:nb))
+    even = sum(ven(1:nb, 1:sys%natom))
+    scalars_out(1) = real(eh, c_double)
+    scalars_out(2) = real(even, c_double)
+    scalars_out(3) = real(sys%v_nn, c_double)
+    scalars_out(4) = real(eh + even + sys%v_nn, c_double)
+    deallocate(uniq_ids, rho_tot, j_mat, ven, jb, vens)
+    rc = LIBRSBINT_OK
+  end function c_pbc_ewald_coulomb
+
+  integer(c_int32_t) function c_pbc_hf_exchange(quad_handle, basis_handle, state_handle, &
+      exxdiv, eta_override, max_basins, out_nbasins, basin_ids, x_out, out_e_x) &
+      bind(C, name="librsbint_pbc_hf_exchange") result(rc)
+    integer(c_int64_t), value, intent(in) :: quad_handle, basis_handle, state_handle
+    integer(c_int32_t), value, intent(in) :: exxdiv, max_basins
+    real(c_double),     value, intent(in) :: eta_override
+    integer(c_int32_t),        intent(out) :: out_nbasins
+    integer(c_int64_t),        intent(out) :: basin_ids(*)
+    real(c_double),            intent(out) :: x_out(*), out_e_x
+
+    type(quadrature_t),       pointer :: q
+    type(gaussian_basis_t),   pointer :: bas
+    type(electronic_state_t), pointer :: st
+    integer(i64), allocatable :: uniq_ids(:)
+    real(dp),     allocatable :: x_mat(:,:)
+    integer(i32) :: nb, nbc, a, b
+    type(error_t) :: err
+
+    call clear_last_error()
+    out_nbasins = 0_c_int32_t; out_e_x = 0.0_c_double
+    call lookup_qbs_handles(quad_handle, basis_handle, state_handle, q, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+
+    call collect_unique_basins(q, uniq_ids, nb)
+    allocate(x_mat(max(1_i32, nb), max(1_i32, nb)))
+    if (eta_override > 0.0_c_double) then
+      call compute_pbc_hf_exchange_matrix(q, bas, st, uniq_ids, nb, x_mat, err, &
+                                          exxdiv=int(exxdiv, i32), eta_in=real(eta_override, dp), &
+                                          mpi_ctx=global_mpi_ctx)
+    else
+      call compute_pbc_hf_exchange_matrix(q, bas, st, uniq_ids, nb, x_mat, err, &
+                                          exxdiv=int(exxdiv, i32), mpi_ctx=global_mpi_ctx)
+    end if
+    if (.not. err%is_ok()) then
+      deallocate(uniq_ids, x_mat); rc = fail_rc(err); return
+    end if
+
+    out_nbasins = int(nb, c_int32_t)
+    nbc = min(nb, int(max_basins, i32))
+    do a = 1_i32, nbc
+      basin_ids(a) = int(uniq_ids(a), c_int64_t)
+      do b = 1_i32, nbc
+        x_out((a - 1_i32) * int(max_basins, i32) + b) = real(x_mat(a, b), c_double)
+      end do
+    end do
+    out_e_x = real(0.5_dp * sum(x_mat(1:nb, 1:nb)), c_double)
+    deallocate(uniq_ids, x_mat)
+    rc = LIBRSBINT_OK
+  end function c_pbc_hf_exchange
+
+  integer(c_int32_t) function c_pbc_semilocal_xc(quad_handle, basis_handle, state_handle, &
+      n_comp, func_ids_ptr, weights_ptr, max_basins, out_nbasins, basin_ids, exc_out, out_tot) &
+      bind(C, name="librsbint_pbc_semilocal_xc") result(rc)
+    integer(c_int64_t), value, intent(in) :: quad_handle, basis_handle, state_handle
+    integer(c_int32_t), value, intent(in) :: n_comp, max_basins
+    type(c_ptr),        value, intent(in) :: func_ids_ptr, weights_ptr
+    integer(c_int32_t),        intent(out) :: out_nbasins
+    integer(c_int64_t),        intent(out) :: basin_ids(*)
+    real(c_double),            intent(out) :: exc_out(*), out_tot
+
+    type(quadrature_t),       pointer :: q
+    type(gaussian_basis_t),   pointer :: bas
+    type(electronic_state_t), pointer :: st
+    integer(c_int32_t), pointer :: fids(:)
+    real(c_double),     pointer :: wts(:)
+    type(xc_functional_t) :: xc
+    integer(i64), allocatable :: uniq_ids(:)
+    real(dp),     allocatable :: exc_b(:)
+    real(dp) :: exc_tot
+    integer(i32) :: nb, nbc, a
+    type(error_t) :: err
+
+    call clear_last_error()
+    out_nbasins = 0_c_int32_t; out_tot = 0.0_c_double
+    if (n_comp <= 0_c_int32_t .or. .not. c_associated(func_ids_ptr) .or. .not. c_associated(weights_ptr)) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Invalid XC functional spec in librsbint_pbc_semilocal_xc")
+      rc = fail_rc(err); return
+    end if
+    call lookup_qbs_handles(quad_handle, basis_handle, state_handle, q, bas, st, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+
+    call c_f_pointer(func_ids_ptr, fids, [int(n_comp)])
+    call c_f_pointer(weights_ptr,  wts,  [int(n_comp)])
+    call xc_functional_init(int(n_comp, i32), int(fids, i32), real(wts, dp), .not. st%is_restricted, xc, err)
+    if (.not. err%is_ok()) then; rc = fail_rc(err); return; end if
+
+    call collect_unique_basins(q, uniq_ids, nb)
+    allocate(exc_b(max(1_i32, nb)))
+    call integrate_semilocal_xc(q, bas, st, xc, uniq_ids, nb, exc_b, exc_tot, err, mpi_ctx=global_mpi_ctx)
+    call xc_functional_destroy(xc)
+    if (.not. err%is_ok()) then
+      deallocate(uniq_ids, exc_b); rc = fail_rc(err); return
+    end if
+
+    out_nbasins = int(nb, c_int32_t)
+    nbc = min(nb, int(max_basins, i32))
+    do a = 1_i32, nbc
+      basin_ids(a) = int(uniq_ids(a), c_int64_t)
+      exc_out(a)   = real(exc_b(a), c_double)
+    end do
+    out_tot = real(exc_tot, c_double)
+    deallocate(uniq_ids, exc_b)
+    rc = LIBRSBINT_OK
+  end function c_pbc_semilocal_xc
 
 end module librsbint_c_api

@@ -6,7 +6,7 @@ module librsbint_omp_utils
   implicit none
   private
 
-  public :: omp_max_threads_safe, omp_thread_num_safe
+  public :: omp_max_threads_safe, omp_thread_num_safe, omp_in_parallel_safe
   public :: compensated_sum_dp, pairwise_sum_dp
 
 contains
@@ -26,6 +26,14 @@ contains
     omp_thread_num_safe = 0_i32
 #endif
   end function omp_thread_num_safe
+
+  logical function omp_in_parallel_safe()
+#ifdef HAVE_OPENMP
+    omp_in_parallel_safe = omp_in_parallel()
+#else
+    omp_in_parallel_safe = .false.
+#endif
+  end function omp_in_parallel_safe
 
   ! Neumaier compensated summation returning (s, c) pair
   pure subroutine neumaier_sum_pair(arr, s, c)

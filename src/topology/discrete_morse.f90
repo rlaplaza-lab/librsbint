@@ -22,12 +22,13 @@ contains
   !      filtration (birth = f(max), death = highest saddle merging it into a higher peak)
   !   3. Filters spurious low-persistence plateau / noise peaks with persistence < pers_tol.
   subroutine discrete_morse_3d_maxima_persistence(nx, ny, nz, grid3d, min_val, pers_tol, &
-                                                max_out, n_out, out_ijk, out_val, out_pers)
+                                                max_out, n_out, out_ijk, out_val, out_pers, pbc)
     integer(i32), intent(in)  :: nx, ny, nz, max_out
     real(dp),     intent(in)  :: grid3d(nx, ny, nz), min_val, pers_tol
     integer(i32), intent(out) :: n_out
     integer(i32), intent(out) :: out_ijk(3, max_out)
     real(dp),     intent(out) :: out_val(max_out), out_pers(max_out)
+    logical,      intent(in), optional :: pbc(3)
 
     integer(i32) :: ntot, idx, ix, iy, iz, dx, dy, dz, jx, jy, jz, n_nb, jdx
     integer(i32) :: r_cur, r_nb, r_hi, r_lo, k, v_idx
@@ -35,6 +36,9 @@ contains
     real(dp),     allocatable :: vals(:), pers(:)
     logical,      allocatable :: active(:)
     real(dp) :: f_cur, f_hi, f_lo
+    logical  :: p_loc(3)
+
+    p_loc = .false.; if (present(pbc)) p_loc = pbc
 
     n_out   = 0_i32
     out_ijk = 0_i32; out_val = 0.0_dp; out_pers = 0.0_dp
@@ -80,14 +84,29 @@ contains
 
       do dz = -1_i32, 1_i32
         jz = iz + dz
-        if (jz < 1_i32 .or. jz > nz) cycle
+        if (p_loc(3)) then
+          if (jz < 1_i32) jz = nz
+          if (jz > nz)    jz = 1_i32
+        else if (jz < 1_i32 .or. jz > nz) then
+          cycle
+        end if
         do dy = -1_i32, 1_i32
           jy = iy + dy
-          if (jy < 1_i32 .or. jy > ny) cycle
+          if (p_loc(2)) then
+            if (jy < 1_i32) jy = ny
+            if (jy > ny)    jy = 1_i32
+          else if (jy < 1_i32 .or. jy > ny) then
+            cycle
+          end if
           do dx = -1_i32, 1_i32
             if (dx == 0_i32 .and. dy == 0_i32 .and. dz == 0_i32) cycle
             jx = ix + dx
-            if (jx < 1_i32 .or. jx > nx) cycle
+            if (p_loc(1)) then
+              if (jx < 1_i32) jx = nx
+              if (jx > nx)    jx = 1_i32
+            else if (jx < 1_i32 .or. jx > nx) then
+              cycle
+            end if
             jdx = jx + (jy - 1_i32) * nx + (jz - 1_i32) * nx * ny
             if (.not. active(jdx)) cycle
             n_nb = n_nb + 1_i32
@@ -129,7 +148,9 @@ contains
       iz = (v_idx - 1_i32) / (nx * ny) + 1_i32
       iy = mod(v_idx - 1_i32, nx * ny) / nx + 1_i32
       ix = mod(v_idx - 1_i32, nx) + 1_i32
-      if (ix <= 1_i32 .or. ix >= nx .or. iy <= 1_i32 .or. iy >= ny .or. iz <= 1_i32 .or. iz >= nz) cycle
+      if ((.not. p_loc(1) .and. (ix <= 1_i32 .or. ix >= nx)) .or. &
+          (.not. p_loc(2) .and. (iy <= 1_i32 .or. iy >= ny)) .or. &
+          (.not. p_loc(3) .and. (iz <= 1_i32 .or. iz >= nz))) cycle
       if (n_out < max_out) then
         n_out = n_out + 1_i32
         out_ijk(:, n_out) = [ix, iy, iz]

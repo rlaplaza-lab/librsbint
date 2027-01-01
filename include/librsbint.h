@@ -553,6 +553,180 @@ int32_t librsbint_run_cas_rdm2_iqa(
     double *scalars_out               /* length 18 */
 );
 
+/* ================= Periodic Boundary Conditions (0D/1D/2D Slab/3D Solid) ================= */
+
+int32_t librsbint_create_system_pbc(
+    int32_t natom,
+    const int32_t *atomic_numbers,
+    const double *nuclear_charges,
+    const double *coords_bohr,        /* (natom, 3) C-order == (3, natom) F-order */
+    const double *lattice_bohr,       /* (3, 3) C-order rows = a1, a2, a3 (bohr) == cols in F-order */
+    const int32_t *pbc_flags,         /* length 3: 1=periodic, 0=open (e.g. [1,1,0] slab, [1,1,1] solid) */
+    double net_charge,
+    int32_t spin_mult,
+    librsbint_handle_t *out_handle
+);
+
+int32_t librsbint_basis_set_lattice(
+    librsbint_handle_t basis_handle,
+    librsbint_handle_t sys_handle,
+    double r_cut_override             /* <= 0.0 => automatic screening cutoff */
+);
+
+int32_t librsbint_create_state_bloch(
+    librsbint_handle_t basis_handle,
+    int32_t nao,
+    int32_t nk,
+    const double *kpts_cart,          /* (nk, 3) C-order bohr^-1 */
+    const double *k_weights,          /* length nk, sum = 1 */
+    const double *overlap_k_re,       /* (nk, nao, nao) C-order */
+    const double *overlap_k_im,       /* (nk, nao, nao) C-order */
+    const double *dm_k_a_re,          /* (nk, nao, nao) C-order */
+    const double *dm_k_a_im,          /* (nk, nao, nao) C-order */
+    const double *dm_k_b_re,          /* (nk, nao, nao) C-order */
+    const double *dm_k_b_im,          /* (nk, nao, nao) C-order */
+    double n_alpha,
+    double n_beta,
+    int32_t is_restricted,
+    int32_t nmo,                      /* 0 if MOs omitted */
+    const double *mo_k_a_re,          /* optional (nk, nmo, nao) C-order -> F (nao, nmo, nk) */
+    const double *mo_k_a_im,
+    const double *mo_occ_k_a,         /* optional (nk, nmo) C-order -> F (nmo, nk) */
+    const double *mo_k_b_re,
+    const double *mo_k_b_im,
+    const double *mo_occ_k_b,
+    double tol_norm,
+    librsbint_handle_t *out_handle
+);
+
+int32_t librsbint_create_periodic_grid(
+    librsbint_handle_t sys_handle,
+    int32_t nx,
+    int32_t ny,
+    int32_t nz,
+    const double *val_a,              /* (nz, ny, nx) C-order == (nx, ny, nz) F-order */
+    const double *val_b,              /* optional spin-beta or NULL */
+    librsbint_handle_t *out_grid_handle
+);
+
+int32_t librsbint_periodic_grid_set_tau(
+    librsbint_handle_t grid_handle,
+    const double *tau_a,              /* (nz, ny, nx) C-order */
+    const double *tau_b               /* optional or NULL */
+);
+
+int32_t librsbint_periodic_grid_set_bloch(
+    librsbint_handle_t grid_handle,
+    int32_t unx,
+    int32_t uny,
+    int32_t unz,
+    int32_t nk,
+    int32_t nband_a,
+    const double *kpts_cart,          /* (nk, 3) C-order */
+    const double *k_weights,          /* length nk */
+    const double *occ_a,              /* (nk, nband_a) C-order -> F (nband_a, nk) */
+    const double *u_a_re,             /* (nk, nband_a, unz, uny, unx) C-order -> F (unx,uny,unz,nband,nk) */
+    const double *u_a_im,
+    int32_t nband_b,                  /* 0 if restricted */
+    const double *occ_b,
+    const double *u_b_re,
+    const double *u_b_im
+);
+
+int32_t librsbint_create_state_from_grid(
+    librsbint_handle_t grid_handle,
+    double n_alpha,
+    double n_beta,
+    librsbint_handle_t *out_state_handle
+);
+
+int32_t librsbint_create_partition_grid(
+    librsbint_handle_t sys_handle,
+    librsbint_handle_t grid_handle,
+    int32_t ngrid_axis,
+    int32_t use_log_flow,             /* 1=ln(f) for positive density, 0=raw f */
+    librsbint_handle_t *out_part_handle
+);
+
+int32_t librsbint_yt_integrate_grid(
+    librsbint_handle_t sys_handle,
+    int32_t nx,
+    int32_t ny,
+    int32_t nz,
+    const double *ref_grid,           /* (nz, ny, nx) C-order == (nx, ny, nz) F-order */
+    int32_t n_extra,
+    const double *extra_grids,        /* optional (n_extra, nz, ny, nx) C-order or NULL */
+    double rho_vac,
+    double merge_tol,
+    int32_t max_basins,
+    int32_t *out_nbasins,
+    double *attr_coords,              /* (max_basins, 3) C-order */
+    double *attr_vals,                /* length max_basins */
+    double *volumes,                  /* length max_basins */
+    double *ref_integrals,            /* length max_basins */
+    double *extra_integrals,          /* (n_extra, max_basins) C-order -> F (max_basins, n_extra) */
+    double *stats_out                 /* length 5: [n_act, n_bnd, n_vac, vac_vol, vac_ref_int] */
+);
+
+int32_t librsbint_bloch_delocalization(
+    librsbint_handle_t quad_handle,
+    librsbint_handle_t basis_handle,  /* 0 for grid/PW Bloch state */
+    librsbint_handle_t state_handle,
+    double r_max,
+    int32_t max_basins,
+    int32_t max_t,
+    int32_t *out_nbasins,
+    int32_t *out_nt,
+    int64_t *basin_ids,               /* length max_basins */
+    double *loc_idx,                  /* length max_basins */
+    int32_t *t_int,                   /* (max_t, 3) C-order */
+    double *t_cart,                   /* (max_t, 3) C-order */
+    double *deloc_t                   /* (max_t, max_basins, max_basins) C-order -> F (nb, nb, nt) */
+);
+
+int32_t librsbint_pbc_ewald_coulomb(
+    librsbint_handle_t quad_handle,
+    librsbint_handle_t sys_handle,
+    librsbint_handle_t basis_handle,  /* 0 for grid/PW state */
+    librsbint_handle_t state_handle,
+    double eta_override,              /* <= 0.0 => automatic optimal eta */
+    int32_t max_basins,
+    int32_t *out_nbasins,
+    int64_t *basin_ids,
+    double *j_pbc,                    /* (max_basins, max_basins) C-order */
+    double *v_en_pbc,                 /* (max_basins, natom) C-order */
+    double *j_self_bare,              /* length max_basins */
+    double *v_en_self,                /* (max_basins, natom) C-order */
+    double *scalars_out               /* length 4: [e_hartree, e_ven, e_vnn, e_ewald_tot] */
+);
+
+int32_t librsbint_pbc_hf_exchange(
+    librsbint_handle_t quad_handle,
+    librsbint_handle_t basis_handle,  /* 0 for grid/PW state */
+    librsbint_handle_t state_handle,
+    int32_t exxdiv,                   /* 0=none, 1=ewald */
+    double eta_override,              /* <= 0.0 => automatic */
+    int32_t max_basins,
+    int32_t *out_nbasins,
+    int64_t *basin_ids,
+    double *x_pbc,                    /* (max_basins, max_basins) C-order */
+    double *out_e_exchange
+);
+
+int32_t librsbint_pbc_semilocal_xc(
+    librsbint_handle_t quad_handle,
+    librsbint_handle_t basis_handle,  /* 0 for grid/PW state */
+    librsbint_handle_t state_handle,
+    int32_t n_comp,
+    const int32_t *func_ids,
+    const double *comp_weights,
+    int32_t max_basins,
+    int32_t *out_nbasins,
+    int64_t *basin_ids,
+    double *exc_semi_basin,
+    double *out_exc_total
+);
+
 #ifdef __cplusplus
 }
 #endif

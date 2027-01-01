@@ -2,6 +2,7 @@ module librsbint_basis
   use librsbint_kinds,     only: dp, i32, i64
   use librsbint_constants, only: PI, FOUR_PI, DEFAULT_NUC_H_TARGET
   use librsbint_errors,    only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
+  use librsbint_lattice,   only: lattice_t, lattice_shell_translations
   implicit none
   private
 
@@ -31,13 +32,20 @@ module librsbint_basis
     integer(i32) :: max_l       = 0_i32
     integer(i32) :: norm_mode   = NORM_PYSCF_RADIAL
     real(dp)     :: alpha_min   = 1.0e30_dp
+    real(dp)     :: max_radius  = 0.0_dp
     real(dp), allocatable :: coords(:,:)   ! (3, natom) bohr
     type(shell_t), allocatable :: shells(:)
+    ! Periodic image translations (is_periodic = .false. for molecules -> zero overhead)
+    logical         :: is_periodic = .false.
+    type(lattice_t) :: lattice
+    integer(i32)    :: n_trans     = 0_i32
+    integer(i32), allocatable :: trans_int(:,:)   ! (3, n_trans)
+    real(dp),     allocatable :: trans_cart(:,:)  ! (3, n_trans)
   end type gaussian_basis_t
 
   public :: ncart_for_l, nsph_for_l, gto_radial_norm
   public :: get_cart_exponents, get_cart_to_sph_matrix, get_libcint_cart_angular_norm
-  public :: basis_build, basis_compute_screening_radius, basis_atom_nuclear_h_targets
+  public :: basis_build, basis_set_lattice, basis_compute_screening_radius, basis_atom_nuclear_h_targets
 
 contains
 
@@ -351,11 +359,42 @@ contains
 
       basis%shells(s)%max_radius = basis_compute_screening_radius( &
         l, basis%shells(s)%exps, basis%shells(s)%rad_coeffs, 1.0e-15_dp)
+      if (basis%shells(s)%max_radius > basis%max_radius) then
+        basis%max_radius = basis%shells(s)%max_radius
+      end if
     end do
 
     basis%nao = nao_cur
     call err%clear()
   end subroutine basis_build
+
+  ! Attach a periodic lattice to gaussian_basis_t and enumerate all required image translations T.
+  subroutine basis_set_lattice(basis, lat, err, r_cut_override)
+    type(gaussian_basis_t), intent(inout) :: basis
+    type(lattice_t),        intent(in)    :: lat
+    type(error_t),          intent(inout) :: err
+    real(dp),               intent(in), optional :: r_cut_override
+    real(dp) :: diag, r_cut
+
+    basis%lattice     = lat
+    basis%is_periodic = lat%is_periodic
+    if (allocated(basis%trans_int))  deallocate(basis%trans_int)
+    if (allocated(basis%trans_cart)) deallocate(basis%trans_cart)
+    basis%n_trans = 0_i32
+
+    if (.not. lat%is_periodic) then
+      call err%clear(); return
+    end if
+
+    diag = sqrt(sum((lat%a(:,1) + lat%a(:,2) + lat%a(:,3))**2))
+    diag = max(diag, sqrt(sum((lat%a(:,1) - lat%a(:,2) + lat%a(:,3))**2)))
+    diag = max(diag, sqrt(sum((lat%a(:,1) + lat%a(:,2) - lat%a(:,3))**2)))
+    diag = max(diag, sqrt(sum((-lat%a(:,1) + lat%a(:,2) + lat%a(:,3))**2)))
+    r_cut = basis%max_radius + diag
+    if (present(r_cut_override)) r_cut = max(0.0_dp, r_cut_override)
+
+    call lattice_shell_translations(lat, r_cut, basis%n_trans, basis%trans_int, basis%trans_cart, err)
+  end subroutine basis_set_lattice
 
   ! Compute basis-exponent-aware target octree cell side h_target(K) per nucleus.
   ! Uses 2.2 / sqrt(alpha_max(K)) clamped to [0.04, 1.0] bohr so light/ECP atoms avoid

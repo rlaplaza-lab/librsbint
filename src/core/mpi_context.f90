@@ -17,6 +17,7 @@ module librsbint_mpi_context
 
   public :: mpi_ctx_init, mpi_ctx_finalize
   public :: mpi_allreduce_sum_scalar_dp, mpi_allreduce_sum_1d_dp, mpi_allreduce_sum_2d_dp
+  public :: mpi_allreduce_sum_1d_z, mpi_allreduce_sum_2d_z, mpi_allreduce_sum_1d_i64
   public :: mpi_allreduce_max_i32
   public :: mpi_bcast_1d_dp, mpi_bcast_2d_dp, mpi_bcast_1d_i64
 
@@ -326,5 +327,118 @@ contains
 #endif
     call err%clear()
   end subroutine mpi_bcast_1d_i64
+
+  subroutine mpi_allreduce_sum_1d_z(ctx, buf, err)
+    type(mpi_context_t), intent(in)    :: ctx
+    complex(dp),         intent(inout) :: buf(:)
+    type(error_t),       intent(inout) :: err
+#ifdef HAVE_MPI
+    integer :: ierr, nchunk, istat
+    integer(i64) :: n, offset, chunk_end
+    integer(i64), parameter :: MAX_CHUNK = 8388608_i64
+    complex(dp), allocatable :: recv_chunk(:)
+
+    n = size(buf, kind=i64)
+    if (ctx%enabled .and. ctx%nprocs > 1_i32 .and. n > 0_i64) then
+      allocate(recv_chunk(min(n, MAX_CHUNK)), stat=istat)
+      if (istat /= 0) then
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate MPI allreduce complex buffer")
+        return
+      end if
+      offset = 1_i64
+      do while (offset <= n)
+        chunk_end = min(n, offset + MAX_CHUNK - 1_i64)
+        nchunk = int(chunk_end - offset + 1_i64)
+        call MPI_Allreduce(buf(offset:chunk_end), recv_chunk(1:nchunk), nchunk, &
+                           MPI_DOUBLE_COMPLEX, MPI_SUM, int(ctx%comm), ierr)
+        if (ierr /= MPI_SUCCESS) then
+          deallocate(recv_chunk)
+          call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Allreduce(1d z) failed")
+          return
+        end if
+        buf(offset:chunk_end) = recv_chunk(1:nchunk)
+        offset = chunk_end + 1_i64
+      end do
+      deallocate(recv_chunk)
+    end if
+#endif
+    call err%clear()
+  end subroutine mpi_allreduce_sum_1d_z
+
+  subroutine mpi_allreduce_sum_2d_z(ctx, mat, err)
+    type(mpi_context_t), intent(in)    :: ctx
+    complex(dp),         intent(inout) :: mat(:,:)
+    type(error_t),       intent(inout) :: err
+#ifdef HAVE_MPI
+    integer :: ierr, istat
+    integer(i64) :: n, nrows, ncols, j, cols_per_chunk, j1
+    integer(i64), parameter :: MAX_CHUNK = 8388608_i64
+    complex(dp), allocatable :: recv(:,:)
+
+    n = size(mat, kind=i64)
+    if (ctx%enabled .and. ctx%nprocs > 1_i32 .and. n > 0_i64) then
+      nrows = size(mat, 1, kind=i64)
+      ncols = size(mat, 2, kind=i64)
+      cols_per_chunk = max(1_i64, MAX_CHUNK / max(1_i64, nrows))
+      j = 1_i64
+      do while (j <= ncols)
+        j1 = min(ncols, j + cols_per_chunk - 1_i64)
+        allocate(recv(nrows, j1 - j + 1_i64), stat=istat)
+        if (istat /= 0) then
+          call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate MPI allreduce 2D complex buffer")
+          return
+        end if
+        call MPI_Allreduce(mat(:, j:j1), recv, int(nrows * (j1 - j + 1_i64)), &
+                           MPI_DOUBLE_COMPLEX, MPI_SUM, int(ctx%comm), ierr)
+        if (ierr /= MPI_SUCCESS) then
+          deallocate(recv)
+          call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Allreduce(2d z) failed")
+          return
+        end if
+        mat(:, j:j1) = recv
+        deallocate(recv)
+        j = j1 + 1_i64
+      end do
+    end if
+#endif
+    call err%clear()
+  end subroutine mpi_allreduce_sum_2d_z
+
+  subroutine mpi_allreduce_sum_1d_i64(ctx, buf, err)
+    type(mpi_context_t), intent(in)    :: ctx
+    integer(i64),        intent(inout) :: buf(:)
+    type(error_t),       intent(inout) :: err
+#ifdef HAVE_MPI
+    integer :: ierr, nchunk, istat
+    integer(i64) :: n, offset, chunk_end
+    integer(i64), parameter :: MAX_CHUNK = 16777216_i64
+    integer(i64), allocatable :: recv_chunk(:)
+
+    n = size(buf, kind=i64)
+    if (ctx%enabled .and. ctx%nprocs > 1_i32 .and. n > 0_i64) then
+      allocate(recv_chunk(min(n, MAX_CHUNK)), stat=istat)
+      if (istat /= 0) then
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate MPI allreduce i64 buffer")
+        return
+      end if
+      offset = 1_i64
+      do while (offset <= n)
+        chunk_end = min(n, offset + MAX_CHUNK - 1_i64)
+        nchunk = int(chunk_end - offset + 1_i64)
+        call MPI_Allreduce(buf(offset:chunk_end), recv_chunk(1:nchunk), nchunk, &
+                           MPI_INTEGER8, MPI_SUM, int(ctx%comm), ierr)
+        if (ierr /= MPI_SUCCESS) then
+          deallocate(recv_chunk)
+          call err%set(LIBRSBINT_ERR_INTERNAL, "MPI_Allreduce(1d i64) failed")
+          return
+        end if
+        buf(offset:chunk_end) = recv_chunk(1:nchunk)
+        offset = chunk_end + 1_i64
+      end do
+      deallocate(recv_chunk)
+    end if
+#endif
+    call err%clear()
+  end subroutine mpi_allreduce_sum_1d_i64
 
 end module librsbint_mpi_context
