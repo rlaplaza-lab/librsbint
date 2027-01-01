@@ -75,16 +75,16 @@ contains
     type(error_t), intent(inout) :: err
     type(mpi_context_t), intent(in), optional :: mpi_ctx
 
-    integer(i32) :: r, r_ov, nq32, lwork, info, istat, mu
-    integer(i32) :: nt, n_blk, ib, nb_k, k_loc, n_cand, cand_off, j_loc, q_idx
+    integer(i32) :: r, r_ov, nq32, lwork, info, istat, mu, nu
+    integer(i32) :: nt, n_blk, ib, b_lo, b_hi, nb_k, k_loc, n_cand, cand_off
     integer(i64) :: q
     integer,  allocatable :: jpvt(:), blk_jpvt(:), cand_idx(:)
-    integer(i32), allocatable :: blk_cnt(:), blk_keep(:), blk_off(:)
+    integer(i32), allocatable :: blk_lo(:), blk_hi(:), blk_keep(:), blk_off(:)
     real(dp), allocatable :: g1(:,:), g2(:,:), m1(:,:), m2(:,:), sketch_t(:,:), tau(:), work(:)
     real(dp), allocatable :: blk_buf(:,:), blk_tau(:), blk_work(:), cand_sketch(:,:)
-    real(dp), allocatable :: mo_sub(:,:), p_sub(:,:), p_gs(:,:), gram(:,:), rhs(:,:)
+    real(dp), allocatable :: mo_sub(:,:), p_sub(:,:), p_gs(:,:), gram(:,:), rhs(:,:), inv_d(:)
     real(dp), allocatable :: s_svd(:), u_svd(:,:), vt_svd(:,:), tmp(:,:)
-    real(dp) :: sw, reg, s_cut, work_q(1)
+    real(dp) :: sw, s_cut, work_q(1)
     logical :: blk_err
 
     rank_out = 0_i32
@@ -128,44 +128,50 @@ contains
     !$omp end parallel do
     deallocate(m1, m2)
 
-    ! 2. Two-stage OpenMP strided-block randomized QRCP (for large nq) or single DGEQP3 (for small nq).
-    !    Strided interleaving distributes nuclear beta-spheres (packed at the end of quad) evenly
-    !    across all Stage-1 blocks so heavy-atom core orbitals are never truncated by a single block cap.
+    ! 2. Two-stage OpenMP blocked randomized QRCP (for large nq) or single DGEQP3 (for small nq).
+    !    Contiguous blocks keep valence regions separated from high-norm core points; the final block
+    !    (which contains packed nuclear beta-spheres) retains up to r_ov candidates so heavy-atom
+    !    core shells are never truncated before Stage 2.
     nt = max(1_i32, omp_max_threads_safe())
     if (nq32 > max(8192_i32, 4_i32 * r_ov) .and. nt > 1_i32) then
       n_blk = min(max(4_i32, 2_i32 * nt), max(2_i32, nq32 / max(1_i32, 2_i32 * r_ov)))
-      allocate(blk_cnt(n_blk), blk_keep(n_blk), blk_off(n_blk + 1_i32))
+      allocate(blk_lo(n_blk), blk_hi(n_blk), blk_keep(n_blk), blk_off(n_blk + 1_i32))
       blk_off(1) = 1_i32
       do ib = 1_i32, n_blk
-        nb_k = (nq32 - ib) / n_blk + 1_i32
-        k_loc = min(nb_k, min(r_ov, max(r_ov / n_blk + 24_i32, (4_i32 * r_ov + n_blk - 1_i32) / n_blk)))
-        blk_cnt(ib)  = nb_k
+        b_lo = 1_i32 + int((int(ib - 1_i32, i64) * int(nq32, i64)) / int(n_blk, i64), i32)
+        b_hi = int((int(ib, i64) * int(nq32, i64)) / int(n_blk, i64), i32)
+        nb_k = b_hi - b_lo + 1_i32
+        if (ib == n_blk) then
+          k_loc = min(nb_k, r_ov)
+        else
+          k_loc = min(nb_k, min(r_ov, max(r_ov / n_blk + 24_i32, (4_i32 * r_ov + n_blk - 1_i32) / n_blk)))
+        end if
+        blk_lo(ib)   = b_lo
+        blk_hi(ib)   = b_hi
         blk_keep(ib) = k_loc
         blk_off(ib + 1_i32) = blk_off(ib) + k_loc
       end do
       n_cand = blk_off(n_blk + 1_i32) - 1_i32
       allocate(cand_idx(n_cand), cand_sketch(r_ov, n_cand), stat=istat)
       if (istat /= 0) then
-        deallocate(sketch_t, blk_cnt, blk_keep, blk_off)
+        deallocate(sketch_t, blk_lo, blk_hi, blk_keep, blk_off)
         call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate blocked ISDF candidate buffers")
         return
       end if
 
-      ! Stage 1: Independent cache-resident local DGEQP3 per strided block in OpenMP parallel
+      ! Stage 1: Independent cache-resident local DGEQP3 per spatial block in OpenMP parallel
       blk_err = .false.
       !$omp parallel default(none) &
-      !$omp shared(n_blk, r_ov, sketch_t, blk_cnt, blk_keep, blk_off, cand_idx, cand_sketch, blk_err) &
-      !$omp private(ib, nb_k, k_loc, cand_off, j_loc, q_idx, blk_buf, blk_jpvt, blk_tau, blk_work, &
+      !$omp shared(n_blk, r_ov, sketch_t, blk_lo, blk_hi, blk_keep, blk_off, cand_idx, cand_sketch, blk_err) &
+      !$omp private(ib, b_lo, b_hi, nb_k, k_loc, cand_off, blk_buf, blk_jpvt, blk_tau, blk_work, &
       !$omp         lwork, info, work_q, mu)
       !$omp do schedule(dynamic, 1)
       do ib = 1_i32, n_blk
-        nb_k  = blk_cnt(ib)
+        b_lo  = blk_lo(ib); b_hi = blk_hi(ib); nb_k = b_hi - b_lo + 1_i32
         k_loc = blk_keep(ib); cand_off = blk_off(ib)
         if (nb_k <= 0_i32 .or. k_loc <= 0_i32) cycle
         allocate(blk_buf(r_ov, nb_k), blk_jpvt(nb_k), blk_tau(min(r_ov, nb_k)))
-        do j_loc = 1_i32, nb_k
-          blk_buf(:, j_loc) = sketch_t(:, ib + (j_loc - 1_i32) * n_blk)
-        end do
+        blk_buf  = sketch_t(:, b_lo:b_hi)
         blk_jpvt = 0
         lwork = -1_i32; info = 0
         call dgeqp3(int(r_ov), int(nb_k), blk_buf, int(r_ov), blk_jpvt, blk_tau, work_q, int(lwork), info)
@@ -177,16 +183,15 @@ contains
           blk_err = .true.
         else
           do mu = 1_i32, k_loc
-            q_idx = ib + (blk_jpvt(mu) - 1_i32) * n_blk
-            cand_idx(cand_off + mu - 1_i32)       = q_idx
-            cand_sketch(:, cand_off + mu - 1_i32) = sketch_t(:, q_idx)
+            cand_idx(cand_off + mu - 1_i32)       = b_lo + blk_jpvt(mu) - 1_i32
+            cand_sketch(:, cand_off + mu - 1_i32) = sketch_t(:, b_lo + blk_jpvt(mu) - 1_i32)
           end do
         end if
         deallocate(blk_buf, blk_jpvt, blk_tau, blk_work)
       end do
       !$omp end do
       !$omp end parallel
-      deallocate(sketch_t, blk_cnt, blk_keep, blk_off)
+      deallocate(sketch_t, blk_lo, blk_hi, blk_keep, blk_off)
       if (blk_err) then
         deallocate(cand_idx, cand_sketch)
         call err%set(LIBRSBINT_ERR_INTERNAL, "Stage-1 blocked DGEQP3 failed in ISDF point selection")
@@ -277,7 +282,7 @@ contains
     end if
 
     allocate(mo_sub(r, n_mo), p_sub(r, r), p_gs(nq32, r), &
-             gram(r, r), rhs(r, nq32), zeta(nq32, r), stat=istat)
+             gram(r, r), rhs(r, nq32), inv_d(r), zeta(nq32, r), stat=istat)
     if (istat /= 0) then
       deallocate(interp_idx)
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate ISDF normal equation workspace")
@@ -287,24 +292,29 @@ contains
       mo_sub(mu, :) = mo_vals(interp_idx(mu), :)
     end do
 
-    ! 3. Exact Hadamard-product normal equations:
-    !    P_sub = mo_sub * mo_sub^T  (r x r),  P_gs = mo_vals * mo_sub^T  (nq x r)
-    !    (P_sub o P_sub) * zeta^T = (P_gs o P_gs)^T
+    ! 3. Exact Hadamard-product normal equations with symmetric Jacobi diagonal equilibration:
+    !    P_sub = mo_sub * mo_sub^T (r x r), P_gs = mo_vals * mo_sub^T (nq x r), D = diag(P_sub).
+    !    Solving (D^{-1} (P_sub o P_sub) D^{-1}) (D zeta^T) = D^{-1} (P_gs o P_gs)^T sets every
+    !    diagonal entry to 1.0 so heavy-atom 1s cores (~1e10) never over-regularize valence (~1e-2).
     call dgemm('N', 'T', int(r), int(r), int(n_mo), 1.0_dp, &
                mo_sub, int(r), mo_sub, int(r), 0.0_dp, p_sub, int(r))
     call dgemm('N', 'T', int(nq32), int(r), int(n_mo), 1.0_dp, &
                mo_vals, int(nq32), mo_sub, int(r), 0.0_dp, p_gs, int(nq32))
 
-    gram = p_sub * p_sub
-    reg  = 1.0e-12_dp * max(1.0_dp, maxval(abs(gram)))
     do mu = 1_i32, r
-      gram(mu, mu) = gram(mu, mu) + reg
+      inv_d(mu) = 1.0_dp / max(1.0e-15_dp, abs(p_sub(mu, mu)))
+    end do
+    do nu = 1_i32, r
+      do mu = 1_i32, r
+        gram(mu, nu) = (p_sub(mu, nu) * p_sub(mu, nu)) * (inv_d(mu) * inv_d(nu))
+      end do
+      gram(nu, nu) = gram(nu, nu) + 1.0e-12_dp
     end do
 
-    !$omp parallel do default(none) shared(nq32, r, p_gs, rhs) private(q, mu) schedule(static)
+    !$omp parallel do default(none) shared(nq32, r, p_gs, rhs, inv_d) private(q, mu) schedule(static)
     do q = 1_i64, int(nq32, i64)
       do mu = 1_i32, r
-        rhs(mu, q) = p_gs(q, mu) * p_gs(q, mu)
+        rhs(mu, q) = (p_gs(q, mu) * p_gs(q, mu)) * inv_d(mu)
       end do
     end do
     !$omp end parallel do
@@ -314,9 +324,13 @@ contains
       call dpotrs('U', int(r), int(nq32), gram, int(r), rhs, int(r), info)
     end if
 
-    ! SVD pseudoinverse fallback if Gram matrix is numerically rank-deficient
+    ! SVD pseudoinverse fallback on the unit-equilibrated Gram matrix if numerically rank-deficient
     if (info /= 0) then
-      gram = p_sub * p_sub
+      do nu = 1_i32, r
+        do mu = 1_i32, r
+          gram(mu, nu) = (p_sub(mu, nu) * p_sub(mu, nu)) * (inv_d(mu) * inv_d(nu))
+        end do
+      end do
       allocate(s_svd(r), u_svd(r, r), vt_svd(r, r), tmp(r, nq32))
       lwork = -1_i32
       call dgesvd('A', 'A', int(r), int(r), gram, int(r), s_svd, u_svd, int(r), vt_svd, int(r), work_q, int(lwork), info)
@@ -325,7 +339,7 @@ contains
       call dgesvd('A', 'A', int(r), int(r), gram, int(r), s_svd, u_svd, int(r), vt_svd, int(r), work, int(lwork), info)
       deallocate(work)
       if (info /= 0) then
-        deallocate(mo_sub, p_sub, p_gs, gram, rhs, s_svd, u_svd, vt_svd, tmp)
+        deallocate(mo_sub, p_sub, p_gs, gram, rhs, inv_d, s_svd, u_svd, vt_svd, tmp)
         call err%set(LIBRSBINT_ERR_INTERNAL, "ISDF SVD fallback failed")
         return
       end if
@@ -344,15 +358,15 @@ contains
       deallocate(s_svd, u_svd, vt_svd, tmp)
     end if
 
-    !$omp parallel do default(none) shared(nq32, r, rhs, zeta) private(q, mu) schedule(static)
+    !$omp parallel do default(none) shared(nq32, r, rhs, zeta, inv_d) private(q, mu) schedule(static)
     do mu = 1_i32, r
       do q = 1_i64, int(nq32, i64)
-        zeta(q, mu) = rhs(mu, q)
+        zeta(q, mu) = rhs(mu, q) * inv_d(mu)
       end do
     end do
     !$omp end parallel do
 
-    deallocate(mo_sub, p_sub, p_gs, gram, rhs)
+    deallocate(mo_sub, p_sub, p_gs, gram, rhs, inv_d)
     call err%clear()
   end subroutine isdf_build_from_mos
 
