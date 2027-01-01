@@ -4,6 +4,7 @@ module librsbint_one_electron
   use librsbint_errors,      only: error_t, LIBRSBINT_ERR_INTERNAL
   use librsbint_labels,      only: CLASS_OK, BASIN_AMBIGUOUS
   use librsbint_utils,       only: find_basin_slot, sort_i64_asc
+  use librsbint_lattice,     only: lattice_mic_vec
   use librsbint_basis,       only: gaussian_basis_t
   use librsbint_orbitals,    only: electronic_state_t
   use librsbint_density,     only: eval_density_batch, kinetic_lap_from_tau
@@ -262,7 +263,11 @@ contains
     if (quad%ncells <= 0_i32 .or. nb == 0_i32) then
       if (cache_rho .and. quad%nq > 0_i64) rho_tot_out(1:quad%nq) = 0.0_dp
       deallocate(lookup_ids, lookup_map)
-      call audit_domain_tail(basis, state, quad%root_min, quad%root_side, res%tail_electrons)
+      if (quad%lattice%is_periodic) then
+        res%tail_electrons = 0.0_dp
+      else
+        call audit_domain_tail(basis, state, quad%root_min, quad%root_side, res%tail_electrons)
+      end if
       call err%clear(); return
     end if
 
@@ -403,7 +408,7 @@ contains
       r_cut = DUFFY_HALO_FRAC * quad%cells(ic)%side
       do k = 1_i32, natom
         if (nuc_charges(k) <= 0.0_dp) cycle
-        near_nuc = (.not. nuc_has_beta(k)) .and. &
+        near_nuc = (.not. quad%lattice%is_periodic) .and. (.not. nuc_has_beta(k)) .and. &
                    (quad%cells(ic)%cell_kind == CELL_KIND_CUBE) .and. &
                    all(nuc_coords(:, k) >= quad%cells(ic)%xmin - r_cut) .and. &
                    all(nuc_coords(:, k) <= quad%cells(ic)%xmax + r_cut)
@@ -453,7 +458,15 @@ contains
             slot = slot_c(q_loc)
             if (slot <= 0_i32) cycle
             idx_g = q0 + int(q_loc - 1_i32, i64)
-            dist = sqrt(sum((quad%x(:, idx_g) - nuc_coords(:, k))**2))
+            if (quad%lattice%is_periodic) then
+              block
+                real(dp) :: dr_m(3)
+                call lattice_mic_vec(quad%lattice, nuc_coords(:, k), quad%x(:, idx_g), dr_m)
+                dist = sqrt(dot_product(dr_m, dr_m))
+              end block
+            else
+              dist = sqrt(sum((quad%x(:, idx_g) - nuc_coords(:, k))**2))
+            end if
             if (dist > DIST_ZERO_TOL) then
               ven_tl(slot, k, tid) = ven_tl(slot, k, tid) - &
                 nuc_charges(k) * quad%w(idx_g) * (ra(q_loc) + rb(q_loc)) / dist
@@ -518,7 +531,11 @@ contains
     res%total_kinetic_lap = sum(res%kinetic_lap)
     res%total_v_en        = sum(res%v_en)
 
-    call audit_domain_tail(basis, state, quad%root_min, quad%root_side, res%tail_electrons)
+    if (quad%lattice%is_periodic) then
+      res%tail_electrons = 0.0_dp
+    else
+      call audit_domain_tail(basis, state, quad%root_min, quad%root_side, res%tail_electrons)
+    end if
     call err%clear()
   end subroutine integrate_one_electron
 

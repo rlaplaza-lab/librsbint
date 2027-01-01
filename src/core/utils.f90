@@ -93,9 +93,27 @@ module librsbint_utils
       real(dp), intent(in) :: a(lda, *)
       real(dp), intent(inout) :: b(ldb, *)
     end subroutine dpotrs
+
+    subroutine zgemm(transa, transb, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc)
+      import :: dp
+      character(len=1), intent(in) :: transa, transb
+      integer, intent(in) :: m, n, k, lda, ldb, ldc
+      complex(dp), intent(in) :: alpha, beta
+      complex(dp), intent(in) :: a(lda, *), b(ldb, *)
+      complex(dp), intent(inout) :: c(ldc, *)
+    end subroutine zgemm
+
+    subroutine zherk(uplo, trans, n, k, alpha, a, lda, beta, c, ldc)
+      import :: dp
+      character(len=1), intent(in) :: uplo, trans
+      integer, intent(in) :: n, k, lda, ldc
+      real(dp), intent(in) :: alpha, beta
+      complex(dp), intent(in) :: a(lda, *)
+      complex(dp), intent(inout) :: c(ldc, *)
+    end subroutine zherk
   end interface
 
-  public :: dgemm, dsyrk, dsyev, dgemv, dgeqp3, dorgqr, dgesvd, dgels, dpotrf, dpotrs
+  public :: dgemm, dsyrk, dsyev, dgemv, dgeqp3, dorgqr, dgesvd, dgels, dpotrf, dpotrs, zgemm, zherk
   public :: find_basin_slot, build_point_slot_map
   public :: sort_indices_by_dp, sort_i64_asc
 

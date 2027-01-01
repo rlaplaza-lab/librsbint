@@ -7,6 +7,9 @@ module librsbint_adaptive
   use librsbint_errors,         only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
   use librsbint_labels,         only: CLASS_OK, BASIN_AMBIGUOUS
   use librsbint_utils,          only: sort_indices_by_dp
+  use librsbint_lattice,        only: lattice_t, lattice_cart_to_tile, lattice_tile_to_cart, &
+                                      lattice_mic_vec, lattice_wrap_cart
+  use librsbint_orbitals,       only: REPR_GRID
   use librsbint_cell,           only: octree_cell_t, octree_lookup_t, &
                                       CELL_STATE_INTERIOR, CELL_STATE_EXTERIOR, CELL_STATE_BOUNDARY, &
                                       CELL_KIND_CUBE, CELL_KIND_BETA_SPHERE, CELL_KIND_TAIL_FRUSTUM, &
@@ -15,7 +18,7 @@ module librsbint_adaptive
                                       PART_KIND_ELF, PART_KIND_GRADIENT_FIELD
   use librsbint_octree,         only: octree_t, octree_init_uniform, octree_classify_all, &
                                       octree_refine_mask, octree_build_lookup
-  use librsbint_field_api,      only: field_t
+  use librsbint_field_api,      only: field_t, FIELD_PERIODIC_GRID, field_eval_batch
   use librsbint_gauss_rules,    only: box_minimal_cube_npts
   use librsbint_cutcell_algoim, only: algoim_implicit_cell_rule, algoim_gradient_flow_cutcell_rule
   use librsbint_beta_sphere,    only: build_beta_sphere_rule, BETA_N_RAD, &
@@ -42,6 +45,7 @@ module librsbint_adaptive
   end type cell_cloud_t
 
   type, public :: quadrature_t
+    type(lattice_t) :: lattice
     integer(i64) :: nq                    = 0_i64
     integer(i32) :: ncells                = 0_i32
     integer(i32) :: rule_order            = DEFAULT_QUAD_RULE_ORDER
@@ -170,6 +174,47 @@ contains
     end if
   end function box_sphere_relation
 
+  ! Unified box-vs-sphere relation handling both Cartesian (0D) and tiled fractional (PBC) boxes.
+  pure integer(i32) function cell_beta_relation(is_per, lat, cmin, cmax, ctr, rad) result(rel)
+    logical,         intent(in) :: is_per
+    type(lattice_t), intent(in) :: lat
+    real(dp),        intent(in) :: cmin(3), cmax(3), ctr(3), rad
+    real(dp) :: cmid(3), c_cart(3), corner(3), dr_m(3), dr_c(3), r_box, d_ctr, d2_max, d2_min
+    integer(i32) :: ix, iy, iz
+
+    if (.not. is_per) then
+      rel = box_sphere_relation(cmin, cmax, ctr, rad)
+      return
+    end if
+    cmid   = 0.5_dp * (cmin + cmax)
+    c_cart = lattice_tile_to_cart(lat, cmid)
+    call lattice_mic_vec(lat, ctr, c_cart, dr_m)
+    d_ctr  = sqrt(dot_product(dr_m, dr_m))
+    r_box  = 0.0_dp
+    d2_max = 0.0_dp
+    d2_min = huge(1.0_dp)
+    do iz = 0_i32, 1_i32
+      do iy = 0_i32, 1_i32
+        do ix = 0_i32, 1_i32
+          corner = lattice_tile_to_cart(lat, [merge(cmin(1), cmax(1), ix == 0_i32), &
+                                              merge(cmin(2), cmax(2), iy == 0_i32), &
+                                              merge(cmin(3), cmax(3), iz == 0_i32)])
+          dr_c   = corner - c_cart
+          r_box  = max(r_box, sqrt(dot_product(dr_c, dr_c)))
+          d2_max = max(d2_max, dot_product(dr_m + dr_c, dr_m + dr_c))
+          d2_min = min(d2_min, dot_product(dr_m + dr_c, dr_m + dr_c))
+        end do
+      end do
+    end do
+    if (d2_max <= rad * rad) then
+      rel = -1_i32
+    else if (d_ctr - r_box >= rad) then
+      rel = 1_i32
+    else
+      rel = 0_i32
+    end if
+  end function cell_beta_relation
+
   ! Refinement ratio for any nucleus inside cell c that is NOT covered by a PoU beta-sphere.
   pure real(dp) function uncovered_nuc_ratio(c, natom_in, rord_scale, &
                                              nuc_coords, nuc_covered, nuc_h_targets) result(ratio)
@@ -232,6 +277,9 @@ contains
     real(dp),     allocatable :: cell_int(:), cell_es(:), cell_eg(:), cell_etot(:)
     real(dp),     allocatable :: inv_int(:), inv_es(:), inv_eg(:)
     real(dp),     allocatable :: beta_centers(:,:), beta_radii(:), tmp_pts(:,:), tmp_wts(:), tail_confs(:)
+    real(dp),     allocatable :: tree_nuc_coords(:,:), tree_nuc_h(:)
+    real(dp) :: eff_bmin(3), eff_bmax(3), dr_m(3)
+    logical  :: is_per
     integer(i64), allocatable :: beta_bids(:), tmp_bids(:), tail_bids(:)
     integer(i32), allocatable :: beta_tiers(:), order_idx(:), active_tree_idx(:), tail_sts(:), inv_cells(:)
     real(dp) :: z_nuc_k
@@ -250,6 +298,25 @@ contains
     cmode   = CUTCELL_MODE_IMPLICIT;   if (present(cutcell_mode))     cmode   = cutcell_mode
     do_beta = .false.;                 if (present(use_beta_spheres)) do_beta = use_beta_spheres
     do_tail = .false.;                 if (present(use_tail_frusta))  do_tail = use_tail_frusta
+
+    is_per = part%lattice%is_periodic
+    if (is_per) then
+      do_tail  = .false.
+      eff_bmin = 0.0_dp
+      eff_bmax = real(part%lattice%tile, dp)
+      lvl0     = max(lvl0, part%lattice%tile_min_level)
+      dmax     = max(dmax, lvl0 + 2_i32)
+      ! Smooth volumetric grids and pseudopotential FFT grids have no nuclear 1/r cusp -> skip beta-spheres
+      if (present(fld)) then
+        if (fld%kind == FIELD_PERIODIC_GRID) do_beta = .false.
+        if (associated(fld%state)) then
+          if (fld%state%repr_kind == REPR_GRID) do_beta = .false.
+        end if
+      end if
+    else
+      eff_bmin = bbox_min
+      eff_bmax = bbox_max
+    end if
 
     if (rord < 2_i32 .or. rord > 12_i32) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "rule_order must be in [2, 12]")
@@ -278,7 +345,11 @@ contains
     ! Collect certified nuclear PoU beta-spheres centered at exact nuclei (1/|r - R_K| == 1/r cancels analytically!)
     ! Works universally on both QTAIM (via certified trapping balls) and ELF/general fields (via shell classification).
     ! Require the octree finest possible cell h_min = L_root / 2^dmax to resolve the PoU transition (1 - chi(r/R_beta)).
-    h_min_grid     = maxval(bbox_max - bbox_min) / real(ishft(1_i64, dmax), dp)
+    if (is_per) then
+      h_min_grid = (real(maxval(part%lattice%tile), dp) * part%lattice%tile_h_scale) / real(ishft(1_i64, dmax), dp)
+    else
+      h_min_grid = maxval(bbox_max - bbox_min) / real(ishft(1_i64, dmax), dp)
+    end if
     r_beta_min_res = h_min_grid / (0.48_dp * (1.0_dp - BETA_POU_S0) * (real(rord, dp) / 4.0_dp))
     n_beta = 0_i32
     natom_in = 0_i32
@@ -296,7 +367,12 @@ contains
           beta_r = part%basins(k)%beta_radius
           nuc_k  = part%basins(k)%nucleus_idx
           if (present(nuc_coords) .and. nuc_k >= 1_i32 .and. nuc_k <= natom_in) then
-            shift_nuc = sqrt(sum((part%basins(k)%attractor_pos - nuc_coords(:, nuc_k))**2))
+            if (is_per) then
+              call lattice_mic_vec(part%lattice, nuc_coords(:, nuc_k), part%basins(k)%attractor_pos, dr_m)
+              shift_nuc = sqrt(dot_product(dr_m, dr_m))
+            else
+              shift_nuc = sqrt(sum((part%basins(k)%attractor_pos - nuc_coords(:, nuc_k))**2))
+            end if
             beta_c    = nuc_coords(:, nuc_k)
             beta_r    = part%basins(k)%beta_radius - shift_nuc
           end if
@@ -341,11 +417,21 @@ contains
           r_hi = 0.70_dp
           do j = 1_i32, natom_in
             if (j == k) cycle
-            d_nuc = sqrt(sum((nuc_coords(:, k) - nuc_coords(:, j))**2))
+            if (is_per) then
+              call lattice_mic_vec(part%lattice, nuc_coords(:, k), nuc_coords(:, j), dr_m)
+              d_nuc = sqrt(dot_product(dr_m, dr_m))
+            else
+              d_nuc = sqrt(sum((nuc_coords(:, k) - nuc_coords(:, j))**2))
+            end if
             if (0.75_dp * d_nuc < r_hi) r_hi = 0.75_dp * d_nuc
           end do
           do j = 1_i32, n_beta
-            d_nuc = sqrt(sum((nuc_coords(:, k) - beta_centers(:, j))**2)) - beta_radii(j)
+            if (is_per) then
+              call lattice_mic_vec(part%lattice, nuc_coords(:, k), beta_centers(:, j), dr_m)
+              d_nuc = sqrt(dot_product(dr_m, dr_m)) - beta_radii(j)
+            else
+              d_nuc = sqrt(sum((nuc_coords(:, k) - beta_centers(:, j))**2)) - beta_radii(j)
+            end if
             if (0.85_dp * d_nuc < r_hi) r_hi = 0.85_dp * d_nuc
           end do
           if (r_hi < 0.08_dp) cycle
@@ -392,14 +478,30 @@ contains
       end if
     end if
 
-    call octree_init_uniform(bbox_min, bbox_max, lvl0, tree, err, prune_outside=has_fld)
+    if (is_per .and. present(nuc_coords) .and. natom_in > 0_i32) then
+      allocate(tree_nuc_coords(3, natom_in), tree_nuc_h(natom_in))
+      do k = 1_i32, natom_in
+        tree_nuc_coords(:, k) = lattice_cart_to_tile(part%lattice, lattice_wrap_cart(part%lattice, nuc_coords(:, k)))
+        if (present(nuc_h_targets)) then
+          tree_nuc_h(k) = nuc_h_targets(k) / max(part%lattice%tile_h_scale, 1.0e-12_dp)
+        else
+          tree_nuc_h(k) = 0.35_dp / max(part%lattice%tile_h_scale, 1.0e-12_dp)
+        end if
+      end do
+    end if
+
+    call octree_init_uniform(eff_bmin, eff_bmax, lvl0, tree, err, &
+                             prune_outside=(has_fld .or. is_per), origin_at_bbox_min=is_per)
     if (.not. err%is_ok()) then
+      if (allocated(tree_nuc_coords)) deallocate(tree_nuc_coords, tree_nuc_h)
       if (allocated(nuc_covered)) deallocate(nuc_covered)
       if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
       return
     end if
 
-    if (present(nuc_coords) .and. present(nuc_h_targets)) then
+    if (is_per .and. allocated(tree_nuc_coords)) then
+      call octree_classify_all(tree, part, err, nuc_coords=tree_nuc_coords, nuc_h_targets=tree_nuc_h)
+    else if (present(nuc_coords) .and. present(nuc_h_targets)) then
       call octree_classify_all(tree, part, err, nuc_coords=nuc_coords, nuc_h_targets=nuc_h_targets)
     else if (present(nuc_coords)) then
       call octree_classify_all(tree, part, err, nuc_coords=nuc_coords)
@@ -407,12 +509,39 @@ contains
       call octree_classify_all(tree, part, err)
     end if
     if (.not. err%is_ok()) then
+      if (allocated(tree_nuc_coords)) deallocate(tree_nuc_coords, tree_nuc_h)
       if (allocated(nuc_covered)) deallocate(nuc_covered)
       if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
       return
     end if
 
-    drop_ext = (.not. part%exhaustive)
+    ! Slab vacuum culling: drop empty vacuum cells (max rho < 1e-11) on open-axis slabs before refinement!
+    if (is_per .and. part%lattice%pbc_dim < 3_i32 .and. has_fld) then
+      block
+        real(dp) :: cpts(3, 9), cvals(9), cmin_t(3), cmax_t(3)
+        integer(i32) :: ci
+        type(error_t) :: v_err
+        do ci = 1_i32, tree%ncells
+          if (tree%cells(ci)%has_nucleus .or. tree%cells(ci)%state == CELL_STATE_EXTERIOR) cycle
+          cmin_t = tree%cells(ci)%xmin; cmax_t = tree%cells(ci)%xmax
+          cpts(:, 1) = lattice_tile_to_cart(part%lattice, [cmin_t(1), cmin_t(2), cmin_t(3)])
+          cpts(:, 2) = lattice_tile_to_cart(part%lattice, [cmax_t(1), cmin_t(2), cmin_t(3)])
+          cpts(:, 3) = lattice_tile_to_cart(part%lattice, [cmin_t(1), cmax_t(2), cmin_t(3)])
+          cpts(:, 4) = lattice_tile_to_cart(part%lattice, [cmax_t(1), cmax_t(2), cmin_t(3)])
+          cpts(:, 5) = lattice_tile_to_cart(part%lattice, [cmin_t(1), cmin_t(2), cmax_t(3)])
+          cpts(:, 6) = lattice_tile_to_cart(part%lattice, [cmax_t(1), cmin_t(2), cmax_t(3)])
+          cpts(:, 7) = lattice_tile_to_cart(part%lattice, [cmin_t(1), cmax_t(2), cmax_t(3)])
+          cpts(:, 8) = lattice_tile_to_cart(part%lattice, [cmax_t(1), cmax_t(2), cmax_t(3)])
+          cpts(:, 9) = lattice_tile_to_cart(part%lattice, 0.5_dp * (cmin_t + cmax_t))
+          call field_eval_batch(fld, cpts, cvals, err=v_err)
+          if (v_err%is_ok() .and. maxval(abs(cvals)) < 1.0e-11_dp) then
+            tree%cells(ci)%state = CELL_STATE_EXTERIOR
+          end if
+        end do
+      end block
+    end if
+
+    drop_ext = (.not. part%exhaustive) .or. (is_per .and. part%lattice%pbc_dim < 3_i32)
     max_iter = max(24_i32, 12_i32 * (dmax - lvl0 + 1_i32))
 
     tot_es  = 0.0_dp
@@ -430,8 +559,8 @@ contains
           cell_in_beta = .false.
           do k = 1_i32, n_beta
             ! Octree weight (1 - chi_k) vanishes identically inside inner core ball r <= BETA_POU_S0 * R_k
-            if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                    beta_centers(:, k), BETA_POU_S0 * beta_radii(k)) == -1_i32) then
+            if (cell_beta_relation(is_per, part%lattice, tree%cells(i)%xmin, tree%cells(i)%xmax, &
+                                   beta_centers(:, k), BETA_POU_S0 * beta_radii(k)) == -1_i32) then
               cell_in_beta = .true.; exit
             end if
           end do
@@ -460,7 +589,10 @@ contains
           if (tree%cells(i)%level >= dmax) cycle
           if (.not. tree%cells(i)%has_nucleus .or. tree%cells(i)%nuc_h_target <= 0.0_dp) cycle
           if (n_beta > 0_i32 .and. present(nuc_coords) .and. allocated(nuc_covered)) then
-            if (present(nuc_h_targets)) then
+            if (is_per .and. allocated(tree_nuc_coords)) then
+              ratio_i = uncovered_nuc_ratio(tree%cells(i), natom_in, rord_scale, &
+                                            tree_nuc_coords, nuc_covered, tree_nuc_h)
+            else if (present(nuc_h_targets)) then
               ratio_i = uncovered_nuc_ratio(tree%cells(i), natom_in, rord_scale, &
                                             nuc_coords, nuc_covered, nuc_h_targets)
             else
@@ -521,9 +653,10 @@ contains
           if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
           if (tree%cells(i)%level >= dmax) cycle
           do k = 1_i32, n_beta
-            if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                    beta_centers(:, k), 0.75_dp * beta_radii(k)) <= 0_i32) then
-              ratio_i = tree%cells(i)%side / (rord_scale * beta_radii(k))
+            if (cell_beta_relation(is_per, part%lattice, tree%cells(i)%xmin, tree%cells(i)%xmax, &
+                                   beta_centers(:, k), 0.75_dp * beta_radii(k)) <= 0_i32) then
+              ratio_i = (tree%cells(i)%side * merge(part%lattice%tile_h_scale, 1.0_dp, is_per)) / &
+                        (rord_scale * beta_radii(k))
               if (ratio_i > 1.0_dp .and. ratio_i > max_ratio) max_ratio = ratio_i
             end if
           end do
@@ -536,9 +669,10 @@ contains
             if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
             if (tree%cells(i)%level >= dmax) cycle
             do k = 1_i32, n_beta
-              if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                      beta_centers(:, k), 0.75_dp * beta_radii(k)) <= 0_i32) then
-                ratio_i = tree%cells(i)%side / (rord_scale * beta_radii(k))
+              if (cell_beta_relation(is_per, part%lattice, tree%cells(i)%xmin, tree%cells(i)%xmax, &
+                                     beta_centers(:, k), 0.75_dp * beta_radii(k)) <= 0_i32) then
+                ratio_i = (tree%cells(i)%side * merge(part%lattice%tile_h_scale, 1.0_dp, is_per)) / &
+                          (rord_scale * beta_radii(k))
                 if (ratio_i >= NUC_TIER_REL_BAND * max_ratio .and. ratio_i > 1.0_dp) then
                   mask(i) = .true.
                   n_to_split = n_to_split + 1_i32
@@ -747,8 +881,8 @@ contains
       if (n_beta > 0_i32) then
         rel = 1_i32
         do k = 1_i32, n_beta
-          if (box_sphere_relation(tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                  beta_centers(:, k), BETA_POU_S0 * beta_radii(k)) == -1_i32) then
+          if (cell_beta_relation(is_per, part%lattice, tree%cells(i)%xmin, tree%cells(i)%xmax, &
+                                 beta_centers(:, k), BETA_POU_S0 * beta_radii(k)) == -1_i32) then
             rel = -1_i32; exit
           end if
         end do
@@ -869,6 +1003,7 @@ contains
       end if
     end do
 
+    quad%lattice      = part%lattice
     quad%ncells       = n_tot_cells
     quad%rule_order   = rord
     quad%rule_family  = rfam
@@ -922,10 +1057,15 @@ contains
           do q_loc = 1_i32, clouds(i)%npts
             pw = 1.0_dp
             do k = 1_i32, n_beta
-              dx_b = clouds(i)%x(1, q_loc) - beta_centers(1, k)
-              dy_b = clouds(i)%x(2, q_loc) - beta_centers(2, k)
-              dz_b = clouds(i)%x(3, q_loc) - beta_centers(3, k)
-              r_b  = sqrt(dx_b*dx_b + dy_b*dy_b + dz_b*dz_b)
+              if (is_per) then
+                call lattice_mic_vec(part%lattice, beta_centers(:, k), clouds(i)%x(:, q_loc), dr_m)
+                r_b = sqrt(dot_product(dr_m, dr_m))
+              else
+                dx_b = clouds(i)%x(1, q_loc) - beta_centers(1, k)
+                dy_b = clouds(i)%x(2, q_loc) - beta_centers(2, k)
+                dz_b = clouds(i)%x(3, q_loc) - beta_centers(3, k)
+                r_b  = sqrt(dx_b*dx_b + dy_b*dy_b + dz_b*dz_b)
+              end if
               if (r_b < beta_radii(k)) pw = pw - beta_pou_chi(r_b / beta_radii(k))
             end do
             pw = max(0.0_dp, pw)
@@ -952,6 +1092,9 @@ contains
           pw   = beta_pou_chi(r_b / beta_radii(k))
           quad%pou_w(offset + int(q_loc - 1_i32, i64)) = pw
           quad%w(offset + int(q_loc - 1_i32, i64))     = clouds(i)%w(q_loc) * pw
+          if (is_per) then
+            quad%x(:, offset + int(q_loc - 1_i32, i64)) = lattice_wrap_cart(part%lattice, clouds(i)%x(:, q_loc))
+          end if
         end do
       else
         quad%cells(n_tot_cells)%cell_kind   = CELL_KIND_TAIL_FRUSTUM
@@ -970,6 +1113,7 @@ contains
     quad%n_ambiguous_pts = n_amb
 
     deallocate(active_tree_idx, clouds, is_excised)
+    if (allocated(tree_nuc_coords)) deallocate(tree_nuc_coords, tree_nuc_h)
     if (allocated(nuc_covered)) deallocate(nuc_covered)
     if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
     call err%clear()
@@ -978,7 +1122,11 @@ contains
 
     subroutine refine_tree_masked(rmask)
       logical, intent(in) :: rmask(:)
-      if (present(nuc_coords) .and. present(nuc_h_targets)) then
+      if (is_per .and. allocated(tree_nuc_coords)) then
+        call octree_refine_mask(tree, rmask, part, err, nuc_coords=tree_nuc_coords, &
+                                nuc_h_targets=tree_nuc_h, &
+                                max_level_cap=dmax, drop_exterior=drop_ext)
+      else if (present(nuc_coords) .and. present(nuc_h_targets)) then
         call octree_refine_mask(tree, rmask, part, err, nuc_coords=nuc_coords, &
                                 nuc_h_targets=nuc_h_targets, &
                                 max_level_cap=dmax, drop_exterior=drop_ext)

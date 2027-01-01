@@ -20,6 +20,8 @@ from ._common import (
     write_hdf5_provenance,
 )
 
+SCHEMA_VERSION_PBC = "0.2"
+
 
 def write_state_hdf5(
     path: str | Path,
@@ -36,8 +38,11 @@ def write_state_hdf5(
     basis: dict[str, Any] | None = None,
     electronic: dict[str, Any] | None = None,
     pairdensity: dict[str, Any] | None = None,
+    lattice_bohr: np.ndarray | None = None,
+    pbc: tuple[bool, bool, bool] | np.ndarray | list[int] | None = None,
+    grid: dict[str, Any] | None = None,
 ) -> Path:
-    """Write a validated canonical librsbint HDF5 v0.1 file atomically."""
+    """Write a validated canonical librsbint HDF5 v0.1 (molecular) or v0.2 (PBC) file atomically."""
     dest = Path(path)
 
     z_int = np.ascontiguousarray(atomic_numbers, dtype=np.int32)
@@ -48,7 +53,15 @@ def write_state_hdf5(
     if z_chg.shape != z_int.shape:
         raise ValueError("nuclear_charges and atomic_numbers must have identical shape")
 
+    is_pbc_file = (
+        lattice_bohr is not None
+        or grid is not None
+        or (electronic is not None and "kpts_cart" in electronic)
+    )
+
     with atomic_hdf5_write(dest) as f:
+        if is_pbc_file:
+            f.attrs["schema_version"] = SCHEMA_VERSION_PBC
         gsys = f.create_group("system")
         d_z = gsys.create_dataset("atomic_numbers", data=z_int)
         d_z.attrs["units"] = "dimensionless"
@@ -65,6 +78,20 @@ def write_state_hdf5(
         gsys.attrs["reference_e_xc"] = float(reference_e_xc)
 
         hash_inputs: list[np.ndarray] = [z_int, z_chg, coords]
+
+        if lattice_bohr is not None:
+            lat = np.ascontiguousarray(lattice_bohr, dtype=np.float64)
+            if lat.shape != (3, 3):
+                raise ValueError("lattice_bohr must have shape (3, 3)")
+            d_lat = gsys.create_dataset("lattice_bohr", data=lat)
+            d_lat.attrs["units"] = "bohr"
+            d_lat.attrs["storage_order"] = "C rows=a1,a2,a3"
+            pbc_arr = np.ascontiguousarray(
+                [1, 1, 1] if pbc is None else [1 if x else 0 for x in pbc],
+                dtype=np.int8,
+            )
+            gsys.create_dataset("pbc", data=pbc_arr)
+            hash_inputs.extend([lat, pbc_arr])
 
         if basis is not None:
             gbas = f.create_group("basis")
@@ -88,22 +115,64 @@ def write_state_hdf5(
 
         if electronic is not None:
             gel = f.create_group("electronic")
-            for key in ("overlap", "dm_alpha", "dm_beta"):
-                arr = np.ascontiguousarray(electronic[key], dtype=np.float64)
-                ds = gel.create_dataset(key, data=arr)
-                ds.attrs["storage_order"] = "C (nao, nao)"
-                hash_inputs.append(arr)
-            for opt_key in ("mo_coeff_alpha", "mo_coeff_beta", "mo_occ_alpha", "mo_occ_beta"):
-                if opt_key in electronic and electronic[opt_key] is not None:
-                    arr = np.ascontiguousarray(electronic[opt_key], dtype=np.float64)
-                    gel.create_dataset(opt_key, data=arr)
-                    hash_inputs.append(arr)
+            if "kpts_cart" in electronic:
+                el_specs: list[tuple[str, Any]] = [
+                    ("kpts_cart", np.float64),
+                    ("k_weights", np.float64),
+                    ("overlap_k", np.complex128),
+                    ("dm_k_alpha", np.complex128),
+                    ("dm_k_beta", np.complex128),
+                    ("mo_k_alpha", np.complex128),
+                    ("mo_k_beta", np.complex128),
+                    ("mo_occ_k_alpha", np.float64),
+                    ("mo_occ_k_beta", np.float64),
+                ]
+                for key, el_dt in el_specs:
+                    if key in electronic and electronic[key] is not None:
+                        arr = np.ascontiguousarray(electronic[key], dtype=el_dt)
+                        gel.create_dataset(key, data=arr)
+                        hash_inputs.append(arr)
+            else:
+                for key in ("overlap", "dm_alpha", "dm_beta"):
+                    if key in electronic and electronic[key] is not None:
+                        arr = np.ascontiguousarray(electronic[key], dtype=np.float64)
+                        ds = gel.create_dataset(key, data=arr)
+                        ds.attrs["storage_order"] = "C (nao, nao)"
+                        hash_inputs.append(arr)
+                for opt_key in ("mo_coeff_alpha", "mo_coeff_beta", "mo_occ_alpha", "mo_occ_beta"):
+                    if opt_key in electronic and electronic[opt_key] is not None:
+                        arr = np.ascontiguousarray(electronic[opt_key], dtype=np.float64)
+                        gel.create_dataset(opt_key, data=arr)
+                        hash_inputs.append(arr)
             gel.attrs["is_complex"] = bool(electronic.get("is_complex", False))
             gel.attrs["n_alpha"] = float(electronic["n_alpha"])
             gel.attrs["n_beta"] = float(electronic["n_beta"])
             gel.attrs["is_restricted"] = bool(electronic.get("is_restricted", False))
             gel.attrs["method"] = str(electronic.get("method", method))
             gel.attrs["functional_id"] = str(electronic.get("functional_id", ""))
+
+        if grid is not None:
+            ggrid = f.create_group("grid")
+            for key in (
+                "rho_a",
+                "rho_b",
+                "tau_a",
+                "tau_b",
+                "ref_grid",
+                "kpts_cart",
+                "k_weights",
+                "occ_a",
+                "occ_b",
+                "u_a",
+                "u_b",
+            ):
+                if key in grid and grid[key] is not None:
+                    arr = np.ascontiguousarray(grid[key])
+                    ggrid.create_dataset(key, data=arr)
+                    hash_inputs.append(arr)
+            for ak in ("is_restricted", "source_format"):
+                if ak in grid:
+                    ggrid.attrs[ak] = grid[ak]
 
         for grp in ("partition", "quadrature", "pairdensity", "results", "errors"):
             f.require_group(grp)
@@ -127,7 +196,7 @@ def write_state_hdf5(
 
 
 def write_data_hdf5(path: str | Path, data: dict[str, Any]) -> Path:
-    """Write a canonical librsbint data dict to HDF5 v0.1."""
+    """Write a canonical librsbint data dict to HDF5 v0.1 (molecular) or v0.2 (PBC)."""
     s = data["system"]
     return write_state_hdf5(
         path,
@@ -143,34 +212,43 @@ def write_data_hdf5(path: str | Path, data: dict[str, Any]) -> Path:
         basis=data.get("basis"),
         electronic=data.get("electronic"),
         pairdensity=data.get("pairdensity"),
+        lattice_bohr=s.get("lattice_bohr"),
+        pbc=s.get("pbc"),
+        grid=data.get("grid"),
     )
 
 
 def read_state_hdf5(path: str | Path) -> dict[str, Any]:
-    """Read and validate a canonical librsbint HDF5 v0.1 file."""
+    """Read and validate a canonical librsbint HDF5 v0.1 or v0.2 file."""
     src = Path(path)
     with h5py.File(src, "r") as f:
         schema_name = decode_hdf5_attr(f.attrs.get("schema_name"))
         schema_ver = decode_hdf5_attr(f.attrs.get("schema_version"))
         if schema_name != SCHEMA_NAME:
             raise ValueError(f"Unexpected HDF5 schema_name: {schema_name!r}")
-        if schema_ver != SCHEMA_VERSION:
+        if schema_ver not in (SCHEMA_VERSION, SCHEMA_VERSION_PBC):
             raise ValueError(f"Unsupported HDF5 schema_version: {schema_ver!r}")
 
         gsys = f["system"]
+        sys_out: dict[str, Any] = {
+            "atomic_numbers": gsys["atomic_numbers"][:],
+            "nuclear_charges": gsys["nuclear_charges"][:],
+            "coords_bohr": gsys["coords"][:],
+            "net_charge": float(gsys.attrs["net_charge"]),
+            "spin_mult": int(gsys.attrs["spin_mult"]),
+            "nuclear_repulsion": float(gsys.attrs["nuclear_repulsion"]),
+            "method": str(decode_hdf5_attr(gsys.attrs.get("method", "unknown"))),
+            "reference_e_total": float(gsys.attrs.get("reference_e_total", float("nan"))),
+            "reference_e_xc": float(gsys.attrs.get("reference_e_xc", float("nan"))),
+        }
+        if "lattice_bohr" in gsys:
+            sys_out["lattice_bohr"] = gsys["lattice_bohr"][:]
+        if "pbc" in gsys:
+            sys_out["pbc"] = tuple(bool(x) for x in gsys["pbc"][:])
+
         out: dict[str, Any] = {
             "schema_version": str(schema_ver),
-            "system": {
-                "atomic_numbers": gsys["atomic_numbers"][:],
-                "nuclear_charges": gsys["nuclear_charges"][:],
-                "coords_bohr": gsys["coords"][:],
-                "net_charge": float(gsys.attrs["net_charge"]),
-                "spin_mult": int(gsys.attrs["spin_mult"]),
-                "nuclear_repulsion": float(gsys.attrs["nuclear_repulsion"]),
-                "method": str(decode_hdf5_attr(gsys.attrs.get("method", "unknown"))),
-                "reference_e_total": float(gsys.attrs.get("reference_e_total", float("nan"))),
-                "reference_e_xc": float(gsys.attrs.get("reference_e_xc", float("nan"))),
-            },
+            "system": sys_out,
             "provenance": (
                 {k: decode_hdf5_attr(v) for k, v in f["provenance"].attrs.items()}
                 if "provenance" in f
@@ -178,8 +256,8 @@ def read_state_hdf5(path: str | Path) -> dict[str, Any]:
             ),
         }
 
-        for grp_name in ("basis", "electronic", "pairdensity"):
-            if grp_name in f and len(f[grp_name].keys()) > 0:
+        for grp_name in ("basis", "electronic", "pairdensity", "grid"):
+            if grp_name in f and (len(f[grp_name].keys()) > 0 or len(f[grp_name].attrs) > 0):
                 g = f[grp_name]
                 d = {k: g[k][:] for k in g}
                 d.update({k: decode_hdf5_attr(v) for k, v in g.attrs.items()})

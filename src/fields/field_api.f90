@@ -1,11 +1,13 @@
 module librsbint_field_api
-  use librsbint_kinds,   only: dp, i32
-  use librsbint_errors,  only: error_t, LIBRSBINT_ERR_INVALID_ARG
-  use librsbint_basis,   only: gaussian_basis_t
-  use librsbint_orbitals,only: electronic_state_t
-  use librsbint_density, only: eval_density_batch
-  use librsbint_elf,     only: eval_elf_batch, eval_elf_flow_batch, &
-                               ELF_DEFAULT_RHO_MIN, ELF_DEFAULT_REG_EPS
+  use librsbint_kinds,         only: dp, i32
+  use librsbint_errors,        only: error_t, LIBRSBINT_ERR_INVALID_ARG
+  use librsbint_lattice,       only: lattice_t, lattice_mic_vec
+  use librsbint_basis,         only: gaussian_basis_t
+  use librsbint_orbitals,      only: electronic_state_t, REPR_GRID
+  use librsbint_periodic_grid, only: periodic_grid_t, periodic_grid_eval_scalar_batch
+  use librsbint_density,       only: eval_density_batch
+  use librsbint_elf,           only: eval_elf_batch, eval_elf_flow_batch, &
+                                     ELF_DEFAULT_RHO_MIN, ELF_DEFAULT_REG_EPS
   implicit none
   private
 
@@ -19,6 +21,7 @@ module librsbint_field_api
   integer(i32), parameter, public :: FIELD_ANALYTIC_GAUSS   = 7_i32  ! sum_k w_k exp(-a_k |r - c_k|^2)
   integer(i32), parameter, public :: FIELD_NEG_LAP_RHO      = 8_i32  ! -lap(rho): Bader VSCC maxima
   integer(i32), parameter, public :: FIELD_ENERGY_PROXY     = 9_i32  ! rho + 0.25*tau for energy-aware grids
+  integer(i32), parameter, public :: FIELD_PERIODIC_GRID    = 10_i32 ! C^2 periodic tricubic B-spline 3D grid
 
   real(dp), parameter :: FD_HESS_STEP = 5.0e-4_dp
   real(dp), parameter :: LOG_RHO_FLOOR = 1.0e-30_dp
@@ -27,8 +30,11 @@ module librsbint_field_api
 
   type, public :: field_t
     integer(i32) :: kind = FIELD_NONE
+    type(lattice_t)                   :: lattice
     type(gaussian_basis_t),   pointer :: basis => null()
     type(electronic_state_t), pointer :: state => null()
+    type(periodic_grid_t),    pointer :: pgrid => null()
+    logical  :: pgrid_use_log = .true.
     real(dp) :: elf_rho_min = ELF_DEFAULT_RHO_MIN
     real(dp) :: elf_reg_eps = ELF_DEFAULT_REG_EPS
     integer(i32) :: ngauss = 0_i32
@@ -40,7 +46,7 @@ module librsbint_field_api
     real(dp), allocatable :: proxy_nuc_charges(:)
   end type field_t
 
-  public :: field_make_electronic, field_make_analytic_gauss
+  public :: field_make_electronic, field_make_analytic_gauss, field_make_periodic_grid
   public :: field_eval_batch, field_eval_point
   public :: field_eval_flow_batch, field_eval_flow_point
 
@@ -63,6 +69,11 @@ contains
     fld%kind  = kind_id
     fld%basis => basis
     fld%state => state
+    if (state%repr_kind == REPR_GRID .and. associated(state%pgrid)) then
+      fld%lattice = state%pgrid%lattice
+    else if (basis%is_periodic) then
+      fld%lattice = basis%lattice
+    end if
     if (present(nuc_coords) .and. present(nuc_charges)) then
       na = min(size(nuc_coords, 2, kind=i32), size(nuc_charges, kind=i32))
       if (na > 0_i32) then
@@ -94,6 +105,24 @@ contains
     fld%g_amps    = amps
     call err%clear()
   end subroutine field_make_analytic_gauss
+
+  subroutine field_make_periodic_grid(pgrid, fld, err, use_log_flow)
+    type(periodic_grid_t), target, intent(in) :: pgrid
+    type(field_t),                 intent(out) :: fld
+    type(error_t),                 intent(inout) :: err
+    logical,                       intent(in), optional :: use_log_flow
+
+    if (.not. pgrid%ready) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "periodic_grid_t must be initialized")
+      return
+    end if
+    fld%kind          = FIELD_PERIODIC_GRID
+    fld%lattice       = pgrid%lattice
+    fld%pgrid         => pgrid
+    fld%pgrid_use_log = .true.
+    if (present(use_log_flow)) fld%pgrid_use_log = use_log_flow
+    call err%clear()
+  end subroutine field_make_periodic_grid
 
   subroutine field_eval_batch(fld, pts, val, grad, hess, err)
     type(field_t), intent(in)  :: fld
@@ -181,18 +210,33 @@ contains
       call eval_density_batch(fld%basis, fld%state, pts, ra, rb, tau_a=ta, tau_b=tb)
       val = (ra + rb) + (ta + tb)
       if (fld%proxy_natom > 0_i32) then
-        do q = 1_i32, npts
-          gval = 0.0_dp
-          do k = 1_i32, fld%proxy_natom
-            dx = pts(1, q) - fld%proxy_nuc_coords(1, k)
-            dy = pts(2, q) - fld%proxy_nuc_coords(2, k)
-            dz = pts(3, q) - fld%proxy_nuc_coords(3, k)
-            gval = gval + fld%proxy_nuc_charges(k) / sqrt(dx*dx + dy*dy + dz*dz + 0.04_dp)
+        block
+          real(dp) :: dr_m(3)
+          do q = 1_i32, npts
+            gval = 0.0_dp
+            do k = 1_i32, fld%proxy_natom
+              if (fld%lattice%is_periodic) then
+                call lattice_mic_vec(fld%lattice, fld%proxy_nuc_coords(:, k), pts(:, q), dr_m)
+                dx = dr_m(1); dy = dr_m(2); dz = dr_m(3)
+              else
+                dx = pts(1, q) - fld%proxy_nuc_coords(1, k)
+                dy = pts(2, q) - fld%proxy_nuc_coords(2, k)
+                dz = pts(3, q) - fld%proxy_nuc_coords(3, k)
+              end if
+              gval = gval + fld%proxy_nuc_charges(k) / sqrt(dx*dx + dy*dy + dz*dz + 0.04_dp)
+            end do
+            val(q) = val(q) + 0.50_dp * (ra(q) + rb(q)) * gval
           end do
-          val(q) = val(q) + 0.50_dp * (ra(q) + rb(q)) * gval
-        end do
+        end block
       end if
       deallocate(ra, rb, ta, tb)
+
+    case (FIELD_PERIODIC_GRID)
+      if (.not. associated(fld%pgrid)) then
+        call err%set(LIBRSBINT_ERR_INVALID_ARG, "FIELD_PERIODIC_GRID missing pgrid pointer")
+        return
+      end if
+      call periodic_grid_eval_scalar_batch(fld%pgrid, pts, val, grad=grad, hess=hess)
 
     case (FIELD_LAP_RHO, FIELD_NEG_LAP_RHO)
       allocate(ra(npts), rb(npts), la(npts), lb(npts))
@@ -295,6 +339,7 @@ contains
     end if
 
     use_log = (fld%kind == FIELD_RHO .or. fld%kind == FIELD_RHO_ALPHA .or. fld%kind == FIELD_RHO_BETA)
+    if (fld%kind == FIELD_PERIODIC_GRID) use_log = fld%pgrid_use_log
     if (fld%kind == FIELD_ANALYTIC_GAUSS .and. allocated(fld%g_amps)) then
       use_log = all(fld%g_amps > 0.0_dp)
     end if

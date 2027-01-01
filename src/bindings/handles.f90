@@ -12,8 +12,9 @@ module librsbint_handles
   integer(i32), parameter, public :: HANDLE_KIND_SYSTEM     = 1_i32
   integer(i32), parameter, public :: HANDLE_KIND_BASIS      = 2_i32
   integer(i32), parameter, public :: HANDLE_KIND_STATE      = 3_i32
-  integer(i32), parameter, public :: HANDLE_KIND_PARTITION  = 5_i32
-  integer(i32), parameter, public :: HANDLE_KIND_QUADRATURE = 6_i32
+  integer(i32), parameter, public :: HANDLE_KIND_PARTITION     = 5_i32
+  integer(i32), parameter, public :: HANDLE_KIND_QUADRATURE    = 6_i32
+  integer(i32), parameter, public :: HANDLE_KIND_PERIODIC_GRID = 7_i32
 
   integer(i64), parameter :: IDX_MASK    = int(z'7FFFFFFF', i64)
   integer(i64), parameter :: BIT31_MASK  = int(z'80000000', i64)

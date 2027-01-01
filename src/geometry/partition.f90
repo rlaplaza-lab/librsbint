@@ -1,6 +1,7 @@
 module librsbint_partition
   use librsbint_kinds,      only: dp, i32, i64
   use librsbint_errors,     only: error_t, LIBRSBINT_ERR_INVALID_ARG
+  use librsbint_lattice,    only: lattice_t
   use librsbint_field_api,  only: field_t
   use librsbint_provenance, only: fnv1a_hash_dp, fnv1a_hash_i64
   implicit none
@@ -45,6 +46,7 @@ module librsbint_partition
     integer(i32) :: implicit_kind   = 0_i32
     integer(i32) :: bool_op         = 0_i32
     logical      :: exhaustive      = .false.
+    type(lattice_t) :: lattice
     real(dp)     :: bbox_min(3)     = -10.0_dp
     real(dp)     :: bbox_max(3)     =  10.0_dp
     integer(i64) :: partition_hash  = 0_i64
@@ -86,6 +88,10 @@ contains
                         part%implicit_basin_id])
     h = fnv1a_hash_dp([part%bbox_min, part%bbox_max, part%center1, part%center2, &
                        part%radii, part%normal, part%plane_offset, part%neck_radius], h)
+    if (part%lattice%is_periodic) then
+      h = fnv1a_hash_i64([int(part%lattice%pbc_dim, i64)], h)
+      h = fnv1a_hash_dp(reshape(part%lattice%a, [9]), h)
+    end if
     if (part%nbasins > 0_i32 .and. allocated(part%basins)) then
       do k = 1_i32, part%nbasins
         h = fnv1a_hash_i64([part%basins(k)%id], h)
@@ -182,6 +188,7 @@ contains
     part%bool_op    = bool_op
     part%parent1    => p1
     part%parent2    => p2
+    part%lattice    = p1%lattice
     part%bbox_min   = min(p1%bbox_min, p2%bbox_min)
     part%bbox_max   = max(p1%bbox_max, p2%bbox_max)
     part%exhaustive = (bool_op == BOOL_COMMON_REFINEMENT .and. p1%exhaustive .and. p2%exhaustive)

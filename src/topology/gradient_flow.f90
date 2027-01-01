@@ -3,6 +3,8 @@ module librsbint_gradient_flow
   use librsbint_errors,    only: error_t, LIBRSBINT_ERR_ALLOC
   use librsbint_labels,    only: CLASS_OK, CLASS_OUTSIDE, CLASS_AMBIGUOUS, CLASS_INVALID, &
                                  BASIN_OUTSIDE, BASIN_AMBIGUOUS, BASIN_INVALID
+  use librsbint_lattice,   only: lattice_wrap_cart, lattice_mic_vec, lattice_cart_to_frac, &
+                                 lattice_cart_to_tile
   use librsbint_cell,      only: octree_lookup_t, octree_lookup_interior_basin
   use librsbint_field_api, only: field_t, field_eval_flow_batch
   use librsbint_partition, only: partition_t, PART_KIND_ELF
@@ -114,8 +116,13 @@ contains
     ! Pre-filter points already inside a certified interior octree cell or certified trapping ball
     n_act = 0_i32
     do q = 1_i32, npts
+      if (part%lattice%is_periodic) r(:, q) = lattice_wrap_cart(part%lattice, r(:, q))
       if (use_lut) then
-        call octree_lookup_interior_basin(lut, r(:, q), lut_hit, lut_bid)
+        if (part%lattice%is_periodic) then
+          call octree_lookup_interior_basin(lut, lattice_cart_to_tile(part%lattice, r(:, q)), lut_hit, lut_bid)
+        else
+          call octree_lookup_interior_basin(lut, r(:, q), lut_hit, lut_bid)
+        end if
         if (lut_hit) then
           basin_ids(q) = lut_bid; statuses(q) = CLASS_OK; confidences(q) = 1.0_dp
           cycle
@@ -180,13 +187,36 @@ contains
       do ia = 1_i32, n_act
         q = act(ia)
         if (present(nsteps_out)) nsteps_out(q) = step
-        if (any(r(:, q) < bmin_pad(:, q)) .or. any(r(:, q) > bmax_pad(:, q))) then
-          basin_ids(q) = BASIN_OUTSIDE; statuses(q) = CLASS_OUTSIDE; confidences(q) = 1.0_dp
-          cycle
+        if (.not. part%lattice%is_periodic) then
+          if (any(r(:, q) < bmin_pad(:, q)) .or. any(r(:, q) > bmax_pad(:, q))) then
+            basin_ids(q) = BASIN_OUTSIDE; statuses(q) = CLASS_OUTSIDE; confidences(q) = 1.0_dp
+            cycle
+          end if
+        else if (part%lattice%pbc_dim < 3_i32) then
+          block
+            real(dp) :: s_q(3)
+            integer(i32) :: ax
+            logical :: escaped
+            s_q = lattice_cart_to_frac(part%lattice, r(:, q))
+            escaped = .false.
+            do ax = 1_i32, 3_i32
+              if (.not. part%lattice%pbc(ax) .and. (s_q(ax) < -0.5_dp .or. s_q(ax) > 1.5_dp)) then
+                escaped = .true.; exit
+              end if
+            end do
+            if (escaped) then
+              basin_ids(q) = BASIN_OUTSIDE; statuses(q) = CLASS_OUTSIDE; confidences(q) = 1.0_dp
+              cycle
+            end if
+          end block
         end if
 
         if (use_lut .and. step > 1_i32) then
-          call octree_lookup_interior_basin(lut, r(:, q), lut_hit, lut_bid)
+          if (part%lattice%is_periodic) then
+            call octree_lookup_interior_basin(lut, lattice_cart_to_tile(part%lattice, r(:, q)), lut_hit, lut_bid)
+          else
+            call octree_lookup_interior_basin(lut, r(:, q), lut_hit, lut_bid)
+          end if
           if (lut_hit) then
             basin_ids(q) = lut_bid; statuses(q) = CLASS_OK; confidences(q) = 1.0_dp
             cycle
@@ -200,7 +230,15 @@ contains
           cycle
         end if
         if (dmin * dmin <= cap2) then
-          dot_to_attr = dot_product(part%basins(best_k)%attractor_pos - r(:, q), k1(:, q))
+          if (part%lattice%is_periodic) then
+            block
+              real(dp) :: dr_a(3)
+              call lattice_mic_vec(part%lattice, r(:, q), part%basins(best_k)%attractor_pos, dr_a)
+              dot_to_attr = dot_product(dr_a, k1(:, q))
+            end block
+          else
+            dot_to_attr = dot_product(part%basins(best_k)%attractor_pos - r(:, q), k1(:, q))
+          end if
           if (dmin <= 0.35_dp * rcap .or. dot_to_attr > 0.2_dp * dmin) then
             basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 1.0_dp
             cycle
@@ -293,6 +331,7 @@ contains
           end if
 
           r(:, q)  = r_next(:, ia)
+          if (part%lattice%is_periodic) r(:, q) = lattice_wrap_cart(part%lattice, r(:, q))
           f0(q)    = f_try(ia)
           p0(q)    = p_try(ia)
           k1(:, q) = k4(:, ia)
@@ -339,17 +378,28 @@ contains
     integer(i32),      intent(out) :: best_k
     real(dp),          intent(out) :: dmin
     integer(i32) :: k
-    real(dp) :: d2, best2
+    real(dp) :: d2, best2, dr(3)
 
     best_k = 1_i32
     best2  = huge(1.0_dp)
-    do k = 1_i32, part%nbasins
-      d2 = sum((r - part%basins(k)%attractor_pos)**2)
-      if (d2 < best2) then
-        best2  = d2
-        best_k = k
-      end if
-    end do
+    if (part%lattice%is_periodic) then
+      do k = 1_i32, part%nbasins
+        call lattice_mic_vec(part%lattice, r, part%basins(k)%attractor_pos, dr)
+        d2 = dot_product(dr, dr)
+        if (d2 < best2) then
+          best2  = d2
+          best_k = k
+        end if
+      end do
+    else
+      do k = 1_i32, part%nbasins
+        d2 = sum((r - part%basins(k)%attractor_pos)**2)
+        if (d2 < best2) then
+          best2  = d2
+          best_k = k
+        end if
+      end do
+    end if
     dmin = sqrt(best2)
   end subroutine nearest_attractor
 
