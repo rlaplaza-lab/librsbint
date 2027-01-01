@@ -428,14 +428,19 @@ def _maybe_run_iqa(
     import librsbint as lr
 
     t0 = time.perf_counter()
-    with lr.load(h5_path) as wf, wf.partition(partition_kind, ngrid_axis=11) as part:
+    ng_axis = 13 if partition_kind == "elf" else 11
+    with lr.load(h5_path) as wf, wf.partition(partition_kind, ngrid_axis=ng_axis) as part:
         bsym = part.symmetry(wf)
         kwargs: dict[str, Any] = {
             "quality": grid_quality,
             "max_memory_mb": min(int(max_memory_mb), 32768),
         }
+        if partition_kind == "elf":
+            kwargs["nuclear_policy"] = "separate"
         if case.method in DFT_XC_MAP:
             kwargs.update({"method": "dft_pendas2016", "functional": DFT_XC_MAP[case.method][1]})
+            if partition_kind == "elf":
+                kwargs["allow_experimental_non_atomic"] = True
         elif case.method in ("casscf", "mp2"):
             kwargs.update(
                 {
@@ -451,23 +456,70 @@ def _maybe_run_iqa(
             reference_e_total=float(components["E_tot"] or 0.0),
             symmetry=bsym,
         )
-    return {
+        syn_types: list[str] | None = None
+        if partition_kind == "elf":
+            attr = part.attractors()
+            attr_ids = np.asarray(attr["basin_ids"], dtype=np.int64)
+            _, all_syn = lr.classify_elf_basins(wf.system, attr)
+            syn_map = {int(b): s for b, s in zip(attr_ids, all_syn, strict=True)}
+            syn_types = [syn_map.get(int(b), "unknown") for b in res.basin_ids]
+
+    nb = int(res.basin_ids.size)
+    out: dict[str, Any] = {
         "partition": partition_kind,
         "grid_quality": grid_quality,
+        "backend": str(res.backend),
         "wall_time_s": time.perf_counter() - t0,
-        "nbasins": int(res.basin_ids.size),
+        "nq": int(res.diagnostics.get("nq", 0)),
+        "ncells": int(res.diagnostics.get("ncells", 0)),
+        "nbasins": nb,
         "basin_labels": list(res.basin_labels),
         "populations": [float(x) for x in res.populations],
-        "e_self": [float(x) for x in res.e_self],
-        "e_inter_upper": [
-            [int(i), int(j), float(res.e_inter[i, j]), float(res.v_cl[i, j]), float(res.v_xc[i, j])]
-            for i in range(res.basin_ids.size)
-            for j in range(i + 1, res.basin_ids.size)
-        ],
+        "pop_alpha": [float(x) for x in res.pop_alpha],
+        "pop_beta": [float(x) for x in res.pop_beta],
+        "kinetic_tau": [float(x) for x in res.kinetic_tau],
+        "loc_idx": [float(x) for x in res.loc_idx],
         "totals": {k: float(v) for k, v in res.totals.items()},
         "audit": {k: float(v) for k, v in aud.items()},
         "symmetry_used": bool(res.metadata.get("symmetry_used", False)),
+        "symmetrized_posthoc": bool(res.metadata.get("symmetrized_posthoc", False)),
     }
+    if partition_kind == "elf":
+        var = res.populations - res.loc_idx
+        lam_f = np.where(res.populations > 1e-12, var / np.maximum(res.populations, 1e-12), 0.0)
+        out.update(
+            {
+                "synaptic_types": syn_types or [],
+                "variance": [float(x) for x in var],
+                "relative_fluctuation": [float(x) for x in lam_f],
+                "j_diag": [float(x) for x in np.diag(res.j_matrix)],
+                "x_diag": [float(x) for x in np.diag(res.x_matrix)],
+                "deloc_upper": [
+                    [int(i), int(j), float(res.deloc_matrix[i, j])]
+                    for i in range(nb)
+                    for j in range(i + 1, nb)
+                ],
+            }
+        )
+    else:
+        out.update(
+            {
+                "e_self": [float(x) for x in res.e_self],
+                "e_inter_upper": [
+                    [
+                        int(i),
+                        int(j),
+                        float(res.e_inter[i, j]),
+                        float(res.v_cl[i, j]),
+                        float(res.v_xc[i, j]),
+                        float(res.deloc_matrix[i, j]),
+                    ]
+                    for i in range(nb)
+                    for j in range(i + 1, nb)
+                ],
+            }
+        )
+    return out
 
 
 def _write_canonical_hdf5_standalone(path: Path, data: dict[str, Any]) -> None:
@@ -712,6 +764,37 @@ def _save_hdf5(path: Path, data: dict[str, Any]) -> None:
         _write_canonical_hdf5_standalone(path, data)
 
 
+def _iqa_key_for(partition_kind: str, iqa_tag: str | None) -> str:
+    base = f"iqa_{partition_kind}"
+    return f"{base}_{iqa_tag}" if iqa_tag else base
+
+
+def _attach_iqa_blocks(
+    record: dict[str, Any],
+    h5_path: Path,
+    case: CaseSpec,
+    *,
+    partitions: list[str],
+    grid_quality: str,
+    max_memory_mb: int,
+    iqa_tag: str | None,
+) -> None:
+    comps = record["components_eh"]
+    for pkind in partitions:
+        blk = _maybe_run_iqa(
+            h5_path,
+            case,
+            comps,
+            grid_quality=grid_quality,
+            partition_kind=pkind,
+            max_memory_mb=max_memory_mb,
+        )
+        key = _iqa_key_for(pkind, iqa_tag)
+        record[key] = blk
+        if pkind == "aim" and not iqa_tag:
+            record["iqa"] = blk
+
+
 def _run_case(
     case: CaseSpec,
     wfn_dir: Path,
@@ -721,7 +804,8 @@ def _run_case(
     max_memory_mb: int,
     run_iqa: bool,
     grid_quality: str,
-    partition_kind: str,
+    partitions: list[str],
+    iqa_tag: str | None = None,
 ) -> dict[str, Any]:
     from pyscf import dft, gto, mcscf, mp, scf
 
@@ -813,13 +897,14 @@ def _run_case(
         **extra,
     }
     if run_iqa:
-        record["iqa"] = _maybe_run_iqa(
+        _attach_iqa_blocks(
+            record,
             h5_path,
             case,
-            comps,
+            partitions=partitions,
             grid_quality=grid_quality,
-            partition_kind=partition_kind,
             max_memory_mb=max_memory_mb,
+            iqa_tag=iqa_tag,
         )
     return record
 
@@ -890,10 +975,24 @@ def _parse_shard(spec: str | None) -> tuple[int, int]:
 
 def _merge_manifests(out_dir: Path) -> None:
     merged: dict[str, dict[str, Any]] = {}
-    for p in sorted(out_dir.glob("manifest*.json")):
+    # Load base manifest.json first, then overlay shard/recompute manifests chronologically
+    files = sorted(
+        out_dir.glob("manifest*.json"),
+        key=lambda p: (p.name != "manifest.json", p.stat().st_mtime, p.name),
+    )
+    for p in files:
         payload = json.loads(p.read_text(encoding="utf-8"))
         for rec in payload.get("cases", []):
-            merged[rec["case_id"]] = rec
+            cid = rec["case_id"]
+            if cid not in merged:
+                merged[cid] = dict(rec)
+            else:
+                base = merged[cid]
+                for k, v in rec.items():
+                    if k.startswith("iqa") or k not in base:
+                        base[k] = v
+                if "iqa_aim" in base:
+                    base["iqa"] = base["iqa_aim"]
     records = [merged[k] for k in sorted(merged)]
     (out_dir / "manifest.json").write_text(
         json.dumps({"schema": "librsbint-reference-manifest-v1", "cases": records}, indent=2)
@@ -901,7 +1000,12 @@ def _merge_manifests(out_dir: Path) -> None:
         encoding="utf-8",
     )
     _write_summary_tsv(records, out_dir / "summary.tsv")
-    print(f"Merged {len(records)} reference cases into {out_dir / 'manifest.json'}")
+    n_aim = sum(1 for r in records if "iqa_aim" in r or "iqa" in r)
+    n_elf = sum(1 for r in records if "iqa_elf" in r)
+    print(
+        f"Merged {len(records)} reference cases (iqa_aim={n_aim}, iqa_elf={n_elf}) "
+        f"into {out_dir / 'manifest.json'}"
+    )
 
 
 def main() -> int:
@@ -911,6 +1015,7 @@ def main() -> int:
     ap.add_argument("--systems", help=f"Comma-separated subset of {sorted(MOLECULES)}")
     ap.add_argument("--methods", help="Comma-separated subset of hf,lda,pbe,pbe0,b3lyp,casscf,mp2")
     ap.add_argument("--bases", help="Comma-separated basis list (e.g. sto-3g,6-31g,def2-svp)")
+    ap.add_argument("--cases", help="Optional comma-separated exact case_id filter")
     ap.add_argument(
         "--dft-grid-level", type=int, default=5, help="PySCF DFT grid level (default: 5)"
     )
@@ -926,8 +1031,23 @@ def main() -> int:
     ap.add_argument(
         "--run-iqa", action="store_true", help="Also run librsbint.run_iqa and log audits"
     )
+    ap.add_argument(
+        "--recompute-iqa",
+        action="store_true",
+        help="Recompute IQA directly from existing .h5 wavefunctions and manifest.json (no PySCF)",
+    )
     ap.add_argument("--grid-quality", choices=["coarse", "standard", "tight"], default="standard")
     ap.add_argument("--partition", choices=["aim", "elf"], default="aim")
+    ap.add_argument(
+        "--partitions",
+        help="Comma-separated IQA partitions (aim, elf, or aim,elf; overrides --partition)",
+    )
+    ap.add_argument(
+        "--iqa-tag",
+        default="",
+        help="Optional suffix for IQA manifest keys (e.g. 'tight' -> iqa_aim_tight, iqa_elf_tight)",
+    )
+    ap.add_argument("--manifest-prefix", default="manifest", help="Prefix for shard manifest files")
     ap.add_argument("--dry-run", action="store_true", help="List planned cases and exit")
     args = ap.parse_args()
 
@@ -936,6 +1056,16 @@ def main() -> int:
     if args.merge:
         _merge_manifests(out_dir)
         return 0
+
+    partitions = (
+        [p.strip().lower() for p in args.partitions.split(",") if p.strip()]
+        if args.partitions
+        else [args.partition]
+    )
+    for pkind in partitions:
+        if pkind not in ("aim", "elf"):
+            raise ValueError(f"Unknown partition {pkind!r}; expected 'aim' or 'elf'")
+    iqa_tag = args.iqa_tag.strip() or None
 
     sys_list = [s.strip() for s in args.systems.split(",") if s.strip()] if args.systems else None
     meth_list = [s.strip() for s in args.methods.split(",") if s.strip()] if args.methods else None
@@ -946,21 +1076,34 @@ def main() -> int:
             raise ValueError(f"Unknown systems {unknown}; choose from {sorted(MOLECULES)}")
 
     all_cases = _build_case_list(args.tier, sys_list, meth_list, bas_list)
+    if args.cases:
+        want = {c.strip() for c in args.cases.split(",") if c.strip()}
+        all_cases = [c for c in all_cases if c.case_id in want]
     shard_idx, shard_tot = _parse_shard(args.shard)
     cases = [c for i, c in enumerate(all_cases) if (i % shard_tot) == (shard_idx - 1)]
 
     if args.dry_run:
-        print(f"Planned {len(cases)} cases (tier={args.tier}, shard={shard_idx}/{shard_tot}):")
+        print(
+            f"Planned {len(cases)} cases (tier={args.tier}, shard={shard_idx}/{shard_tot}, "
+            f"partitions={','.join(partitions)}, recompute={args.recompute_iqa}):"
+        )
         for c in cases:
             print(f"  {c.case_id:34s} pg={c.molecule.point_group:6s} spin={c.molecule.spin}")
         return 0
 
     wfn_dir = out_dir / "wavefunctions"
     wfn_dir.mkdir(parents=True, exist_ok=True)
+    prefix = args.manifest_prefix.strip() or "manifest"
     manifest_name = (
-        f"manifest_shard{shard_idx}of{shard_tot}.json" if shard_tot > 1 else "manifest.json"
+        f"{prefix}_shard{shard_idx}of{shard_tot}.json" if shard_tot > 1 else f"{prefix}.json"
     )
     manifest_path = out_dir / manifest_name
+
+    base_records: dict[str, dict[str, Any]] = {}
+    base_manifest = out_dir / "manifest.json"
+    if args.recompute_iqa and base_manifest.exists():
+        for rec in json.loads(base_manifest.read_text(encoding="utf-8")).get("cases", []):
+            base_records[rec["case_id"]] = rec
 
     existing: dict[str, dict[str, Any]] = {}
     if args.resume and manifest_path.exists():
@@ -969,45 +1112,97 @@ def main() -> int:
 
     records = dict(existing)
     failures: list[dict[str, str]] = []
+    req_keys = [_iqa_key_for(p, iqa_tag) for p in partitions]
+
     for idx, case in enumerate(cases, start=1):
-        if case.case_id in records and (out_dir / records[case.case_id]["hdf5_file"]).exists():
-            print(f"[{idx}/{len(cases)}] SKIP (cached) {case.case_id}", flush=True)
-            continue
-        print(f"[{idx}/{len(cases)}] RUN  {case.case_id} ...", end=" ", flush=True)
-        try:
-            rec = _run_case(
-                case,
-                wfn_dir,
-                dft_grid_level=args.dft_grid_level,
-                conv_tol=args.conv_tol,
-                max_memory_mb=args.max_memory_mb,
-                run_iqa=args.run_iqa,
-                grid_quality=args.grid_quality,
-                partition_kind=args.partition,
+        if args.recompute_iqa:
+            h5_path = wfn_dir / f"{case.case_id}.h5"
+            if not h5_path.exists():
+                print(f"[{idx}/{len(cases)}] SKIP (no .h5) {case.case_id}", flush=True)
+                continue
+            if case.case_id in records and all(k in records[case.case_id] for k in req_keys):
+                print(f"[{idx}/{len(cases)}] SKIP (cached IQA) {case.case_id}", flush=True)
+                continue
+            print(
+                f"[{idx}/{len(cases)}] IQA({','.join(partitions)}, {args.grid_quality}) "
+                f"{case.case_id} ...",
+                end=" ",
+                flush=True,
             )
-            records[case.case_id] = rec
-            e_tot = rec["components_eh"]["E_tot"]
-            pg_s = rec["point_group"]
-            dt_s = rec["pyscf_wall_time_s"]
-            print(f"OK  E_tot={e_tot:.10f} Eh  pg={pg_s}  ({dt_s:.2f}s)", flush=True)
-            # Checkpoint manifest incrementally after every case for HPC preemption safety
-            ordered = [records[k] for k in sorted(records)]
-            manifest_path.write_text(
-                json.dumps(
-                    {
-                        "schema": "librsbint-reference-manifest-v1",
-                        "pyscf_omp_threads": os.environ.get("OMP_NUM_THREADS", ""),
-                        "cases": ordered,
-                        "failures": failures,
-                    },
-                    indent=2,
+            try:
+                base_rec = dict(records.get(case.case_id) or base_records.get(case.case_id) or {})
+                if not base_rec:
+                    raise RuntimeError(f"Missing base manifest metadata for {case.case_id}")
+                missing_parts = [
+                    p
+                    for p in partitions
+                    if _iqa_key_for(p, iqa_tag) not in base_rec or not args.resume
+                ]
+                _attach_iqa_blocks(
+                    base_rec,
+                    h5_path,
+                    case,
+                    partitions=missing_parts or partitions,
+                    grid_quality=args.grid_quality,
+                    max_memory_mb=args.max_memory_mb,
+                    iqa_tag=iqa_tag,
                 )
-                + "\n",
-                encoding="utf-8",
+                records[case.case_id] = base_rec
+                summary_bits = []
+                for p in partitions:
+                    blk = base_rec[_iqa_key_for(p, iqa_tag)]
+                    aud = blk["audit"]
+                    summary_bits.append(
+                        f"{p}:nb={blk['nbasins']},e_err={aud.get('electrons_err', 0.0):.2e},"
+                        f"dE={aud.get('ref_energy_diff', 0.0):.2e}({blk['wall_time_s']:.1f}s)"
+                    )
+                print("OK  " + " | ".join(summary_bits), flush=True)
+            except Exception as exc:
+                failures.append({"case_id": case.case_id, "error": f"{type(exc).__name__}: {exc}"})
+                print(f"FAIL ({type(exc).__name__}: {exc})", flush=True)
+                continue
+        else:
+            if case.case_id in records and (out_dir / records[case.case_id]["hdf5_file"]).exists():
+                print(f"[{idx}/{len(cases)}] SKIP (cached) {case.case_id}", flush=True)
+                continue
+            print(f"[{idx}/{len(cases)}] RUN  {case.case_id} ...", end=" ", flush=True)
+            try:
+                rec = _run_case(
+                    case,
+                    wfn_dir,
+                    dft_grid_level=args.dft_grid_level,
+                    conv_tol=args.conv_tol,
+                    max_memory_mb=args.max_memory_mb,
+                    run_iqa=args.run_iqa,
+                    grid_quality=args.grid_quality,
+                    partitions=partitions,
+                    iqa_tag=iqa_tag,
+                )
+                records[case.case_id] = rec
+                e_tot = rec["components_eh"]["E_tot"]
+                pg_s = rec["point_group"]
+                dt_s = rec["pyscf_wall_time_s"]
+                print(f"OK  E_tot={e_tot:.10f} Eh  pg={pg_s}  ({dt_s:.2f}s)", flush=True)
+            except Exception as exc:
+                failures.append({"case_id": case.case_id, "error": f"{type(exc).__name__}: {exc}"})
+                print(f"FAIL ({type(exc).__name__}: {exc})", flush=True)
+                continue
+
+        # Checkpoint manifest incrementally after every case for HPC preemption safety
+        ordered = [records[k] for k in sorted(records)]
+        manifest_path.write_text(
+            json.dumps(
+                {
+                    "schema": "librsbint-reference-manifest-v1",
+                    "pyscf_omp_threads": os.environ.get("OMP_NUM_THREADS", ""),
+                    "cases": ordered,
+                    "failures": failures,
+                },
+                indent=2,
             )
-        except Exception as exc:
-            failures.append({"case_id": case.case_id, "error": f"{type(exc).__name__}: {exc}"})
-            print(f"FAIL ({type(exc).__name__}: {exc})", flush=True)
+            + "\n",
+            encoding="utf-8",
+        )
 
     ordered = [records[k] for k in sorted(records)]
     manifest_path.write_text(
@@ -1022,7 +1217,7 @@ def main() -> int:
         + "\n",
         encoding="utf-8",
     )
-    if shard_tot == 1:
+    if shard_tot == 1 and prefix == "manifest":
         _write_summary_tsv(ordered, out_dir / "summary.tsv")
     print(f"Done: {len(ordered)} succeeded, {len(failures)} failed -> {manifest_path}")
     return 1 if failures else 0

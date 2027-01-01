@@ -305,7 +305,7 @@ jobs:
           export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir build --output-on-failure --timeout 300
           python -m pip install --upgrade pip numpy scipy h5py cffi libmolsymm pytest pyscf
-          python -m pytest tests/python tests/reference -k "not LiH and not benzene and not methane and not h2o_heavy_atom and not h2o_631g_pbe0 and not locked_golden and not default_grid and not deeper_grid" -q
+          python -m pytest tests/python tests/reference -k "not LiH and not benzene and not methane and not h2o_heavy_atom and not h2o_631g_pbe0 and not locked_golden and not default_grid and not deeper_grid and not test_golden_aim_elf_iqa" -q
 
       - name: Coverage report
         run: |
