@@ -76,10 +76,10 @@ contains
     type(mpi_context_t), intent(in), optional :: mpi_ctx
 
     integer(i32) :: r, r_ov, nq32, lwork, info, istat, mu
-    integer(i32) :: nt, n_blk, ib, b_lo, b_hi, nb_k, k_loc, n_cand, cand_off
+    integer(i32) :: nt, n_blk, ib, nb_k, k_loc, n_cand, cand_off, j_loc, q_idx
     integer(i64) :: q
     integer,  allocatable :: jpvt(:), blk_jpvt(:), cand_idx(:)
-    integer(i32), allocatable :: blk_lo(:), blk_hi(:), blk_keep(:), blk_off(:)
+    integer(i32), allocatable :: blk_cnt(:), blk_keep(:), blk_off(:)
     real(dp), allocatable :: g1(:,:), g2(:,:), m1(:,:), m2(:,:), sketch_t(:,:), tau(:), work(:)
     real(dp), allocatable :: blk_buf(:,:), blk_tau(:), blk_work(:), cand_sketch(:,:)
     real(dp), allocatable :: mo_sub(:,:), p_sub(:,:), p_gs(:,:), gram(:,:), rhs(:,:)
@@ -128,43 +128,44 @@ contains
     !$omp end parallel do
     deallocate(m1, m2)
 
-    ! 2. Two-stage OpenMP blocked randomized QRCP (for large nq) or single DGEQP3 (for small nq)
+    ! 2. Two-stage OpenMP strided-block randomized QRCP (for large nq) or single DGEQP3 (for small nq).
+    !    Strided interleaving distributes nuclear beta-spheres (packed at the end of quad) evenly
+    !    across all Stage-1 blocks so heavy-atom core orbitals are never truncated by a single block cap.
     nt = max(1_i32, omp_max_threads_safe())
     if (nq32 > max(8192_i32, 4_i32 * r_ov) .and. nt > 1_i32) then
       n_blk = min(max(4_i32, 2_i32 * nt), max(2_i32, nq32 / max(1_i32, 2_i32 * r_ov)))
-      allocate(blk_lo(n_blk), blk_hi(n_blk), blk_keep(n_blk), blk_off(n_blk + 1_i32))
+      allocate(blk_cnt(n_blk), blk_keep(n_blk), blk_off(n_blk + 1_i32))
       blk_off(1) = 1_i32
       do ib = 1_i32, n_blk
-        b_lo = 1_i32 + int((int(ib - 1_i32, i64) * int(nq32, i64)) / int(n_blk, i64), i32)
-        b_hi = int((int(ib, i64) * int(nq32, i64)) / int(n_blk, i64), i32)
-        nb_k = b_hi - b_lo + 1_i32
+        nb_k = (nq32 - ib) / n_blk + 1_i32
         k_loc = min(nb_k, min(r_ov, max(r_ov / n_blk + 24_i32, (4_i32 * r_ov + n_blk - 1_i32) / n_blk)))
-        blk_lo(ib)   = b_lo
-        blk_hi(ib)   = b_hi
+        blk_cnt(ib)  = nb_k
         blk_keep(ib) = k_loc
         blk_off(ib + 1_i32) = blk_off(ib) + k_loc
       end do
       n_cand = blk_off(n_blk + 1_i32) - 1_i32
       allocate(cand_idx(n_cand), cand_sketch(r_ov, n_cand), stat=istat)
       if (istat /= 0) then
-        deallocate(sketch_t, blk_lo, blk_hi, blk_keep, blk_off)
+        deallocate(sketch_t, blk_cnt, blk_keep, blk_off)
         call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate blocked ISDF candidate buffers")
         return
       end if
 
-      ! Stage 1: Independent cache-resident local DGEQP3 per spatial block in OpenMP parallel
+      ! Stage 1: Independent cache-resident local DGEQP3 per strided block in OpenMP parallel
       blk_err = .false.
       !$omp parallel default(none) &
-      !$omp shared(n_blk, r_ov, sketch_t, blk_lo, blk_hi, blk_keep, blk_off, cand_idx, cand_sketch, blk_err) &
-      !$omp private(ib, b_lo, b_hi, nb_k, k_loc, cand_off, blk_buf, blk_jpvt, blk_tau, blk_work, &
+      !$omp shared(n_blk, r_ov, sketch_t, blk_cnt, blk_keep, blk_off, cand_idx, cand_sketch, blk_err) &
+      !$omp private(ib, nb_k, k_loc, cand_off, j_loc, q_idx, blk_buf, blk_jpvt, blk_tau, blk_work, &
       !$omp         lwork, info, work_q, mu)
       !$omp do schedule(dynamic, 1)
       do ib = 1_i32, n_blk
-        b_lo  = blk_lo(ib); b_hi = blk_hi(ib); nb_k = b_hi - b_lo + 1_i32
+        nb_k  = blk_cnt(ib)
         k_loc = blk_keep(ib); cand_off = blk_off(ib)
         if (nb_k <= 0_i32 .or. k_loc <= 0_i32) cycle
         allocate(blk_buf(r_ov, nb_k), blk_jpvt(nb_k), blk_tau(min(r_ov, nb_k)))
-        blk_buf  = sketch_t(:, b_lo:b_hi)
+        do j_loc = 1_i32, nb_k
+          blk_buf(:, j_loc) = sketch_t(:, ib + (j_loc - 1_i32) * n_blk)
+        end do
         blk_jpvt = 0
         lwork = -1_i32; info = 0
         call dgeqp3(int(r_ov), int(nb_k), blk_buf, int(r_ov), blk_jpvt, blk_tau, work_q, int(lwork), info)
@@ -176,15 +177,16 @@ contains
           blk_err = .true.
         else
           do mu = 1_i32, k_loc
-            cand_idx(cand_off + mu - 1_i32)       = b_lo + blk_jpvt(mu) - 1_i32
-            cand_sketch(:, cand_off + mu - 1_i32) = sketch_t(:, b_lo + blk_jpvt(mu) - 1_i32)
+            q_idx = ib + (blk_jpvt(mu) - 1_i32) * n_blk
+            cand_idx(cand_off + mu - 1_i32)       = q_idx
+            cand_sketch(:, cand_off + mu - 1_i32) = sketch_t(:, q_idx)
           end do
         end if
         deallocate(blk_buf, blk_jpvt, blk_tau, blk_work)
       end do
       !$omp end do
       !$omp end parallel
-      deallocate(sketch_t, blk_lo, blk_hi, blk_keep, blk_off)
+      deallocate(sketch_t, blk_cnt, blk_keep, blk_off)
       if (blk_err) then
         deallocate(cand_idx, cand_sketch)
         call err%set(LIBRSBINT_ERR_INTERNAL, "Stage-1 blocked DGEQP3 failed in ISDF point selection")

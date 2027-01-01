@@ -814,16 +814,11 @@ def adapt_basin_symmetry_for_groups(
     )
 
 
-def _is_signed_permutation_matrix(rot: np.ndarray, tol: float = 1e-4) -> bool:
-    """Return True iff orthogonal ``rot`` (3x3) is an axis-aligned signed permutation."""
-    a = np.abs(rot)
-    row_max = np.max(a, axis=1)
-    col_max = np.max(a, axis=0)
-    return bool(
-        np.all(row_max >= 1.0 - tol)
-        and np.all(col_max >= 1.0 - tol)
-        and float(np.sum(a) - np.sum(row_max)) <= 6.0 * tol
-    )
+def _is_axis_flip_matrix(rot: np.ndarray, tol: float = 1e-4) -> bool:
+    """Return True iff orthogonal ``rot`` (3x3) is a diagonal flip ``diag(+-1,+-1,+-1)``."""
+    diag_abs = np.abs(np.diag(rot))
+    off_diag = np.abs(rot - np.diag(np.diag(rot)))
+    return bool(np.all(diag_abs >= 1.0 - tol) and float(np.max(off_diag)) <= tol)
 
 
 def octree_compatible_basin_symmetry(
@@ -832,13 +827,14 @@ def octree_compatible_basin_symmetry(
     mat_tol: float = 1e-4,
     center_tol: float = 1e-3,
 ) -> BasinSymmetry | None:
-    """Return the largest closed subgroup of ``basin_sym`` preserving the Cartesian octree cube.
+    """Return the largest closed subgroup of ``basin_sym`` preserving octree cells cleanly.
 
-    Non-cubic rotations (e.g. 60/120 deg in D6h/C3v or off-axis frames) map octree cells across
-    cell boundaries so representative-only integration amplifies anisotropic quadrature bias across
-    the orbit. Restricting Fortran integration to exact octree automorphisms (axis-aligned signed
-    permutations fixing the root cube center) and post-averaging over the full point group
-    guarantees both conservation and exact symmetry.
+    Non-cubic rotations (e.g. 60/120 deg in D6h/C3v) map octree cells across cell boundaries, and
+    axis-swap reflections (x <-> y, x <-> z, y <-> z) place O(rord^2) Gauss-Legendre nodes directly
+    on diagonal zero-flux planes where tie-breaking bias amplifies across orbits. Restricting
+    Fortran integration to axis-aligned diagonal flips diag(+-1,+-1,+-1) fixing the root box center
+    (whose invariant planes x=0, y=0, z=0 are cell faces with zero interior quadrature nodes) and
+    post-averaging over the full point group guarantees both conservation and exact symmetry.
     """
     if basin_sym is None or basin_sym.n_ops <= 1:
         return None
@@ -848,7 +844,7 @@ def octree_compatible_basin_symmetry(
     cand: list[int] = []
     for g in range(basin_sym.n_ops):
         rot = ops[g]
-        if not _is_signed_permutation_matrix(rot, tol=mat_tol):
+        if not _is_axis_flip_matrix(rot, tol=mat_tol):
             continue
         if c_box is not None:
             mapped_c = origin + rot @ (c_box - origin)

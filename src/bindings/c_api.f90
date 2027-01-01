@@ -9,7 +9,8 @@ module librsbint_c_api
   use librsbint_logging,    only: log_set_level, log_set_rank
   use librsbint_config,     only: runtime_config_t, default_config
   use librsbint_omp_utils,  only: omp_max_threads_safe, compensated_sum_dp
-  use librsbint_mpi_context,only: mpi_context_t, mpi_ctx_init, mpi_ctx_finalize
+  use librsbint_mpi_context,only: mpi_context_t, mpi_ctx_init, mpi_ctx_finalize, &
+                                  mpi_bcast_1d_dp, mpi_bcast_2d_dp
   use librsbint_utils,      only: find_basin_slot, sort_i64_asc, &
                                   build_point_slot_map_raw => build_point_slot_map
   use librsbint_provenance, only: build_provenance_summary
@@ -632,6 +633,17 @@ contains
       end do
     end do
 
+    ! Broadcast rank-0 matrices so independent per-rank SCF solves produce bit-identical states,
+    ! partitions, adaptive grids, and FMM interaction lists across all MPI ranks.
+    if (global_mpi_ctx%enabled .and. global_mpi_ctx%nprocs > 1_i32) then
+      call mpi_bcast_2d_dp(global_mpi_ctx, s_mat, err)
+      if (err%is_ok()) call mpi_bcast_2d_dp(global_mpi_ctx, da, err)
+      if (err%is_ok()) call mpi_bcast_2d_dp(global_mpi_ctx, db, err)
+      if (.not. err%is_ok()) then
+        deallocate(s_mat, da, db, st); rc = fail_rc(err); return
+      end if
+    end if
+
     call state_build(int(nao, i32), s_mat, da, db, real(n_alpha, dp), real(n_beta, dp), &
                      (is_restricted /= 0_c_int32_t), (is_complex /= 0_c_int32_t), &
                      st, err, tol_norm=real(tol_norm, dp))
@@ -731,6 +743,16 @@ contains
     st%mo_occ_alpha   = real(oa_raw(1:nmo), dp)
     st%mo_coeff_beta  = cb
     st%mo_occ_beta    = ob
+
+    if (global_mpi_ctx%enabled .and. global_mpi_ctx%nprocs > 1_i32) then
+      call mpi_bcast_2d_dp(global_mpi_ctx, st%mo_coeff_alpha, err)
+      if (err%is_ok()) call mpi_bcast_1d_dp(global_mpi_ctx, st%mo_occ_alpha, err)
+      if (err%is_ok()) call mpi_bcast_2d_dp(global_mpi_ctx, st%mo_coeff_beta, err)
+      if (err%is_ok()) call mpi_bcast_1d_dp(global_mpi_ctx, st%mo_occ_beta, err)
+      if (.not. err%is_ok()) then
+        deallocate(ca, cb, ob); rc = fail_rc(err); return
+      end if
+    end if
 
     call state_cache_occ_mos(st)
     deallocate(ca, cb, ob)

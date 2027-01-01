@@ -336,19 +336,23 @@ def test_octree_compatible_basin_symmetry_filters_non_cubic_ops():
             max_density_asymmetry=0.0,
         )
 
-    # 1. Axis-aligned C2v H2O and Td CH4: 100% octree-compatible (no post-averaging needed)
+    # 1. Axis-aligned C2v H2O: 100% diagonal flips (no post-averaging needed)
     h2o = np.array([[0.0, 0.0, 0.22], [0.0, 1.43, -0.89], [0.0, -1.43, -0.89]])
     bs_h2o = _mock_bsym([8, 1, 1], h2o)
     assert octree_compatible_basin_symmetry(bs_h2o) is bs_h2o
     assert not needs_post_symmetrization(bs_h2o)
 
+    # Axis-aligned Td CH4: diagonal flips give D2 (4 ops, still 2 orbits!) + Td post-averaging
     a = 2.06 / np.sqrt(3.0)
     ch4 = np.array([[0, 0, 0], [a, a, a], [a, -a, -a], [-a, a, -a], [-a, -a, a]], dtype=float)
     bs_ch4 = _mock_bsym([6, 1, 1, 1, 1], ch4)
-    assert octree_compatible_basin_symmetry(bs_ch4) is bs_ch4
-    assert not needs_post_symmetrization(bs_ch4)
+    grid_ch4 = octree_compatible_basin_symmetry(bs_ch4)
+    assert grid_ch4 is not None
+    assert grid_ch4.n_ops == 4
+    assert grid_ch4.n_orbits == 2
+    assert needs_post_symmetrization(bs_ch4)
 
-    # 2. Off-axis rotated Td CH4: no non-trivial signed permutations => full post-averaging
+    # 2. Off-axis rotated Td CH4: no non-trivial axis flips => full post-averaging
     rmat, shift = _random_rigid_transform(17.0)
     bs_ch4_rot = _mock_bsym([6, 1, 1, 1, 1], ch4 @ rmat.T + shift[None, :])
     assert octree_compatible_basin_symmetry(bs_ch4_rot) is None
@@ -369,6 +373,16 @@ def test_octree_compatible_basin_symmetry_filters_non_cubic_ops():
     assert grid_c6h6.n_ops == 8
     assert grid_c6h6.n_orbits == 4
     assert needs_post_symmetrization(bs_c6h6)
+
+    # 3b. +15 deg rotated D6h benzene: diagonal x <-> y swaps filtered out -> C2h (4 ops, 6 orbits)
+    th = np.deg2rad(15.0)
+    r15 = np.array([[np.cos(th), -np.sin(th), 0.0], [np.sin(th), np.cos(th), 0.0], [0.0, 0.0, 1.0]])
+    bs_c6h6_r15 = _mock_bsym([6] * 6 + [1] * 6, c6h6 @ r15.T)
+    grid_c6h6_r15 = octree_compatible_basin_symmetry(bs_c6h6_r15)
+    assert grid_c6h6_r15 is not None
+    assert grid_c6h6_r15.n_ops == 4
+    assert grid_c6h6_r15.n_orbits == 6
+    assert needs_post_symmetrization(bs_c6h6_r15)
 
     # 4. C3v NH3: restricts 6 -> 2 ops (Cs, 3 orbits) + post-averaging
     r_nh, z_h = 1.77, -0.72
