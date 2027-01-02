@@ -28,6 +28,7 @@ site/
 *.gcno
 
 # Temporary & output data
+reference_wavefunctions/
 *.h5
 *.hdf5
 *.chk

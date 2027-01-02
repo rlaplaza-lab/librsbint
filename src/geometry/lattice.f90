@@ -43,7 +43,8 @@ module librsbint_lattice
   public :: lattice_init, lattice_cart_to_frac, lattice_frac_to_cart
   public :: lattice_tile_to_cart, lattice_cart_to_tile, lattice_map_tile_pts_wts
   public :: lattice_wrap_frac, lattice_wrap_cart, lattice_mic_vec
-  public :: lattice_anisotropic_tiling, lattice_shell_translations, lattice_g_vectors
+  public :: lattice_shell_translations, lattice_g_vectors
+  public :: lattice_infer_bvk_mesh
   public :: ewald_2d_kernel_term, ewald_nuclear_repulsion
 
 contains
@@ -394,31 +395,6 @@ contains
     end do
     if (present(shift_T)) shift_T = matmul(lat%red_to_orig, nbest)
   end subroutine lattice_mic_vec
-
-  ! Anisotropic root tiling (N1, N2, N3) of [0,1]^3 so every octree leaf is near-cubic in bohr
-  ! (essential for 5x5x25 A catalysis slabs and elongated supercells).
-  pure subroutine lattice_anisotropic_tiling(lat, base_divs, n_tile)
-    type(lattice_t), intent(in)  :: lat
-    integer(i32),    intent(in)  :: base_divs
-    integer(i32),    intent(out) :: n_tile(3)
-    real(dp) :: lens(3), lmin, ratio
-    integer(i32) :: i, b
-
-    b = max(1_i32, base_divs)
-    if (.not. lat%is_periodic) then
-      n_tile = b
-      return
-    end if
-    do i = 1_i32, 3_i32
-      lens(i) = sqrt(lat%g_metric(i, i))
-    end do
-    lmin = max(minval(lens), 1.0e-12_dp)
-    do i = 1_i32, 3_i32
-      ratio = lens(i) / lmin
-      ! Clamp aspect tiling to [1, 16] * base_divs
-      n_tile(i) = max(1_i32, min(16_i32 * b, nint(real(b, dp) * ratio, i32)))
-    end do
-  end subroutine lattice_anisotropic_tiling
 
   ! Enumerate all periodic lattice translations |A * T| <= r_cut sorted by ascending |T|^2.
   subroutine lattice_shell_translations(lat, r_cut, n_t, t_int, t_cart, err)
@@ -790,5 +766,46 @@ contains
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "1D Ewald nuclear repulsion is not yet supported")
     end if
   end subroutine ewald_nuclear_repulsion
+
+  ! Infer Born-von Karman supercell mesh [nk1, nk2, nk3] from a Cartesian k-point set,
+  ! using k-point differences (k_i - k_1) so arbitrary shifted Monkhorst-Pack meshes work.
+  pure subroutine lattice_infer_bvk_mesh(lat, nk, kpts_cart, n_bvk)
+    type(lattice_t), intent(in)  :: lat
+    integer(i32),    intent(in)  :: nk
+    real(dp),        intent(in)  :: kpts_cart(3, nk)
+    integer(i32),    intent(out) :: n_bvk(3)
+
+    real(dp), allocatable :: kf(:,:)
+    real(dp) :: val_d
+    integer(i32) :: ik, ax, d_n
+    logical :: all_int
+
+    n_bvk = 1_i32
+    if (.not. lat%is_periodic .or. nk <= 1_i32) return
+
+    allocate(kf(3, nk))
+    do ik = 1_i32, nk
+      kf(:, ik) = matmul(transpose(lat%a), kpts_cart(:, ik)) / TWO_PI
+    end do
+    do ax = 1_i32, 3_i32
+      if (.not. lat%pbc(ax)) then
+        n_bvk(ax) = 1_i32; cycle
+      end if
+      n_bvk(ax) = max(1_i32, nk)
+      do d_n = 1_i32, max(1_i32, nk)
+        all_int = .true.
+        do ik = 2_i32, nk
+          val_d = real(d_n, dp) * (kf(ax, ik) - kf(ax, 1_i32))
+          if (abs(val_d - real(nint(val_d), dp)) > 1.0e-4_dp) then
+            all_int = .false.; exit
+          end if
+        end do
+        if (all_int) then
+          n_bvk(ax) = d_n; exit
+        end if
+      end do
+    end do
+    deallocate(kf)
+  end subroutine lattice_infer_bvk_mesh
 
 end module librsbint_lattice

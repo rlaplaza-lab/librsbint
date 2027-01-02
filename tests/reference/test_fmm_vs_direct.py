@@ -1,4 +1,4 @@
-"""M4/M5 direct continuous-cell Coulomb conventions & FMM3D vs Direct parity against PySCF."""
+"""Direct continuous-cell Coulomb conventions & Cell-FMM vs Direct parity against PySCF."""
 
 from __future__ import annotations
 
@@ -43,7 +43,6 @@ def test_he_and_h2_direct_coulomb_vs_pyscf(he_sto3g_rhf, h2_sto3g_rhf, pyscf_com
         assert abs(res_sym["e_hartree"] - eh_h2) < 1e-4
 
 
-@pytest.mark.usefixtures("require_fmm3d")
 @pytest.mark.parametrize(
     "label,fixture_name,max_depth,max_points,rule_order",
     [
@@ -52,7 +51,7 @@ def test_he_and_h2_direct_coulomb_vs_pyscf(he_sto3g_rhf, h2_sto3g_rhf, pyscf_com
         ("LiH", "lih_sto3g_rhf", 8, 60000, 4),
     ],
 )
-def test_fmm3d_matches_direct_reference(
+def test_octree_fmm_matches_direct_reference(
     request, pyscf_components, label, fixture_name, max_depth, max_points, rule_order
 ):
     mol, mf = request.getfixturevalue(fixture_name)
@@ -71,10 +70,10 @@ def test_fmm3d_matches_direct_reference(
         ) as grid,
     ):
         res_dir = lr.coulomb_matrix(grid, wf.basis, wf.state, backend="direct")
-        res_fmm = lr.coulomb_matrix(grid, wf.basis, wf.state, backend="fmm", eps_fmm=1e-7)
+        res_fmm = lr.coulomb_matrix(grid, wf.basis, wf.state, backend="octree_fmm", eps_fmm=5e-6)
 
         max_diff = float(np.max(np.abs(res_fmm["j_matrix"] - res_dir["j_matrix"])))
-        assert max_diff < 1e-6, f"{label}: FMM vs Direct max|dJ| = {max_diff:.3e}"
+        assert max_diff < 1e-6, f"{label}: Cell-FMM vs Direct max|dJ| = {max_diff:.3e}"
         assert abs(res_fmm["e_hartree"] - res_dir["e_hartree"]) < 1e-6
         assert np.allclose(res_fmm["j_matrix"], res_fmm["j_matrix"].T, atol=1e-7)
         assert abs(res_fmm["e_hartree"] - eh_pyscf) < 1e-4

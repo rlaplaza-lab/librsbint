@@ -2,6 +2,7 @@ module librsbint_beta_sphere
   use librsbint_kinds,       only: dp, i32, i64
   use librsbint_constants,   only: FOUR_PI
   use librsbint_gauss_rules, only: gauss_legendre_01
+  use librsbint_utils,       only: dgemm
   implicit none
   private
 
@@ -56,14 +57,14 @@ module librsbint_beta_sphere
   end type beta_coulomb_kernel_t
 
   public :: lebedev_38_rule, lebedev_50_rule, lebedev_86_rule
-  public :: beta_tier_for_atom, beta_tier_from_npts, beta_tier_npts
+  public :: beta_tier_for_atom, beta_tier_from_npts
   public :: build_beta_sphere_rule, beta_pou_chi
-  public :: eval_real_ylm, eval_real_ylm_l5
-  public :: beta_coulomb_kernel_init, beta_prep_potential
-  public :: beta_sphere_self_coulomb_cont, beta_sphere_self_coulomb_diff
-  public :: beta_sphere_self_coulomb_cont_batch, beta_sphere_self_coulomb_diff_batch
-  public :: beta_sphere_ext_coulomb_mat, beta_sphere_ext_coulomb_diff_mat
-  public :: beta_sphere_ext_coulomb_cont_batch, beta_sphere_ext_coulomb_diff_batch
+  public :: eval_real_ylm
+  public :: beta_coulomb_kernel_init, beta_prep_potential, beta_prep_potential_batch
+  public :: beta_sphere_self_coulomb_cont, beta_sphere_self_coulomb_cont_batch
+  public :: beta_sphere_self_coulomb_prepped_batch
+  public :: beta_sphere_ext_coulomb_mat, beta_sphere_ext_coulomb_cont_batch
+  public :: beta_sphere_ext_coulomb_prepped_single, beta_sphere_ext_coulomb_prepped_batch
 
 contains
 
@@ -85,15 +86,6 @@ contains
       end if
     end if
   end function beta_tier_for_atom
-
-  pure integer(i32) function beta_tier_npts(tier) result(npts)
-    integer(i32), intent(in) :: tier
-    select case (tier)
-    case (BETA_TIER_LIGHT);    npts = 5_i32 * 8_i32  * 38_i32  ! 1520
-    case (BETA_TIER_TIGHT);    npts = 6_i32 * 10_i32 * 86_i32  ! 5160
-    case default;              npts = 6_i32 * 10_i32 * 50_i32  ! 3000
-    end select
-  end function beta_tier_npts
 
   pure integer(i32) function beta_tier_from_npts(npts) result(tier)
     integer(i32), intent(in) :: npts
@@ -366,12 +358,6 @@ contains
     end do
   end subroutine eval_real_ylm
 
-  pure subroutine eval_real_ylm_l5(u, ylm)
-    real(dp), intent(in)  :: u(3)
-    real(dp), intent(out) :: ylm(BETA_NYLM)
-    call eval_real_ylm(BETA_LMAX, u, ylm)
-  end subroutine eval_real_ylm_l5
-
   pure subroutine lagrange_eval(p, xn, x, lv)
     integer(i32), intent(in)  :: p
     real(dp),     intent(in)  :: xn(p), x
@@ -621,71 +607,6 @@ contains
     val = r5 * acc
   end function beta_sphere_self_coulomb_cont
 
-  ! Fused (continuous - discrete) self-Coulomb correction on a beta-sphere for FMM3D
-  pure real(dp) function beta_sphere_self_coulomb_diff(bk, r_beta, x_pts, w_pts, f_vals, g_vals) result(diff)
-    type(beta_coulomb_kernel_t), intent(in) :: bk
-    real(dp),                    intent(in) :: r_beta
-    real(dp),                    intent(in) :: x_pts(:,:), w_pts(:), f_vals(:), g_vals(:)
-
-    real(dp) :: cont, disc, wf(bk%npts), wg(bk%npts), dx, dy, dz, r, wfi, wgi
-    integer(i32) :: i, j, n
-
-    n    = bk%npts
-    cont = beta_sphere_self_coulomb_cont(bk, r_beta, f_vals(1:n), g_vals(1:n))
-    wf   = w_pts(1:n) * f_vals(1:n)
-    wg   = w_pts(1:n) * g_vals(1:n)
-    disc = 0.0_dp
-    do i = 1_i32, n - 1_i32
-      wfi = wf(i); wgi = wg(i)
-      do j = i + 1_i32, n
-        dx = x_pts(1, i) - x_pts(1, j)
-        dy = x_pts(2, i) - x_pts(2, j)
-        dz = x_pts(3, i) - x_pts(3, j)
-        r  = sqrt(dx*dx + dy*dy + dz*dz)
-        if (r > 1.0e-15_dp) disc = disc + (wfi * wg(j) + wgi * wf(j)) / r
-      end do
-    end do
-    diff = cont - disc
-  end function beta_sphere_self_coulomb_diff
-
-  ! Batched (continuous - discrete) self-Coulomb for K symmetric pairs (computes 1/r ONCE!)
-  pure real(dp) function beta_sphere_self_coulomb_diff_batch(bk, r_beta, x_pts, w_pts, &
-                                                             k_act, f_mat, w_act) result(diff)
-    type(beta_coulomb_kernel_t), intent(in) :: bk
-    real(dp),                    intent(in) :: r_beta
-    real(dp),                    intent(in) :: x_pts(:,:), w_pts(:)
-    integer(i32),                intent(in) :: k_act
-    real(dp),                    intent(in) :: f_mat(:,:), w_act(k_act)
-
-    real(dp) :: cont, disc, wf(bk%npts, k_act), dx, dy, dz, r, acc
-    integer(i32) :: i, j, k, n
-
-    n    = bk%npts
-    cont = 0.0_dp
-    do k = 1_i32, k_act
-      cont = cont + w_act(k) * beta_sphere_self_coulomb_cont(bk, r_beta, f_mat(1:n, k), f_mat(1:n, k))
-      wf(:, k) = w_pts(1:n) * f_mat(1:n, k)
-    end do
-
-    disc = 0.0_dp
-    do i = 1_i32, n - 1_i32
-      do j = i + 1_i32, n
-        dx = x_pts(1, i) - x_pts(1, j)
-        dy = x_pts(2, i) - x_pts(2, j)
-        dz = x_pts(3, i) - x_pts(3, j)
-        r  = sqrt(dx*dx + dy*dy + dz*dz)
-        if (r > 1.0e-15_dp) then
-          acc = 0.0_dp
-          do k = 1_i32, k_act
-            acc = acc + w_act(k) * wf(i, k) * wf(j, k)
-          end do
-          disc = disc + 2.0_dp * acc / r
-        end if
-      end do
-    end do
-    diff = cont - disc
-  end function beta_sphere_self_coulomb_diff_batch
-
   ! Precompute spherical-harmonic radial expansion flm(nylm, n_rad), panel prefix/suffix inner/outer
   ! moments on unit ball R=1, and total exterior multipole moments mom_ext(nylm) for beta-sphere density f_b.
   pure subroutine beta_prep_potential(bk, r_beta, f_b, flm, pref_in, suff_out, mom_ext)
@@ -741,6 +662,68 @@ contains
       mom_ext(lm) = (pref_in(lm, bk%n_pan) + p_in(lm, bk%n_pan)) * rb_pow(l) * bk%l_fac(l)
     end do
   end subroutine beta_prep_potential
+
+  ! BLAS-3 batched precomputation of (flm, pref_in, suff_out, mom_ext) for K densities on a beta-sphere.
+  subroutine beta_prep_potential_batch(bk, r_beta, k_cnt, fb_mat, flm, pref_in, suff_out, mom_ext)
+    type(beta_coulomb_kernel_t), intent(in)  :: bk
+    real(dp),                    intent(in)  :: r_beta
+    integer(i32),                intent(in)  :: k_cnt
+    real(dp),                    intent(in)  :: fb_mat(bk%npts, k_cnt)
+    real(dp),                    intent(out) :: flm(bk%nylm, bk%n_rad, k_cnt)
+    real(dp),                    intent(out) :: pref_in(bk%nylm, bk%n_pan, k_cnt)
+    real(dp),                    intent(out) :: suff_out(bk%nylm, bk%n_pan, k_cnt)
+    real(dp),                    intent(out) :: mom_ext(bk%nylm, k_cnt)
+
+    real(dp) :: p_in(bk%nylm, bk%n_pan), p_out(bk%nylm, bk%n_pan)
+    real(dp) :: r_in(0:bk%lmax, bk%n_rad), r_out(0:bk%lmax, bk%n_rad), rb_pow(0:bk%lmax), ru
+    integer(i32) :: k, ip, ig, ir, lm, l
+
+    if (k_cnt <= 0_i32) return
+    call dgemm('N', 'N', int(bk%nylm), int(bk%n_rad * k_cnt), int(bk%n_ang), 1.0_dp, &
+               bk%ylm_w, int(bk%nylm), fb_mat, int(bk%n_ang), 0.0_dp, flm, int(bk%nylm))
+
+    do ir = 1_i32, bk%n_rad
+      ru = bk%r_unit(ir)
+      r_in(0, ir)  = bk%w_unit(ir)
+      r_out(0, ir) = bk%w_unit(ir) / ru
+      do l = 1_i32, bk%lmax
+        r_in(l, ir)  = r_in(l - 1_i32, ir) * ru
+        r_out(l, ir) = r_out(l - 1_i32, ir) / ru
+      end do
+    end do
+
+    rb_pow(0) = r_beta * r_beta * r_beta
+    do l = 1_i32, bk%lmax
+      rb_pow(l) = rb_pow(l - 1_i32) * r_beta
+    end do
+
+    do k = 1_i32, k_cnt
+      p_in  = 0.0_dp
+      p_out = 0.0_dp
+      do ip = 1_i32, bk%n_pan
+        do ig = 1_i32, bk%p_gl
+          ir = (ip - 1_i32) * bk%p_gl + ig
+          do lm = 1_i32, bk%nylm
+            l = bk%lm_l(lm)
+            p_in(lm, ip)  = p_in(lm, ip)  + r_in(l, ir)  * flm(lm, ir, k)
+            p_out(lm, ip) = p_out(lm, ip) + r_out(l, ir) * flm(lm, ir, k)
+          end do
+        end do
+      end do
+      pref_in(:, 1, k) = 0.0_dp
+      do ip = 2_i32, bk%n_pan
+        pref_in(:, ip, k) = pref_in(:, ip - 1_i32, k) + p_in(:, ip - 1_i32)
+      end do
+      suff_out(:, bk%n_pan, k) = 0.0_dp
+      do ip = bk%n_pan - 1_i32, 1_i32, -1_i32
+        suff_out(:, ip, k) = suff_out(:, ip + 1_i32, k) + p_out(:, ip + 1_i32)
+      end do
+      do lm = 1_i32, bk%nylm
+        l = bk%lm_l(lm)
+        mom_ext(lm, k) = (pref_in(lm, bk%n_pan, k) + p_in(lm, bk%n_pan)) * rb_pow(l) * bk%l_fac(l)
+      end do
+    end do
+  end subroutine beta_prep_potential_batch
 
   ! Exact unit-ball Lagrange panel-split weights w_in(a, l) for [ta, tp] and w_out(a, l) for [tp, tb]
   ! at normalized radius s = d / r_beta in (0, 1).
@@ -915,26 +898,155 @@ contains
     end do
   end subroutine beta_sphere_ext_coulomb_cont_batch
 
-  ! Exact Coulomb integral (Direct, interior + exterior) between beta-sphere and any cell
-  pure subroutine beta_sphere_ext_coulomb_mat(bk, center, r_beta, f_b, g_b, &
-                                              n_ext, x_e, w_e, f_e, g_e, slot_e, sb_slot, j_mat)
+  ! Batched continuous self-Coulomb from precomputed spherical-harmonic radial expansion flm_all(:,:,k_list(k))
+  pure real(dp) function beta_sphere_self_coulomb_prepped_batch(bk, r_beta, k_act, k_list, &
+                                                                flm_all, w_act) result(val)
+    type(beta_coulomb_kernel_t), intent(in) :: bk
+    real(dp),                    intent(in) :: r_beta
+    integer(i32),                intent(in) :: k_act, k_list(k_act)
+    real(dp),                    intent(in) :: flm_all(:, :, :), w_act(k_act)
+
+    real(dp) :: pf(bk%n_pan), qf(bk%n_pan), tmp(bk%p_gl)
+    real(dp) :: rl, rinv, acc, s_lm, pref_f, r5, acc_k
+    integer(i32) :: k, kk, lm, l, ip, ig, a, b, off, ir
+
+    acc = 0.0_dp
+    do k = 1_i32, k_act
+      kk    = k_list(k)
+      acc_k = 0.0_dp
+      do lm = 1_i32, bk%nylm
+        l    = bk%lm_l(lm)
+        s_lm = 0.0_dp
+        do ip = 1_i32, bk%n_pan
+          off = (ip - 1_i32) * bk%p_gl
+          do a = 1_i32, bk%p_gl
+            tmp(a) = 0.0_dp
+            do b = 1_i32, bk%p_gl
+              tmp(a) = tmp(a) + bk%k_self(a, b, ip, l) * flm_all(lm, off + b, kk)
+            end do
+            s_lm = s_lm + flm_all(lm, off + a, kk) * tmp(a)
+          end do
+          pf(ip) = 0.0_dp; qf(ip) = 0.0_dp
+          do ig = 1_i32, bk%p_gl
+            ir   = off + ig
+            rl   = bk%r_unit(ir)**l
+            rinv = 1.0_dp / (rl * bk%r_unit(ir))
+            pf(ip) = pf(ip) + bk%w_unit(ir) * rl   * flm_all(lm, ir, kk)
+            qf(ip) = qf(ip) + bk%w_unit(ir) * rinv * flm_all(lm, ir, kk)
+          end do
+        end do
+        pref_f = pf(1)
+        do ip = 2_i32, bk%n_pan
+          s_lm   = s_lm + 2.0_dp * pref_f * qf(ip)
+          pref_f = pref_f + pf(ip)
+        end do
+        acc_k = acc_k + bk%l_fac(l) * s_lm
+      end do
+      acc = acc + w_act(k) * acc_k
+    end do
+    r5  = (r_beta * r_beta) * (r_beta * r_beta) * r_beta
+    val = r5 * acc
+  end function beta_sphere_self_coulomb_prepped_batch
+
+  ! Exact beta-sphere <-> external cell Coulomb using precomputed (flm, pref_in, suff_out, mom)
+  ! and BLAS-3 DGEMM for exterior points (r >= r_beta).
+  subroutine beta_sphere_ext_coulomb_prepped_batch(bk, center, r_beta, n_ext, x_e, w_e, &
+                                                   slot_e, sb_slot, k_act, k_list, &
+                                                   flm_all, pref_in_all, suff_out_all, mom_all, &
+                                                   fe_mat, w_act, j_mat)
     type(beta_coulomb_kernel_t), intent(in)    :: bk
-    real(dp),                    intent(in)    :: center(3), r_beta, f_b(:), g_b(:)
+    real(dp),                    intent(in)    :: center(3), r_beta
+    integer(i32),                intent(in)    :: n_ext, slot_e(n_ext), sb_slot, k_act, k_list(k_act)
+    real(dp),                    intent(in)    :: x_e(3, n_ext), w_e(n_ext)
+    real(dp),                    intent(in)    :: flm_all(:, :, :), pref_in_all(:, :, :)
+    real(dp),                    intent(in)    :: suff_out_all(:, :, :), mom_all(:, :)
+    real(dp),                    intent(in)    :: fe_mat(n_ext, k_act), w_act(k_act)
+    real(dp),                    intent(inout) :: j_mat(:,:)
+
+    real(dp) :: ylm(bk%nylm), w_in(bk%p_gl, 0:bk%lmax), w_out(bk%p_gl, 0:bk%lmax)
+    real(dp) :: d(3), rr, inv_r, r_pow(0:bk%lmax), term, vb_v
+    integer(i32) :: j, k, kk, lm, l, se, ip_hit, n_out, io, nylm
+    integer(i32), allocatable :: out_j(:), out_se(:)
+    real(dp),     allocatable :: y_ext(:,:), mom_act(:,:), vb_ext(:,:)
+
+    if (n_ext <= 0_i32 .or. k_act <= 0_i32) return
+    nylm = bk%nylm
+    allocate(out_j(n_ext), out_se(n_ext), y_ext(nylm, n_ext))
+    n_out = 0_i32
+
+    do j = 1_i32, n_ext
+      se = slot_e(j)
+      if (se <= 0_i32 .or. abs(w_e(j)) <= 1.0e-30_dp) cycle
+      d  = x_e(:, j) - center
+      rr = sqrt(d(1)*d(1) + d(2)*d(2) + d(3)*d(3))
+      if (rr <= 1.0e-15_dp) cycle
+      inv_r = 1.0_dp / rr
+      call eval_real_ylm(bk%lmax, d * inv_r, ylm)
+      if (rr >= r_beta) then
+        n_out = n_out + 1_i32
+        out_j(n_out)  = j
+        out_se(n_out) = se
+        r_pow(0) = inv_r
+        do l = 1_i32, bk%lmax
+          r_pow(l) = r_pow(l - 1_i32) * inv_r
+        end do
+        do lm = 1_i32, nylm
+          y_ext(lm, n_out) = r_pow(bk%lm_l(lm)) * ylm(lm)
+        end do
+      else
+        call beta_interior_panel_weights(bk, rr / r_beta, ip_hit, w_in, w_out)
+        term = 0.0_dp
+        do k = 1_i32, k_act
+          kk   = k_list(k)
+          vb_v = eval_beta_pot_interior(bk, r_beta, rr / r_beta, ylm, ip_hit, w_in, w_out, &
+                                        flm_all(:, :, kk), pref_in_all(:, :, kk), suff_out_all(:, :, kk))
+          term = term + w_act(k) * (w_e(j) * fe_mat(j, k)) * vb_v
+        end do
+        j_mat(sb_slot, se) = j_mat(sb_slot, se) + term
+        j_mat(se, sb_slot) = j_mat(se, sb_slot) + term
+      end if
+    end do
+
+    if (n_out > 0_i32) then
+      allocate(mom_act(nylm, k_act), vb_ext(n_out, k_act))
+      do k = 1_i32, k_act
+        mom_act(:, k) = w_act(k) * mom_all(:, k_list(k))
+      end do
+      call dgemm('T', 'N', int(n_out), int(k_act), int(nylm), 1.0_dp, &
+                 y_ext, int(nylm), mom_act, int(nylm), 0.0_dp, vb_ext, int(n_out))
+      do io = 1_i32, n_out
+        j  = out_j(io)
+        se = out_se(io)
+        term = 0.0_dp
+        do k = 1_i32, k_act
+          term = term + fe_mat(j, k) * vb_ext(io, k)
+        end do
+        term = w_e(j) * term
+        j_mat(sb_slot, se) = j_mat(sb_slot, se) + term
+        j_mat(se, sb_slot) = j_mat(se, sb_slot) + term
+      end do
+      deallocate(mom_act, vb_ext)
+    end if
+
+    deallocate(out_j, out_se, y_ext)
+  end subroutine beta_sphere_ext_coulomb_prepped_batch
+
+  ! Exact single-density beta-sphere <-> external cell Coulomb from precomputed (flm, pref_in, suff_out, mom)
+  pure subroutine beta_sphere_ext_coulomb_prepped_single(bk, center, r_beta, &
+                                                         flm_f, pf_in, pf_out, mf, &
+                                                         flm_g, pg_in, pg_out, mg, &
+                                                         n_ext, x_e, w_e, f_e, g_e, slot_e, sb_slot, j_mat)
+    type(beta_coulomb_kernel_t), intent(in)    :: bk
+    real(dp),                    intent(in)    :: center(3), r_beta
+    real(dp),                    intent(in)    :: flm_f(:, :), pf_in(:, :), pf_out(:, :), mf(:)
+    real(dp),                    intent(in)    :: flm_g(:, :), pg_in(:, :), pg_out(:, :), mg(:)
     integer(i32),                intent(in)    :: n_ext, slot_e(n_ext), sb_slot
     real(dp),                    intent(in)    :: x_e(3, n_ext), w_e(n_ext), f_e(n_ext), g_e(n_ext)
     real(dp),                    intent(inout) :: j_mat(:,:)
 
-    real(dp) :: flm_f(bk%nylm, bk%n_rad), flm_g(bk%nylm, bk%n_rad)
-    real(dp) :: pf_in(bk%nylm, bk%n_pan), pf_out(bk%nylm, bk%n_pan)
-    real(dp) :: pg_in(bk%nylm, bk%n_pan), pg_out(bk%nylm, bk%n_pan)
-    real(dp) :: mf(bk%nylm), mg(bk%nylm), ylm(bk%nylm)
-    real(dp) :: w_in(bk%p_gl, 0:bk%lmax), w_out(bk%p_gl, 0:bk%lmax)
+    real(dp) :: ylm(bk%nylm), w_in(bk%p_gl, 0:bk%lmax), w_out(bk%p_gl, 0:bk%lmax)
     real(dp) :: d(3), rr, inv_r, r_pow(0:bk%lmax), vb_f, vb_g
-    integer(i32) :: j, lm, l, se, ip_hit, n
-
-    n = bk%npts
-    call beta_prep_potential(bk, r_beta, f_b(1:n), flm_f, pf_in, pf_out, mf)
-    call beta_prep_potential(bk, r_beta, g_b(1:n), flm_g, pg_in, pg_out, mg)
+    integer(i32) :: j, lm, l, se, ip_hit
 
     do j = 1_i32, n_ext
       se = slot_e(j)
@@ -965,15 +1077,13 @@ contains
       j_mat(sb_slot, se) = j_mat(sb_slot, se) + w_e(j) * g_e(j) * vb_f
       j_mat(se, sb_slot) = j_mat(se, sb_slot) + w_e(j) * f_e(j) * vb_g
     end do
-  end subroutine beta_sphere_ext_coulomb_mat
+  end subroutine beta_sphere_ext_coulomb_prepped_single
 
-  ! Fused (continuous - discrete) beta-sphere <-> touching cell correction (interior + exterior)
-  pure subroutine beta_sphere_ext_coulomb_diff_mat(bk, center, r_beta, x_b, w_b, f_b, g_b, &
-                                                   n_ext, x_e, w_e, f_e, g_e, slot_e, sb_slot, &
-                                                   j_mat)
+  ! Exact Coulomb integral (Direct, interior + exterior) between beta-sphere and any cell
+  pure subroutine beta_sphere_ext_coulomb_mat(bk, center, r_beta, f_b, g_b, &
+                                              n_ext, x_e, w_e, f_e, g_e, slot_e, sb_slot, j_mat)
     type(beta_coulomb_kernel_t), intent(in)    :: bk
-    real(dp),                    intent(in)    :: center(3), r_beta
-    real(dp),                    intent(in)    :: x_b(:,:), w_b(:), f_b(:), g_b(:)
+    real(dp),                    intent(in)    :: center(3), r_beta, f_b(:), g_b(:)
     integer(i32),                intent(in)    :: n_ext, slot_e(n_ext), sb_slot
     real(dp),                    intent(in)    :: x_e(3, n_ext), w_e(n_ext), f_e(n_ext), g_e(n_ext)
     real(dp),                    intent(inout) :: j_mat(:,:)
@@ -981,135 +1091,16 @@ contains
     real(dp) :: flm_f(bk%nylm, bk%n_rad), flm_g(bk%nylm, bk%n_rad)
     real(dp) :: pf_in(bk%nylm, bk%n_pan), pf_out(bk%nylm, bk%n_pan)
     real(dp) :: pg_in(bk%nylm, bk%n_pan), pg_out(bk%nylm, bk%n_pan)
-    real(dp) :: mf(bk%nylm), mg(bk%nylm), ylm(bk%nylm), wf_b(bk%npts), wg_b(bk%npts)
-    real(dp) :: w_in(bk%p_gl, 0:bk%lmax), w_out(bk%p_gl, 0:bk%lmax)
-    real(dp) :: d(3), rr, inv_r, r_pow(0:bk%lmax), vb_f, vb_g, disc_f, disc_g, dx, dy, dz, r
-    integer(i32) :: i, j, lm, l, se, ip_hit, n
+    real(dp) :: mf(bk%nylm), mg(bk%nylm)
+    integer(i32) :: n
 
     n = bk%npts
     call beta_prep_potential(bk, r_beta, f_b(1:n), flm_f, pf_in, pf_out, mf)
     call beta_prep_potential(bk, r_beta, g_b(1:n), flm_g, pg_in, pg_out, mg)
-    wf_b = w_b(1:n) * f_b(1:n)
-    wg_b = w_b(1:n) * g_b(1:n)
-
-    do j = 1_i32, n_ext
-      se = slot_e(j)
-      if (se <= 0_i32 .or. abs(w_e(j)) <= 1.0e-30_dp) cycle
-      d  = x_e(:, j) - center
-      rr = sqrt(d(1)*d(1) + d(2)*d(2) + d(3)*d(3))
-      if (rr <= 1.0e-15_dp) cycle
-      inv_r = 1.0_dp / rr
-      call eval_real_ylm(bk%lmax, d * inv_r, ylm)
-      if (rr >= r_beta) then
-        r_pow(0) = inv_r
-        do l = 1_i32, bk%lmax
-          r_pow(l) = r_pow(l - 1_i32) * inv_r
-        end do
-        vb_f = 0.0_dp; vb_g = 0.0_dp
-        do lm = 1_i32, bk%nylm
-          l    = bk%lm_l(lm)
-          vb_f = vb_f + r_pow(l) * ylm(lm) * mf(lm)
-          vb_g = vb_g + r_pow(l) * ylm(lm) * mg(lm)
-        end do
-      else
-        call beta_interior_panel_weights(bk, rr / r_beta, ip_hit, w_in, w_out)
-        vb_f = eval_beta_pot_interior(bk, r_beta, rr / r_beta, ylm, ip_hit, w_in, w_out, &
-                                      flm_f, pf_in, pf_out)
-        vb_g = eval_beta_pot_interior(bk, r_beta, rr / r_beta, ylm, ip_hit, w_in, w_out, &
-                                      flm_g, pg_in, pg_out)
-      end if
-      disc_f = 0.0_dp; disc_g = 0.0_dp
-      do i = 1_i32, n
-        dx = x_e(1, j) - x_b(1, i)
-        dy = x_e(2, j) - x_b(2, i)
-        dz = x_e(3, j) - x_b(3, i)
-        r  = sqrt(dx*dx + dy*dy + dz*dz)
-        if (r > 1.0e-15_dp) then
-          inv_r  = 1.0_dp / r
-          disc_f = disc_f + wf_b(i) * inv_r
-          disc_g = disc_g + wg_b(i) * inv_r
-        end if
-      end do
-      j_mat(sb_slot, se) = j_mat(sb_slot, se) + (w_e(j) * g_e(j)) * (vb_f - disc_f)
-      j_mat(se, sb_slot) = j_mat(se, sb_slot) + (w_e(j) * f_e(j)) * (vb_g - disc_g)
-    end do
-  end subroutine beta_sphere_ext_coulomb_diff_mat
-
-  ! Batched fused (continuous - discrete) beta-sphere <-> touching cell for K symmetric pairs
-  pure subroutine beta_sphere_ext_coulomb_diff_batch(bk, center, r_beta, x_b, w_b, &
-                                                     n_ext, x_e, w_e, slot_e, sb_slot, &
-                                                     k_act, fb_mat, fe_mat, w_act, j_mat)
-    type(beta_coulomb_kernel_t), intent(in)    :: bk
-    real(dp),                    intent(in)    :: center(3), r_beta
-    real(dp),                    intent(in)    :: x_b(:,:), w_b(:)
-    integer(i32),                intent(in)    :: n_ext, slot_e(n_ext), sb_slot, k_act
-    real(dp),                    intent(in)    :: x_e(3, n_ext), w_e(n_ext)
-    real(dp),                    intent(in)    :: fb_mat(:,:), fe_mat(n_ext, k_act), w_act(k_act)
-    real(dp),                    intent(inout) :: j_mat(:,:)
-
-    real(dp) :: flm(bk%nylm, bk%n_rad, k_act)
-    real(dp) :: pref_in(bk%nylm, bk%n_pan, k_act), suff_out(bk%nylm, bk%n_pan, k_act)
-    real(dp) :: mom(bk%nylm, k_act), wf_b(bk%npts, k_act), ylm(bk%nylm)
-    real(dp) :: w_in(bk%p_gl, 0:bk%lmax), w_out(bk%p_gl, 0:bk%lmax)
-    real(dp) :: d(3), rr, inv_r, r_pow(0:bk%lmax), vb_k(k_act), disc_k(k_act), dx, dy, dz, r, term
-    integer(i32) :: i, j, k, lm, l, se, ip_hit, n
-
-    n = bk%npts
-    do k = 1_i32, k_act
-      call beta_prep_potential(bk, r_beta, fb_mat(1:n, k), flm(:, :, k), &
-                               pref_in(:, :, k), suff_out(:, :, k), mom(:, k))
-      wf_b(:, k) = w_b(1:n) * fb_mat(1:n, k)
-    end do
-
-    do j = 1_i32, n_ext
-      se = slot_e(j)
-      if (se <= 0_i32 .or. abs(w_e(j)) <= 1.0e-30_dp) cycle
-      d  = x_e(:, j) - center
-      rr = sqrt(d(1)*d(1) + d(2)*d(2) + d(3)*d(3))
-      if (rr <= 1.0e-15_dp) cycle
-      inv_r = 1.0_dp / rr
-      call eval_real_ylm(bk%lmax, d * inv_r, ylm)
-      if (rr >= r_beta) then
-        r_pow(0) = inv_r
-        do l = 1_i32, bk%lmax
-          r_pow(l) = r_pow(l - 1_i32) * inv_r
-        end do
-        vb_k = 0.0_dp
-        do lm = 1_i32, bk%nylm
-          l = bk%lm_l(lm)
-          do k = 1_i32, k_act
-            vb_k(k) = vb_k(k) + r_pow(l) * ylm(lm) * mom(lm, k)
-          end do
-        end do
-      else
-        call beta_interior_panel_weights(bk, rr / r_beta, ip_hit, w_in, w_out)
-        do k = 1_i32, k_act
-          vb_k(k) = eval_beta_pot_interior(bk, r_beta, rr / r_beta, ylm, ip_hit, w_in, w_out, &
-                                           flm(:, :, k), pref_in(:, :, k), suff_out(:, :, k))
-        end do
-      end if
-
-      disc_k = 0.0_dp
-      do i = 1_i32, n
-        dx = x_e(1, j) - x_b(1, i)
-        dy = x_e(2, j) - x_b(2, i)
-        dz = x_e(3, j) - x_b(3, i)
-        r  = sqrt(dx*dx + dy*dy + dz*dz)
-        if (r > 1.0e-15_dp) then
-          inv_r = 1.0_dp / r
-          do k = 1_i32, k_act
-            disc_k(k) = disc_k(k) + wf_b(i, k) * inv_r
-          end do
-        end if
-      end do
-
-      term = 0.0_dp
-      do k = 1_i32, k_act
-        term = term + w_act(k) * (w_e(j) * fe_mat(j, k)) * (vb_k(k) - disc_k(k))
-      end do
-      j_mat(sb_slot, se) = j_mat(sb_slot, se) + term
-      j_mat(se, sb_slot) = j_mat(se, sb_slot) + term
-    end do
-  end subroutine beta_sphere_ext_coulomb_diff_batch
+    call beta_sphere_ext_coulomb_prepped_single(bk, center, r_beta, &
+                                                flm_f, pf_in, pf_out, mf, &
+                                                flm_g, pg_in, pg_out, mg, &
+                                                n_ext, x_e, w_e, f_e, g_e, slot_e, sb_slot, j_mat)
+  end subroutine beta_sphere_ext_coulomb_mat
 
 end module librsbint_beta_sphere

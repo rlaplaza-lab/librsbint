@@ -7,10 +7,9 @@ program test_hf_exchange
   use librsbint_partition,        only: partition_t, IMPLICIT_CUBE, partition_make_implicit
   use librsbint_adaptive,         only: quadrature_t, build_adaptive_quadrature
   use librsbint_coulomb_direct,   only: compute_direct_coulomb_matrix
-  use librsbint_fmm_adapter,      only: fmm3d_is_available
   use librsbint_orbital_products, only: compute_basin_overlaps_and_deloc
   use librsbint_exchange_hf,      only: compute_hf_exchange_matrix, &
-                                        COULOMB_BACKEND_DIRECT, COULOMB_BACKEND_FMM
+                                        COULOMB_BACKEND_DIRECT, COULOMB_BACKEND_OCTREE_FMM
   use librsbint_test_utils,       only: assert_ok, make_1s_atom_state
   implicit none
 
@@ -73,13 +72,11 @@ program test_hf_exchange
     error stop "He localization index /= 2"
   end if
 
-  ! 3. FMM3D exchange agrees with Direct exchange
-  if (fmm3d_is_available()) then
-    call compute_hf_exchange_matrix(quad, bas, st_he, bid1, 1_i32, x1_fmm, err, &
-                                    backend=COULOMB_BACKEND_FMM, eps_fmm=1.0e-8_dp)
-    call assert_ok(err, "FMM exchange")
-    if (abs(x1_fmm(1, 1) - x1(1, 1)) > 1.0e-6_dp) error stop "FMM vs Direct exchange mismatch"
-  end if
+  ! 3. Native Cell-FMM exchange agrees with Direct exchange
+  call compute_hf_exchange_matrix(quad, bas, st_he, bid1, 1_i32, x1_fmm, err, &
+                                  backend=COULOMB_BACKEND_OCTREE_FMM, eps_fmm=1.0e-8_dp)
+  call assert_ok(err, "Cell-FMM exchange")
+  if (abs(x1_fmm(1, 1) - x1(1, 1)) > 1.0e-6_dp) error stop "Cell-FMM vs Direct exchange mismatch"
 
   ! 4. Fractional occupation rejected explicitly by default
   call make_1s_atom_state(0.8_dp, 0.5_dp, 0.0_dp, .false., bas, st_frac, err)

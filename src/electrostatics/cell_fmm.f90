@@ -1,19 +1,21 @@
 module librsbint_cell_fmm
   use librsbint_kinds,            only: dp, i32, i64
   use librsbint_errors,           only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
-  use librsbint_utils,            only: dgemm, build_point_slot_map
+  use librsbint_utils,            only: dgemm, build_point_slot_map, grow_i32
   use librsbint_cell,             only: octree_cell_t, CELL_STATE_INTERIOR, CELL_KIND_CUBE, &
                                         CELL_KIND_BETA_SPHERE, CELL_KIND_CUBE_EXCISED
   use librsbint_gauss_rules,      only: gauss_legendre_01
   use librsbint_beta_sphere,      only: BETA_N_TIERS, beta_tier_from_npts, &
+                                        beta_prep_potential, beta_prep_potential_batch, &
                                         beta_sphere_self_coulomb_cont, &
-                                        beta_sphere_self_coulomb_cont_batch, &
-                                        beta_sphere_ext_coulomb_mat, &
-                                        beta_sphere_ext_coulomb_cont_batch
+                                        beta_sphere_self_coulomb_prepped_batch, &
+                                        beta_sphere_ext_coulomb_prepped_single, &
+                                        beta_sphere_ext_coulomb_prepped_batch
   use librsbint_adaptive,         only: quadrature_t
-  use librsbint_multipole_basins, only: eval_regular_solid_harmonics, eval_irregular_solid_harmonics
+  use librsbint_multipole_basins, only: eval_regular_solid_harmonics
   use librsbint_nearfield,        only: nearfield_kernel_t, nearfield_kernel_init, cells_are_near, &
                                         offset_to_oid, eval_cross_level_cont_both, &
+                                        eval_cross_level_cont_batch, &
                                         accum_cube_pair_multibasin, accum_cube_pair_multibasin_batch, &
                                         eval_excised_pair_cont_single, eval_excised_pair_cont_batch
   use librsbint_omp_utils,        only: omp_max_threads_safe, omp_thread_num_safe
@@ -40,14 +42,8 @@ module librsbint_cell_fmm
     integer(i32) :: n_lm_full     = 0_i32
     real(dp)     :: theta         = 0.58_dp
 
-    ! PBC-ready hooks (active when periodic lattice sums are enabled)
-    logical      :: is_periodic        = .false.
-    real(dp)     :: lattice_vecs(3, 3) = 0.0_dp
-    complex(dp), allocatable :: periodic_m2l(:,:)
-
     ! Spatial octree hierarchy over quad%cells(1:ncells)
     integer(i32), allocatable :: perm_cells(:)     ! (ncells)
-    integer(i32), allocatable :: node_parent(:)    ! (n_nodes)
     integer(i32), allocatable :: node_nchild(:)    ! (n_nodes)
     integer(i32), allocatable :: node_child(:,:)   ! (8, n_nodes)
     integer(i32), allocatable :: node_cstart(:)    ! (n_nodes)
@@ -88,19 +84,26 @@ module librsbint_cell_fmm
     real(dp),     allocatable :: m_d2_invr(:,:,:)  ! (npts_cube, npts_cube, 6)
     integer(i32), allocatable :: perm_d2(:,:)      ! (npts_cube, 125)
     integer(i32)              :: d2_kind_of_oid(125) = 0_i32
+
+    ! Precomputed O(p^3) Z-axis coaxial rotation M2L tables
+    real(dp), allocatable :: scale_pos(:)          ! (n_lm_pos): sqrt((l+m)!(l-m)!)
+    real(dp), allocatable :: coax_c(:,:,:)         ! (0:lmax, 0:lmax, 0:lmax)
+    real(dp), allocatable :: w_sqrt_binom(:,:)     ! (1:lmax, -lmax:lmax)
+    real(dp), allocatable :: w_c0(:,:,:)           ! (1:lmax, 0:lmax, -lmax:lmax)
+    real(dp), allocatable :: w_cm(:,:,:)           ! (1:lmax, 0:lmax, -lmax:lmax)
+    real(dp), allocatable :: w_cp(:,:,:)           ! (1:lmax, 0:lmax, -lmax:lmax)
   end type cell_fmm_tree_t
+
+  type :: beta_prep_cache_t
+    integer(i32) :: tier = 0_i32
+    real(dp), allocatable :: flm(:,:,:), pref_in(:,:,:), suff_out(:,:,:), mom(:,:)
+    real(dp), allocatable :: flm_g(:,:), pref_in_g(:,:), suff_out_g(:,:), mom_g(:)
+  end type beta_prep_cache_t
 
   public :: cell_fmm_tree_build, cell_fmm_tree_destroy
   public :: compute_cell_fmm_coulomb_matrix, compute_cell_fmm_pair_batch_coulomb
 
 contains
-
-  ! Isolated displacement helper (PBC minimum-image hook point)
-  pure function disp_vec(r_src, r_tgt) result(d)
-    real(dp), intent(in) :: r_src(3), r_tgt(3)
-    real(dp) :: d(3)
-    d = r_src - r_tgt
-  end function disp_vec
 
   pure integer(i32) function flat_pos(l, m) result(idx)
     integer(i32), intent(in) :: l, m
@@ -117,14 +120,75 @@ contains
     oid = (dx + 2_i32) + 5_i32 * (dy + 2_i32) + 25_i32 * (dz + 2_i32) + 1_i32
   end function offset_d2_to_oid
 
-  subroutine grow_i32(arr, old_n, new_n)
-    integer(i32), allocatable, intent(inout) :: arr(:)
-    integer(i32), intent(in) :: old_n, new_n
-    integer(i32), allocatable :: tmp(:)
-    allocate(tmp(new_n))
-    if (old_n > 0_i32) tmp(1:old_n) = arr(1:old_n)
-    call move_alloc(tmp, arr)
-  end subroutine grow_i32
+  subroutine init_coaxial_m2l_tables(lmax, lsum, scale_pos, coax_c, w_sqrt_binom, w_c0, w_cm, w_cp)
+    integer(i32), intent(in) :: lmax, lsum
+    real(dp), allocatable, intent(out) :: scale_pos(:), coax_c(:,:,:)
+    real(dp), allocatable, intent(out) :: w_sqrt_binom(:,:), w_c0(:,:,:), w_cm(:,:,:), w_cp(:,:,:)
+
+    integer(i32) :: n_pos, max_f, i, l, m, j, k, idx
+    real(dp) :: sgn, denom, num_c
+    real(dp), allocatable :: fact(:), sfact(:)
+
+    n_pos = (lmax + 1_i32) * (lmax + 2_i32) / 2_i32
+    max_f = max(2_i32 * lmax, lsum)
+    allocate(fact(0:max_f), sfact(0:max_f), &
+             scale_pos(n_pos), coax_c(0:lmax, 0:lmax, 0:lmax), &
+             w_sqrt_binom(1:lmax, -lmax:lmax), &
+             w_c0(1:lmax, 0:lmax, -lmax:lmax), &
+             w_cm(1:lmax, 0:lmax, -lmax:lmax), &
+             w_cp(1:lmax, 0:lmax, -lmax:lmax))
+
+    fact(0) = 1.0_dp
+    do i = 1_i32, max_f
+      fact(i) = fact(i - 1_i32) * real(i, dp)
+    end do
+    sfact = sqrt(fact)
+
+    idx = 0_i32
+    do l = 0_i32, lmax
+      do m = 0_i32, l
+        idx = idx + 1_i32
+        scale_pos(idx) = sfact(l + m) * sfact(l - m)
+      end do
+    end do
+
+    coax_c = 0.0_dp
+    do l = 0_i32, lmax
+      do j = 0_i32, min(lmax, lsum - l)
+        do m = 0_i32, min(l, j)
+          sgn = merge(-1.0_dp, 1.0_dp, mod(j + m, 2_i32) == 1_i32)
+          num_c = fact(l + j) / (sfact(l + m) * sfact(l - m) * sfact(j + m) * sfact(j - m))
+          coax_c(l, j, m) = sgn * num_c
+        end do
+      end do
+    end do
+
+    w_sqrt_binom = 0.0_dp
+    w_c0 = 0.0_dp
+    w_cm = 0.0_dp
+    w_cp = 0.0_dp
+    do l = 1_i32, lmax
+      do k = -l, l
+        w_sqrt_binom(l, k) = sfact(2_i32 * l) / (sfact(l + k) * sfact(l - k))
+      end do
+      do m = 0_i32, l - 1_i32
+        denom = sqrt(real((l + m) * (l - m), dp))
+        do k = -l, l
+          if (abs(k) < l) then
+            w_c0(l, m, k) = sqrt(real((l + k) * (l - k), dp)) / denom
+          end if
+          if (l + k >= 2_i32) then
+            w_cm(l, m, k) = -0.5_dp * sqrt(real((l + k) * (l + k - 1_i32), dp)) / denom
+          end if
+          if (l - k >= 2_i32) then
+            w_cp(l, m, k) =  0.5_dp * sqrt(real((l - k) * (l - k - 1_i32), dp)) / denom
+          end if
+        end do
+      end do
+    end do
+
+    deallocate(fact, sfact)
+  end subroutine init_coaxial_m2l_tables
 
   subroutine choose_fmm_params(eps_fmm, lmax, lsum, theta)
     real(dp),     intent(in)  :: eps_fmm
@@ -132,8 +196,8 @@ contains
     real(dp),     intent(out) :: theta
     if (eps_fmm >= 4.0e-6_dp) then
       lmax  = 8_i32
-      lsum  = 11_i32
-      theta = 0.58_dp
+      lsum  = 12_i32
+      theta = 0.56_dp
     else if (eps_fmm >= 4.0e-8_dp) then
       lmax  = 10_i32
       lsum  = 13_i32
@@ -151,9 +215,7 @@ contains
     tree%ncells = 0_i32; tree%n_nodes = 0_i32; tree%n_leaves = 0_i32; tree%n_levels = 0_i32
     tree%n_far_dir = 0_i32; tree%n_near_same = 0_i32; tree%n_near_beta = 0_i32
     tree%n_near_gen = 0_i32; tree%n_mid_d2 = 0_i32; tree%n_mid_gen = 0_i32
-    if (allocated(tree%periodic_m2l))   deallocate(tree%periodic_m2l)
     if (allocated(tree%perm_cells))     deallocate(tree%perm_cells)
-    if (allocated(tree%node_parent))    deallocate(tree%node_parent)
     if (allocated(tree%node_nchild))    deallocate(tree%node_nchild)
     if (allocated(tree%node_child))     deallocate(tree%node_child)
     if (allocated(tree%node_cstart))    deallocate(tree%node_cstart)
@@ -186,6 +248,12 @@ contains
     if (allocated(tree%lm_pos_l))       deallocate(tree%lm_pos_l)
     if (allocated(tree%m_d2_invr))      deallocate(tree%m_d2_invr)
     if (allocated(tree%perm_d2))        deallocate(tree%perm_d2)
+    if (allocated(tree%scale_pos))      deallocate(tree%scale_pos)
+    if (allocated(tree%coax_c))         deallocate(tree%coax_c)
+    if (allocated(tree%w_sqrt_binom))   deallocate(tree%w_sqrt_binom)
+    if (allocated(tree%w_c0))           deallocate(tree%w_c0)
+    if (allocated(tree%w_cm))           deallocate(tree%w_cm)
+    if (allocated(tree%w_cp))           deallocate(tree%w_cp)
   end subroutine cell_fmm_tree_destroy
 
   subroutine init_unit_cube_tables(order, lmax, p2m_unit, lm_pos_l, m_d2_invr, perm_d2, d2_kind_of_oid)
@@ -311,7 +379,7 @@ contains
     integer(i32) :: cap_far, n_far, cap_ns, cap_nb, cap_ng, cap_d2, cap_mg, ip, na, nb
     integer(i64) :: p0, p1, q
     real(dp) :: pmin(3), pmax(3), ctr(3), r2, d2
-    integer(i32), allocatable :: n_parent(:), n_nchild(:), n_child(:,:), n_cs(:), n_ce(:)
+    integer(i32), allocatable :: n_nchild(:), n_child(:,:), n_cs(:), n_ce(:)
     logical,      allocatable :: n_leaf(:)
     real(dp),     allocatable :: n_ctr(:,:), n_rad(:)
     integer(i32), allocatable :: far_u(:), far_v(:), deg(:), cur(:)
@@ -335,6 +403,8 @@ contains
 
     call init_unit_cube_tables(tree%rule_order, tree%lmax, tree%p2m_unit, tree%lm_pos_l, &
                                tree%m_d2_invr, tree%perm_d2, tree%d2_kind_of_oid)
+    call init_coaxial_m2l_tables(tree%lmax, tree%lsum, tree%scale_pos, tree%coax_c, &
+                                 tree%w_sqrt_binom, tree%w_c0, tree%w_cm, tree%w_cp)
 
     allocate(tree%cell_is_intact(nc), tree%cell_ctr(3, nc), tree%cell_rad(nc), tree%perm_cells(nc))
     do ic = 1_i32, nc
@@ -377,18 +447,16 @@ contains
 
     ! 1. Build recursive spatial octree over quad%cells
     cap_nodes = max(16_i32, 4_i32 * nc)
-    allocate(n_parent(cap_nodes), n_nchild(cap_nodes), n_child(8, cap_nodes), &
+    allocate(n_nchild(cap_nodes), n_child(8, cap_nodes), &
              n_cs(cap_nodes), n_ce(cap_nodes), n_leaf(cap_nodes), &
              n_ctr(3, cap_nodes), n_rad(cap_nodes))
     nn = 1_i32
-    n_parent(1) = 0_i32
     call build_node_rec(1_i32, 1_i32, nc, 0_i32)
 
     tree%n_nodes = nn
-    allocate(tree%node_parent(nn), tree%node_nchild(nn), tree%node_child(8, nn), &
+    allocate(tree%node_nchild(nn), tree%node_child(8, nn), &
              tree%node_cstart(nn), tree%node_cend(nn), tree%node_is_leaf(nn), &
              tree%node_ctr(3, nn), tree%node_rad(nn), tree%bfs_order(nn))
-    tree%node_parent  = n_parent(1:nn)
     tree%node_nchild  = n_nchild(1:nn)
     tree%node_child   = n_child(:, 1:nn)
     tree%node_cstart  = n_cs(1:nn)
@@ -396,7 +464,7 @@ contains
     tree%node_is_leaf = n_leaf(1:nn)
     tree%node_ctr     = n_ctr(:, 1:nn)
     tree%node_rad     = n_rad(1:nn)
-    deallocate(n_parent, n_nchild, n_child, n_cs, n_ce, n_leaf, n_ctr, n_rad)
+    deallocate(n_nchild, n_child, n_cs, n_ce, n_leaf, n_ctr, n_rad)
 
     ! BFS topological ordering by tree level & leaf list
     allocate(tree%level_off(MAX_TREE_DEPTH + 3_i32))
@@ -522,7 +590,6 @@ contains
       real(dp),     allocatable :: tr1(:), tr2(:,:)
       if (req <= cap_nodes) return
       new_cap = max(req, 2_i32 * cap_nodes)
-      call grow_i32(n_parent, nn, new_cap)
       call grow_i32(n_nchild, nn, new_cap)
       call grow_i32(n_cs, nn, new_cap)
       call grow_i32(n_ce, nn, new_cap)
@@ -627,7 +694,6 @@ contains
         if (cnt_b(oct) == 0_i32) cycle
         nn = nn + 1_i32
         ch_id = nn
-        n_parent(ch_id) = id
         n_nchild(id) = n_nchild(id) + 1_i32
         n_child(n_nchild(id), id) = ch_id
         call build_node_rec(ch_id, off_b(oct), off_b(oct) + cnt_b(oct) - 1_i32, depth + 1_i32)
@@ -735,7 +801,7 @@ contains
       integer(i32) :: ia, ib, c1, c2
 
       if (a /= b) then
-        dv   = disp_vec(tree%node_ctr(:, b), tree%node_ctr(:, a))
+        dv   = tree%node_ctr(:, b) - tree%node_ctr(:, a)
         dist = sqrt(dv(1)*dv(1) + dv(2)*dv(2) + dv(3)*dv(3))
         if (dist > 1.0e-14_dp .and. tree%node_rad(a) + tree%node_rad(b) <= tree%theta * dist) then
           if (n_far == cap_far) then
@@ -779,6 +845,276 @@ contains
     end subroutine traverse_dual_rec
   end subroutine cell_fmm_tree_build
 
+  ! O(p^3) Z-axis coaxial rotation M2L for n_av active vectors simultaneously:
+  !   Accumulates into lr(v, 1:n_pos), li(v, 1:n_pos) from pre-scaled mr(v, 1:n_pos, nb), mi(v, 1:n_pos, nb).
+  pure subroutine m2l_coaxial_rotate(tree, nv, n_av, v_act, dv, mr_nb, mi_nb, lr, li)
+    type(cell_fmm_tree_t), intent(in)    :: tree
+    integer(i32),          intent(in)    :: nv, n_av, v_act(nv)
+    real(dp),              intent(in)    :: dv(3)
+    real(dp),              intent(in)    :: mr_nb(nv, tree%n_lm_pos), mi_nb(nv, tree%n_lm_pos)
+    real(dp),              intent(inout) :: lr(nv, tree%n_lm_pos), li(nv, tree%n_lm_pos)
+
+    integer(i32) :: ll, ls, l, m, k, j, j_hi, m_hi, iv, v, idx
+    real(dp) :: r2, r, inv_r, rho, cth, sth, cphi, sphi, ch, sh, sgn_k, fac, uval, sc, ss
+    real(dp) :: cphi_k(0:tree%lmax), sphi_k(0:tree%lmax), r_inv_pow(0:tree%lsum + 1_i32)
+    real(dp) :: ch_pow(0:2_i32 * tree%lmax), sh_pow(0:2_i32 * tree%lmax)
+    real(dp) :: w_mat(0:tree%lmax, 0:tree%lmax, -(tree%lmax + 1_i32):(tree%lmax + 1_i32))
+    real(dp) :: up(0:tree%lmax, 0:tree%lmax, 1:tree%lmax)
+    real(dp) :: um(1:tree%lmax, 1:tree%lmax, 1:tree%lmax)
+    real(dp) :: tr(n_av, 0:tree%lmax, 0:tree%lmax), ti(n_av, 1:tree%lmax, 0:tree%lmax)
+    real(dp) :: mr_rot(n_av, 0:tree%lmax, 0:tree%lmax), mi_rot(n_av, 1:tree%lmax, 0:tree%lmax)
+    real(dp) :: lr_rot(n_av, 0:tree%lmax, 0:tree%lmax), li_rot(n_av, 1:tree%lmax, 0:tree%lmax)
+    real(dp) :: ar(n_av), ai(n_av)
+
+    ll = tree%lmax
+    ls = tree%lsum
+    r2 = dv(1)*dv(1) + dv(2)*dv(2) + dv(3)*dv(3)
+    if (r2 <= 1.0e-30_dp) return
+    r     = sqrt(r2)
+    inv_r = 1.0_dp / r
+
+    r_inv_pow(0) = 1.0_dp
+    do l = 1_i32, ls + 1_i32
+      r_inv_pow(l) = r_inv_pow(l - 1_i32) * inv_r
+    end do
+
+    rho = sqrt(dv(1)*dv(1) + dv(2)*dv(2))
+
+    ! Fast path when dv is aligned with +z (theta = 0: no rotation required!)
+    if (rho <= 1.0e-15_dp * r .and. dv(3) >= 0.0_dp) then
+      do l = 0_i32, ll
+        idx = flat_pos(l, 0_i32)
+        do iv = 1_i32, n_av
+          mr_rot(iv, 0, l) = mr_nb(v_act(iv), idx)
+        end do
+        do m = 1_i32, l
+          idx = flat_pos(l, m)
+          do iv = 1_i32, n_av
+            v = v_act(iv)
+            mr_rot(iv, m, l) = mr_nb(v, idx)
+            mi_rot(iv, m, l) = mi_nb(v, idx)
+          end do
+        end do
+      end do
+
+      do l = 0_i32, ll
+        j_hi = min(ll, ls - l)
+        ar = 0.0_dp
+        do j = 0_i32, j_hi
+          fac = tree%coax_c(l, j, 0) * r_inv_pow(l + j + 1_i32)
+          do iv = 1_i32, n_av
+            ar(iv) = ar(iv) + fac * mr_rot(iv, 0, j)
+          end do
+        end do
+        idx = flat_pos(l, 0_i32)
+        sc  = tree%scale_pos(idx)
+        do iv = 1_i32, n_av
+          v = v_act(iv)
+          lr(v, idx) = lr(v, idx) + sc * ar(iv)
+        end do
+
+        m_hi = min(l, j_hi)
+        do m = 1_i32, m_hi
+          ar = 0.0_dp
+          ai = 0.0_dp
+          do j = m, j_hi
+            fac = tree%coax_c(l, j, m) * r_inv_pow(l + j + 1_i32)
+            do iv = 1_i32, n_av
+              ar(iv) = ar(iv) + fac * mr_rot(iv, m, j)
+              ai(iv) = ai(iv) - fac * mi_rot(iv, m, j)
+            end do
+          end do
+          idx = flat_pos(l, m)
+          sc  = tree%scale_pos(idx)
+          do iv = 1_i32, n_av
+            v = v_act(iv)
+            lr(v, idx) = lr(v, idx) + sc * ar(iv)
+            li(v, idx) = li(v, idx) + sc * ai(iv)
+          end do
+        end do
+      end do
+      return
+    end if
+
+    if (rho <= 1.0e-15_dp * r) then
+      cphi = 1.0_dp; sphi = 0.0_dp
+      cth  = -1.0_dp; sth = 0.0_dp
+      ch   = 0.0_dp; sh = 1.0_dp
+    else
+      cphi = dv(1) / rho
+      sphi = dv(2) / rho
+      cth  = max(-1.0_dp, min(1.0_dp, dv(3) * inv_r))
+      sth  = rho * inv_r
+      ch   = sqrt(0.5_dp * max(0.0_dp, 1.0_dp + cth))
+      sh   = sqrt(0.5_dp * max(0.0_dp, 1.0_dp - cth))
+    end if
+
+    cphi_k(0) = 1.0_dp; sphi_k(0) = 0.0_dp
+    do k = 1_i32, ll
+      cphi_k(k) = cphi_k(k - 1_i32) * cphi - sphi_k(k - 1_i32) * sphi
+      sphi_k(k) = sphi_k(k - 1_i32) * cphi + cphi_k(k - 1_i32) * sphi
+    end do
+
+    ch_pow(0) = 1.0_dp; sh_pow(0) = 1.0_dp
+    do k = 1_i32, 2_i32 * ll
+      ch_pow(k) = ch_pow(k - 1_i32) * ch
+      sh_pow(k) = sh_pow(k - 1_i32) * sh
+    end do
+
+    ! Singularity-free upward recurrence for real polar rotation W^l_{m, k}(theta) = d^l_{k, m}(theta)
+    w_mat = 0.0_dp
+    w_mat(0, 0, 0) = 1.0_dp
+    do l = 1_i32, ll
+      do k = -l, l
+        w_mat(l, l, k) = tree%w_sqrt_binom(l, k) * ch_pow(l + k) * sh_pow(l - k)
+      end do
+      do m = 0_i32, l - 1_i32
+        do k = -l, l
+          w_mat(l, m, k) = cth * tree%w_c0(l, m, k) * w_mat(l - 1_i32, m, k) + &
+                           sth * (tree%w_cm(l, m, k) * w_mat(l - 1_i32, m, k - 1_i32) + &
+                                  tree%w_cp(l, m, k) * w_mat(l - 1_i32, m, k + 1_i32))
+        end do
+      end do
+    end do
+
+    ! Step A: Azimuthal forward rotation e^{-i k phi}
+    do l = 0_i32, ll
+      idx = flat_pos(l, 0_i32)
+      do iv = 1_i32, n_av
+        tr(iv, 0, l) = mr_nb(v_act(iv), idx)
+      end do
+      do k = 1_i32, l
+        idx  = flat_pos(l, k)
+        cphi = cphi_k(k)
+        sphi = sphi_k(k)
+        do iv = 1_i32, n_av
+          v = v_act(iv)
+          tr(iv, k, l) =  cphi * mr_nb(v, idx) + sphi * mi_nb(v, idx)
+          ti(iv, k, l) = -sphi * mr_nb(v, idx) + cphi * mi_nb(v, idx)
+        end do
+      end do
+    end do
+
+    ! Step B: Polar forward rotation W^l(theta) using decoupled real/imag half-matrices U^+, U^-
+    mr_rot(:, 0, 0) = tr(:, 0, 0)
+    do l = 1_i32, ll
+      do m = 0_i32, l
+        up(m, 0, l) = w_mat(l, m, 0)
+        do k = 1_i32, l
+          sgn_k = merge(-1.0_dp, 1.0_dp, mod(k, 2_i32) == 1_i32)
+          up(m, k, l) = w_mat(l, m, k) + sgn_k * w_mat(l, m, -k)
+        end do
+      end do
+      do m = 1_i32, l
+        do k = 1_i32, l
+          sgn_k = merge(-1.0_dp, 1.0_dp, mod(k, 2_i32) == 1_i32)
+          um(m, k, l) = w_mat(l, m, k) - sgn_k * w_mat(l, m, -k)
+        end do
+      end do
+
+      do m = 0_i32, l
+        uval = up(m, 0, l)
+        do iv = 1_i32, n_av
+          mr_rot(iv, m, l) = uval * tr(iv, 0, l)
+        end do
+        do k = 1_i32, l
+          uval = up(m, k, l)
+          do iv = 1_i32, n_av
+            mr_rot(iv, m, l) = mr_rot(iv, m, l) + uval * tr(iv, k, l)
+          end do
+        end do
+      end do
+      do m = 1_i32, l
+        mi_rot(:, m, l) = 0.0_dp
+        do k = 1_i32, l
+          uval = um(m, k, l)
+          do iv = 1_i32, n_av
+            mi_rot(iv, m, l) = mi_rot(iv, m, l) + uval * ti(iv, k, l)
+          end do
+        end do
+      end do
+    end do
+
+    ! Step C: Coaxial z-axis translation along +R z_hat (diagonal in m!)
+    do l = 0_i32, ll
+      j_hi = min(ll, ls - l)
+      lr_rot(:, 0, l) = 0.0_dp
+      do j = 0_i32, j_hi
+        fac = tree%coax_c(l, j, 0) * r_inv_pow(l + j + 1_i32)
+        do iv = 1_i32, n_av
+          lr_rot(iv, 0, l) = lr_rot(iv, 0, l) + fac * mr_rot(iv, 0, j)
+        end do
+      end do
+
+      m_hi = min(l, j_hi)
+      do m = 1_i32, m_hi
+        lr_rot(:, m, l) = 0.0_dp
+        li_rot(:, m, l) = 0.0_dp
+        do j = m, j_hi
+          fac = tree%coax_c(l, j, m) * r_inv_pow(l + j + 1_i32)
+          do iv = 1_i32, n_av
+            lr_rot(iv, m, l) = lr_rot(iv, m, l) + fac * mr_rot(iv, m, j)
+            li_rot(iv, m, l) = li_rot(iv, m, l) - fac * mi_rot(iv, m, j)
+          end do
+        end do
+      end do
+      do m = m_hi + 1_i32, l
+        lr_rot(:, m, l) = 0.0_dp
+        li_rot(:, m, l) = 0.0_dp
+      end do
+    end do
+
+    ! Step D: Backward polar rotation (W^l)^T + azimuthal rotation e^{-i k phi} + unscale
+    do iv = 1_i32, n_av
+      v = v_act(iv)
+      lr(v, 1) = lr(v, 1) + lr_rot(iv, 0, 0)
+    end do
+    do l = 1_i32, ll
+      ! k = 0 (real only)
+      uval = up(0, 0, l)
+      do iv = 1_i32, n_av
+        ar(iv) = uval * lr_rot(iv, 0, l)
+      end do
+      do m = 1_i32, l
+        uval = 2.0_dp * up(m, 0, l)
+        do iv = 1_i32, n_av
+          ar(iv) = ar(iv) + uval * lr_rot(iv, m, l)
+        end do
+      end do
+      idx = flat_pos(l, 0_i32)
+      sc  = tree%scale_pos(idx)
+      do iv = 1_i32, n_av
+        v = v_act(iv)
+        lr(v, idx) = lr(v, idx) + sc * ar(iv)
+      end do
+
+      ! k = 1..l
+      do k = 1_i32, l
+        uval = 0.5_dp * up(0, k, l)
+        do iv = 1_i32, n_av
+          ar(iv) = uval * lr_rot(iv, 0, l)
+          ai(iv) = 0.0_dp
+        end do
+        do m = 1_i32, l
+          uval = up(m, k, l)
+          fac  = um(m, k, l)
+          do iv = 1_i32, n_av
+            ar(iv) = ar(iv) + uval * lr_rot(iv, m, l)
+            ai(iv) = ai(iv) + fac  * li_rot(iv, m, l)
+          end do
+        end do
+        idx = flat_pos(l, k)
+        sc  = tree%scale_pos(idx) * cphi_k(k)
+        ss  = tree%scale_pos(idx) * sphi_k(k)
+        do iv = 1_i32, n_av
+          v = v_act(iv)
+          lr(v, idx) = lr(v, idx) + ( sc * ar(iv) + ss * ai(iv))
+          li(v, idx) = li(v, idx) + (-ss * ar(iv) + sc * ai(iv))
+        end do
+      end do
+    end do
+  end subroutine m2l_coaxial_rotate
+
   ! Core upward/M2L/downward solid-harmonic FMM pass for nv simultaneous charge vectors:
   !   Input:  m_pos(1:nv, 1:n_lm_pos, 1:n_nodes) populated at leaves (zeroed at internal nodes)
   !           tgt_vec_act(1:nv, 1:n_nodes) optional target-subtree activity mask (exact pruning!)
@@ -790,28 +1126,23 @@ contains
     complex(dp),           intent(out)   :: l_pos(nv, tree%n_lm_pos, tree%n_nodes)
     logical,               intent(in), optional :: tgt_vec_act_in(nv, tree%n_nodes)
 
-    integer(i32) :: nn, ll, ls, n_pos, n_full, lvl, idx, nd, ch, c_idx, l, m, j, j_hi, k, n, q_m, p_idx
-    integer(i32) :: lm_p, jk_f, na, nb, e0, e1, ie, lj, v, n_av, iv, v1
-    real(dp) :: dv(3), sgn_j, cr, ci, ar1, ai1
+    integer(i32) :: nn, ll, n_pos, n_full, lvl, idx, nd, ch, c_idx, l, m, j, k, n, q_m, p_idx
+    integer(i32) :: lm_p, jk_f, na, nb, e0, e1, ie, v, n_av, iv
+    real(dp) :: dv(3), sc
     complex(dp) :: coef
-    complex(dp), allocatable :: m_full(:,:,:), l_full(:,:,:), reg(:,:), irr(:,:)
-    real(dp),    allocatable :: mr(:,:,:), mi(:,:,:), irr_r(:,:), irr_i(:,:)
-    real(dp),    allocatable :: lr(:,:), li(:,:), ar(:), ai(:), mr_loc(:,:), mi_loc(:,:)
+    complex(dp), allocatable :: m_full_ch(:,:), l_full_nd(:,:), reg(:,:)
+    real(dp),    allocatable :: mr(:,:,:), mi(:,:,:), lr(:,:), li(:,:)
     integer(i32), allocatable :: v_act(:)
     logical,     allocatable :: src_vec_act(:,:), tgt_vec_act(:,:), node_has_m(:), node_has_t(:)
 
     nn     = tree%n_nodes
     ll     = tree%lmax
-    ls     = tree%lsum
     n_pos  = tree%n_lm_pos
     n_full = tree%n_lm_full
 
-    allocate(m_full(nv, n_full, nn), l_full(nv, n_full, nn), &
-             mr(nv, n_full, nn), mi(nv, n_full, nn), &
+    allocate(mr(nv, n_pos, nn), mi(nv, n_pos, nn), &
              src_vec_act(nv, nn), tgt_vec_act(nv, nn), node_has_m(nn), node_has_t(nn))
-    m_full = (0.0_dp, 0.0_dp)
-    l_pos  = (0.0_dp, 0.0_dp)
-    l_full = (0.0_dp, 0.0_dp)
+    l_pos       = (0.0_dp, 0.0_dp)
     src_vec_act = .false.
     node_has_m  = .false.
 
@@ -824,11 +1155,11 @@ contains
       node_has_t(nd) = any(tgt_vec_act(:, nd))
     end do
 
-    ! 1. Level-parallel bottom-up M2M with exact per-vector sparsity tracking
+    ! 1. Level-parallel bottom-up M2M with thread-local m_full_ch (2.7x lower peak RAM!)
     !$omp parallel default(none) &
-    !$omp shared(tree, ll, nv, n_pos, n_full, m_pos, m_full, mr, mi, src_vec_act, node_has_m) &
-    !$omp private(lvl, idx, nd, c_idx, ch, n_av, v, iv, dv, reg, v_act, l, m, lm_p, j, k, coef, jk_f)
-    allocate(reg(0:ll, -ll:ll), v_act(nv))
+    !$omp shared(tree, ll, nv, n_pos, n_full, m_pos, mr, mi, src_vec_act, node_has_m) &
+    !$omp private(lvl, idx, nd, c_idx, ch, n_av, v, iv, dv, reg, m_full_ch, v_act, l, m, lm_p, j, k, coef, jk_f, sc)
+    allocate(reg(0:ll, -ll:ll), m_full_ch(nv, n_full), v_act(nv))
     do lvl = tree%n_levels, 1_i32, -1_i32
       !$omp do schedule(dynamic, 4)
       do idx = tree%level_off(lvl), tree%level_off(lvl + 1_i32) - 1_i32
@@ -845,7 +1176,9 @@ contains
               end if
             end do
             if (n_av == 0_i32) cycle
-            dv = disp_vec(tree%node_ctr(:, ch), tree%node_ctr(:, nd))
+            call expand_hermitian_pos_to_full(ll, nv, n_pos, n_full, n_av, v_act, &
+                                              m_pos(:, :, ch), m_full_ch)
+            dv = tree%node_ctr(:, ch) - tree%node_ctr(:, nd)
             call eval_regular_solid_harmonics(dv, ll, reg)
             do l = 0_i32, ll
               do m = 0_i32, l
@@ -856,7 +1189,7 @@ contains
                     jk_f = flat_full(j, k)
                     do iv = 1_i32, n_av
                       v = v_act(iv)
-                      m_pos(v, lm_p, nd) = m_pos(v, lm_p, nd) + coef * m_full(v, jk_f, ch)
+                      m_pos(v, lm_p, nd) = m_pos(v, lm_p, nd) + coef * m_full_ch(v, jk_f)
                     end do
                   end do
                 end do
@@ -874,26 +1207,27 @@ contains
         end do
         if (n_av > 0_i32) then
           node_has_m(nd) = .true.
-          call expand_hermitian_pos_to_full(ll, nv, n_pos, n_full, n_av, v_act, &
-                                            m_pos(:, :, nd), m_full(:, :, nd), &
-                                            mr(:, :, nd), mi(:, :, nd))
+          do lm_p = 1_i32, n_pos
+            sc = tree%scale_pos(lm_p)
+            do iv = 1_i32, n_av
+              v = v_act(iv)
+              mr(v, lm_p, nd) = sc * real(m_pos(v, lm_p, nd), dp)
+              mi(v, lm_p, nd) = sc * aimag(m_pos(v, lm_p, nd))
+            end do
+          end do
         end if
       end do
       !$omp end do
     end do
-    deallocate(reg, v_act)
+    deallocate(reg, m_full_ch, v_act)
     !$omp end parallel
 
-    ! 2. OpenMP-parallel race-free split-real L1-cached M2L with exact per-vector src & tgt pruning
+    ! 2. OpenMP-parallel O(p^3) Z-axis coaxial rotation M2L with exact per-vector src & tgt pruning
     !$omp parallel default(none) &
-    !$omp shared(tree, nn, ll, ls, n_pos, n_full, nv, mr, mi, l_pos, &
+    !$omp shared(tree, nn, n_pos, nv, mr, mi, l_pos, &
     !$omp        src_vec_act, tgt_vec_act, node_has_m, node_has_t) &
-    !$omp private(na, e0, e1, ie, nb, dv, irr, irr_r, irr_i, lr, li, ar, ai, mr_loc, mi_loc, &
-    !$omp         v_act, n_av, iv, v, v1, l, m, lm_p, j, j_hi, sgn_j, lj, k, jk_f, cr, ci, &
-    !$omp         ar1, ai1)
-    allocate(irr(0:ls, -ls:ls), irr_r(0:ls, -ls:ls), irr_i(0:ls, -ls:ls), &
-             lr(nv, n_pos), li(nv, n_pos), ar(nv), ai(nv), &
-             mr_loc(nv, n_full), mi_loc(nv, n_full), v_act(nv))
+    !$omp private(na, e0, e1, ie, nb, dv, lr, li, v_act, n_av, v)
+    allocate(lr(nv, n_pos), li(nv, n_pos), v_act(nv))
     !$omp do schedule(dynamic, 4)
     do na = 1_i32, nn
       if (.not. node_has_t(na)) cycle
@@ -915,92 +1249,20 @@ contains
         end do
         if (n_av == 0_i32) cycle
 
-        dv = disp_vec(tree%node_ctr(:, nb), tree%node_ctr(:, na))
-        call eval_irregular_solid_harmonics(dv, ls, irr)
-        irr_r =  real(irr, dp)
-        irr_i = -aimag(irr)
-
-        if (n_av == 1_i32) then
-          v1 = v_act(1)
-          do l = 0_i32, ll
-            j_hi = min(ll, ls - l)
-            do m = 0_i32, l
-              lm_p = flat_pos(l, m)
-              ar1 = 0.0_dp; ai1 = 0.0_dp
-              do j = 0_i32, j_hi
-                sgn_j = merge(-1.0_dp, 1.0_dp, mod(j, 2_i32) == 1_i32)
-                lj    = l + j
-                do k = -j, j
-                  jk_f = j*j + j + k + 1_i32
-                  cr   = sgn_j * irr_r(lj, m + k)
-                  ci   = sgn_j * irr_i(lj, m + k)
-                  ar1  = ar1 + cr * mr(v1, jk_f, nb) - ci * mi(v1, jk_f, nb)
-                  ai1  = ai1 + cr * mi(v1, jk_f, nb) + ci * mr(v1, jk_f, nb)
-                end do
-              end do
-              lr(v1, lm_p) = lr(v1, lm_p) + ar1
-              li(v1, lm_p) = li(v1, lm_p) + ai1
-            end do
-          end do
-        else
-          do jk_f = 1_i32, n_full
-            do iv = 1_i32, n_av
-              v = v_act(iv)
-              mr_loc(iv, jk_f) = mr(v, jk_f, nb)
-              mi_loc(iv, jk_f) = mi(v, jk_f, nb)
-            end do
-          end do
-          do l = 0_i32, ll
-            j_hi = min(ll, ls - l)
-            do m = 0_i32, l
-              lm_p = flat_pos(l, m)
-              ar(1:n_av) = 0.0_dp; ai(1:n_av) = 0.0_dp
-              do j = 0_i32, j_hi
-                sgn_j = merge(-1.0_dp, 1.0_dp, mod(j, 2_i32) == 1_i32)
-                lj    = l + j
-                do k = -j, j
-                  jk_f = j*j + j + k + 1_i32
-                  cr   = sgn_j * irr_r(lj, m + k)
-                  ci   = sgn_j * irr_i(lj, m + k)
-                  do iv = 1_i32, n_av
-                    ar(iv) = ar(iv) + cr * mr_loc(iv, jk_f) - ci * mi_loc(iv, jk_f)
-                    ai(iv) = ai(iv) + cr * mi_loc(iv, jk_f) + ci * mr_loc(iv, jk_f)
-                  end do
-                end do
-              end do
-              do iv = 1_i32, n_av
-                v = v_act(iv)
-                lr(v, lm_p) = lr(v, lm_p) + ar(iv)
-                li(v, lm_p) = li(v, lm_p) + ai(iv)
-              end do
-            end do
-          end do
-        end if
+        dv = tree%node_ctr(:, nb) - tree%node_ctr(:, na)
+        call m2l_coaxial_rotate(tree, nv, n_av, v_act, dv, mr(:, :, nb), mi(:, :, nb), lr, li)
       end do
       l_pos(1:nv, 1:n_pos, na) = cmplx(lr(1:nv, 1:n_pos), li(1:nv, 1:n_pos), kind=dp)
     end do
     !$omp end do
-    deallocate(irr, irr_r, irr_i, lr, li, ar, ai, mr_loc, mi_loc, v_act)
+    deallocate(lr, li, v_act)
     !$omp end parallel
 
-    ! PBC-ready root periodic M2L hook
-    if (tree%is_periodic .and. allocated(tree%periodic_m2l)) then
-      do l = 0_i32, ll
-        do m = 0_i32, l
-          lm_p = flat_pos(l, m)
-          do jk_f = 1_i32, n_full
-            l_pos(1:nv, lm_p, 1) = l_pos(1:nv, lm_p, 1) + &
-              tree%periodic_m2l(lm_p, jk_f) * m_full(1:nv, jk_f, 1)
-          end do
-        end do
-      end do
-    end if
-
-    ! 3. Level-parallel top-down L2L with exact per-vector pruning
+    ! 3. Level-parallel top-down L2L with thread-local l_full_nd and exact per-vector pruning
     !$omp parallel default(none) &
-    !$omp shared(tree, ll, nv, n_pos, n_full, l_pos, l_full, tgt_vec_act, node_has_t) &
-    !$omp private(lvl, idx, nd, c_idx, ch, n_av, v, iv, dv, reg, v_act, l, m, lm_p, n, q_m, p_idx, coef)
-    allocate(reg(0:ll, -ll:ll), v_act(nv))
+    !$omp shared(tree, ll, nv, n_pos, n_full, l_pos, tgt_vec_act, node_has_t) &
+    !$omp private(lvl, idx, nd, c_idx, ch, n_av, v, iv, dv, reg, l_full_nd, v_act, l, m, lm_p, n, q_m, p_idx, coef)
+    allocate(reg(0:ll, -ll:ll), l_full_nd(nv, n_full), v_act(nv))
     do lvl = 1_i32, tree%n_levels - 1_i32
       !$omp do schedule(dynamic, 4)
       do idx = tree%level_off(lvl), tree%level_off(lvl + 1_i32) - 1_i32
@@ -1016,7 +1278,7 @@ contains
           end if
         end do
         call expand_hermitian_pos_to_full(ll, nv, n_pos, n_full, n_av, v_act, &
-                                          l_pos(:, :, nd), l_full(:, :, nd))
+                                          l_pos(:, :, nd), l_full_nd)
 
         do c_idx = 1_i32, tree%node_nchild(nd)
           ch = tree%node_child(c_idx, nd)
@@ -1028,7 +1290,7 @@ contains
             end if
           end do
           if (n_av == 0_i32) cycle
-          dv = disp_vec(tree%node_ctr(:, ch), tree%node_ctr(:, nd))
+          dv = tree%node_ctr(:, ch) - tree%node_ctr(:, nd)
           call eval_regular_solid_harmonics(dv, ll, reg)
           do l = 0_i32, ll
             do m = 0_i32, l
@@ -1039,7 +1301,7 @@ contains
                   coef  = reg(n, q_m)
                   do iv = 1_i32, n_av
                     v = v_act(iv)
-                    l_pos(v, lm_p, ch) = l_pos(v, lm_p, ch) + coef * l_full(v, p_idx, nd)
+                    l_pos(v, lm_p, ch) = l_pos(v, lm_p, ch) + coef * l_full_nd(v, p_idx)
                   end do
                 end do
               end do
@@ -1049,33 +1311,25 @@ contains
       end do
       !$omp end do
     end do
-    deallocate(reg, v_act)
+    deallocate(reg, l_full_nd, v_act)
     !$omp end parallel
-    deallocate(m_full, l_full, mr, mi, src_vec_act, tgt_vec_act, node_has_m, node_has_t)
+    deallocate(mr, mi, src_vec_act, tgt_vec_act, node_has_m, node_has_t)
   end subroutine fmm_upward_m2l_downward
 
-  ! Expand m >= 0 Hermitian solid-harmonic storage into full -l..l storage (and optional split real/imag).
-  pure subroutine expand_hermitian_pos_to_full(ll, nv, n_pos, n_full, n_av, v_act, &
-                                               pos_arr, full_arr, re_arr, im_arr)
+  ! Expand m >= 0 Hermitian solid-harmonic storage into full -l..l storage.
+  pure subroutine expand_hermitian_pos_to_full(ll, nv, n_pos, n_full, n_av, v_act, pos_arr, full_arr)
     integer(i32), intent(in)  :: ll, nv, n_pos, n_full, n_av, v_act(nv)
     complex(dp),  intent(in)  :: pos_arr(nv, n_pos)
     complex(dp),  intent(out) :: full_arr(nv, n_full)
-    real(dp),     intent(out), optional :: re_arr(nv, n_full), im_arr(nv, n_full)
     integer(i32) :: l, m, iv, v, lm_p, jk_p, jk_m
     real(dp) :: sgn_m
-    logical :: want_ri
 
-    want_ri = present(re_arr) .and. present(im_arr)
     do l = 0_i32, ll
       jk_p = flat_full(l, 0_i32)
       lm_p = flat_pos(l, 0_i32)
       do iv = 1_i32, n_av
         v = v_act(iv)
         full_arr(v, jk_p) = pos_arr(v, lm_p)
-        if (want_ri) then
-          re_arr(v, jk_p) = real(pos_arr(v, lm_p), dp)
-          im_arr(v, jk_p) = aimag(pos_arr(v, lm_p))
-        end if
       end do
       do m = 1_i32, l
         sgn_m = merge(-1.0_dp, 1.0_dp, mod(m, 2_i32) == 1_i32)
@@ -1086,12 +1340,6 @@ contains
           v = v_act(iv)
           full_arr(v, jk_p) = pos_arr(v, lm_p)
           full_arr(v, jk_m) = sgn_m * conjg(pos_arr(v, lm_p))
-          if (want_ri) then
-            re_arr(v, jk_p) =  real(pos_arr(v, lm_p), dp)
-            im_arr(v, jk_p) =  aimag(pos_arr(v, lm_p))
-            re_arr(v, jk_m) =  sgn_m * real(pos_arr(v, lm_p), dp)
-            im_arr(v, jk_m) = -sgn_m * aimag(pos_arr(v, lm_p))
-          end if
         end do
       end do
     end do
@@ -1102,14 +1350,15 @@ contains
     type(octree_cell_t), intent(in)  :: cell
     integer(i32),        intent(in)  :: slots_c(:)
     logical,             intent(out) :: is_single
-    integer(i32),        intent(out) :: n_uniq, uniq_slots(16)
+    integer(i32),        intent(out) :: n_uniq, uniq_slots(:)
     integer(i32),        intent(in), optional :: filter_map(:)
-    integer(i32) :: a, s, iu
+    integer(i32) :: a, s, iu, max_u
     logical :: found
 
     n_uniq    = 0_i32
+    max_u     = size(uniq_slots, kind=i32)
     is_single = (cell%state == CELL_STATE_INTERIOR .or. cell%cell_kind == CELL_KIND_BETA_SPHERE)
-    if (size(slots_c) <= 0) return
+    if (size(slots_c) <= 0 .or. max_u <= 0_i32) return
 
     if (is_single) then
       s = slots_c(1)
@@ -1130,7 +1379,7 @@ contains
         do iu = 1_i32, n_uniq
           if (uniq_slots(iu) == s) then; found = .true.; exit; end if
         end do
-        if (.not. found .and. n_uniq < 16_i32) then
+        if (.not. found .and. n_uniq < max_u) then
           n_uniq = n_uniq + 1_i32
           uniq_slots(n_uniq) = s
         end if
@@ -1210,6 +1459,70 @@ contains
     end if
   end subroutine accum_cell_p2m_single
 
+  ! Batched P2M moment accumulation over k_cnt active densities on cell ic:
+  ! evaluates solid harmonics ONCE per point across all k_cnt densities!
+  pure subroutine accum_cell_p2m_batch(tree, quad, ic, ctr, k_cnt, k_idx, wp, &
+                                       slot_cell, target_slot, m_out)
+    type(cell_fmm_tree_t), intent(in)    :: tree
+    type(quadrature_t),    intent(in)    :: quad
+    integer(i32),          intent(in)    :: ic, target_slot, k_cnt, k_idx(k_cnt)
+    real(dp),              intent(in)    :: ctr(3), wp(:, :)
+    integer(i32),          intent(in)    :: slot_cell(:)
+    complex(dp),           intent(inout) :: m_out(tree%n_lm_pos, k_cnt)
+
+    integer(i64) :: p0, p1, q
+    integer(i32) :: a, npts_c, l, m, lm_p, ll, k, kk
+    real(dp) :: h, h_pow(0:tree%lmax), wv, max_wv
+    complex(dp) :: reg(0:tree%lmax, -tree%lmax:tree%lmax), reg_pos(tree%n_lm_pos), acc
+
+    p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
+    npts_c = int(p1 - p0 + 1_i64, i32)
+    if (npts_c <= 0_i32 .or. k_cnt <= 0_i32) return
+    ll = tree%lmax
+
+    if (tree%cell_is_intact(ic) .and. sum((ctr - tree%cell_ctr(:, ic))**2) <= 1.0e-28_dp) then
+      h = quad%cells(ic)%side
+      h_pow(0) = 1.0_dp
+      do l = 1_i32, ll
+        h_pow(l) = h_pow(l - 1_i32) * h
+      end do
+      do k = 1_i32, k_cnt
+        kk = k_idx(k)
+        do lm_p = 1_i32, tree%n_lm_pos
+          acc = (0.0_dp, 0.0_dp)
+          do a = 1_i32, npts_c
+            if (target_slot == 0_i32 .or. slot_cell(a) == target_slot) then
+              acc = acc + wp(p0 + int(a - 1_i32, i64), kk) * tree%p2m_unit(lm_p, a)
+            end if
+          end do
+          m_out(lm_p, k) = m_out(lm_p, k) + h_pow(tree%lm_pos_l(lm_p)) * acc
+        end do
+      end do
+    else
+      do a = 1_i32, npts_c
+        if (target_slot /= 0_i32 .and. slot_cell(a) /= target_slot) cycle
+        q = p0 + int(a - 1_i32, i64)
+        max_wv = 0.0_dp
+        do k = 1_i32, k_cnt
+          max_wv = max(max_wv, abs(wp(q, k_idx(k))))
+        end do
+        if (max_wv <= 1.0e-30_dp) cycle
+        call eval_regular_solid_harmonics(quad%x(:, q) - ctr, ll, reg)
+        lm_p = 0_i32
+        do l = 0_i32, ll
+          do m = 0_i32, l
+            lm_p = lm_p + 1_i32
+            reg_pos(lm_p) = reg(l, m)
+          end do
+        end do
+        do k = 1_i32, k_cnt
+          wv = wp(q, k_idx(k))
+          if (abs(wv) > 1.0e-30_dp) m_out(:, k) = m_out(:, k) + wv * reg_pos
+        end do
+      end do
+    end if
+  end subroutine accum_cell_p2m_batch
+
   ! Exact real contraction of two Hermitian solid-harmonic expansions (m >= 0 stored):
   !   Re sum_{l, m=-l..l} M_f(l,m) * L(l,m) = sum_l [ Re(M_l0 * L_l0) + 2 sum_{m=1..l} Re(M_lm * L_lm) ]
   pure real(dp) function contract_ml_pos(lmax, n_pos, nv, iv, mf_pos, l_node) result(val)
@@ -1258,15 +1571,17 @@ contains
 
     integer(i32) :: nc, nt, tid, rank, nprocs, b_cap, k_src, nb_my, b, b0, b1, d, iv
     integer(i32) :: il, nd, ci, ic, jc, sa, sb, ip, oid, neg_o, kind_id, n_cube, k_d2, n_b, bt, n_ext
-    integer(i32) :: n_uniq, iu, uniq_slots(16), tslot, err_loc, err_glob, istat
-    integer(i64) :: q, p0, p1, q0, q1, i, j
+    integer(i32) :: n_uniq, iu, tslot, err_loc, err_glob, istat, n_beta_u, ib_u, bs
+    integer(i32), allocatable :: uniq_slots(:), beta_slot_of_cell(:), beta_cells(:)
+    integer(i64) :: q, p0, p1, q0, q1, i, j, bytes_per_vec
     real(dp) :: eps, t0, t1, max_c, h, h5, inv_h, val1, val2, b_ctr(3), b_rad, dx, dy, dz, r, inv_r
     logical :: has_pou, both_int, is_single, is_same_fg
     integer(i32), allocatable :: slot_of_pt(:), my_basins(:), basin_to_vec(:)
     logical,      allocatable :: cell_active(:), cell_has_rep(:)
     real(dp),     allocatable :: wf(:), wg(:), f_eff(:), g_eff(:), j_tl(:,:,:)
-    real(dp),     allocatable :: fa_p(:), gb_p(:), fb_p(:), ga_p(:), fb_b(:), gb_b(:)
+    real(dp),     allocatable :: fa_p(:), gb_p(:), fb_p(:), ga_p(:)
     complex(dp),  allocatable :: m_pos(:,:,:), l_pos(:,:,:), mf_vec(:), mg_vec(:)
+    type(beta_prep_cache_t), allocatable :: bcache(:)
     type(error_t) :: sync_err
 
     j_matrix = 0.0_dp
@@ -1281,9 +1596,6 @@ contains
     eps        = 5.0e-6_dp;         if (present(eps_fmm))      eps        = eps_fmm
     b_cap      = DEFAULT_VEC_BATCH; if (present(max_batch_nd)) b_cap      = max(1_i32, max_batch_nd)
     is_same_fg = .false.;           if (present(same_fg))      is_same_fg = same_fg
-    if (present(max_mem_mb)) then
-      if (max_mem_mb > 0_i64) b_cap = min(b_cap, DEFAULT_VEC_BATCH)
-    end if
 
     rank = 0_i32; nprocs = 1_i32
     if (present(mpi_ctx)) then
@@ -1306,6 +1618,13 @@ contains
       call cell_fmm_tree_build(quad, eps, local_tree, err)
       if (.not. err%is_ok()) return
       tree_ptr => local_tree
+    end if
+
+    if (present(max_mem_mb)) then
+      if (max_mem_mb > 0_i64) then
+        bytes_per_vec = max(1_i64, 48_i64 * int(tree_ptr%n_lm_pos, i64) * int(max(1_i32, tree_ptr%n_nodes), i64))
+        b_cap = max(1_i32, min(b_cap, int(max(1_i64, (max_mem_mb * 1024_i64 * 1024_i64) / bytes_per_vec), i32)))
+      end if
     end if
 
     nc = quad%ncells
@@ -1391,9 +1710,9 @@ contains
 
         ! Leaf P2M for source density wg
         !$omp parallel default(none) &
-        !$omp shared(tree_ptr, quad, wg, slot_of_pt, cell_active, basin_to_vec, d, m_pos) &
+        !$omp shared(tree_ptr, quad, wg, slot_of_pt, cell_active, basin_to_vec, d, nb, m_pos) &
         !$omp private(il, nd, ci, ic, p0, p1, sb, iv, n_uniq, iu, uniq_slots, is_single, tslot, mg_vec)
-        allocate(mg_vec(tree_ptr%n_lm_pos))
+        allocate(mg_vec(tree_ptr%n_lm_pos), uniq_slots(nb))
         !$omp do schedule(dynamic, 16)
         do il = 1_i32, tree_ptr%n_leaves
           nd = tree_ptr%leaf_nodes(il)
@@ -1416,7 +1735,7 @@ contains
           end do
         end do
         !$omp end do
-        deallocate(mg_vec)
+        deallocate(mg_vec, uniq_slots)
         !$omp end parallel
 
         call fmm_upward_m2l_downward(tree_ptr, d, m_pos, l_pos)
@@ -1424,10 +1743,10 @@ contains
 
         ! Leaf contraction against target density wf
         !$omp parallel default(none) &
-        !$omp shared(tree_ptr, quad, wf, slot_of_pt, cell_active, my_basins, b0, d, l_pos, j_tl) &
+        !$omp shared(tree_ptr, quad, wf, slot_of_pt, cell_active, my_basins, b0, d, nb, l_pos, j_tl) &
         !$omp private(tid, il, nd, ci, ic, p0, p1, sa, iv, b, n_uniq, iu, uniq_slots, is_single, tslot, mf_vec, val1)
         tid = omp_thread_num_safe() + 1_i32
-        allocate(mf_vec(tree_ptr%n_lm_pos))
+        allocate(mf_vec(tree_ptr%n_lm_pos), uniq_slots(nb))
         !$omp do schedule(dynamic, 16)
         do il = 1_i32, tree_ptr%n_leaves
           nd = tree_ptr%leaf_nodes(il)
@@ -1453,7 +1772,7 @@ contains
           end do
         end do
         !$omp end do
-        deallocate(mf_vec)
+        deallocate(mf_vec, uniq_slots)
         !$omp end parallel
 
         deallocate(m_pos, l_pos)
@@ -1467,11 +1786,60 @@ contains
     ! 2. PURE CONTINUOUS NEAR-FIELD + MID-FIELD (ZERO discrete subtraction!)
     ! =========================================================================
     t0 = wall_time_sec()
+
+    ! Precompute spherical-harmonic expansions ONCE per unique beta-sphere cell
+    allocate(beta_slot_of_cell(nc))
+    beta_slot_of_cell = 0_i32
+    n_beta_u = 0_i32
+    do ip = 1_i32, tree_ptr%n_near_beta
+      ic = tree_ptr%near_beta_ib(ip)
+      if (beta_slot_of_cell(ic) == 0_i32 .and. cell_active(ic)) then
+        n_beta_u = n_beta_u + 1_i32
+        beta_slot_of_cell(ic) = n_beta_u
+      end if
+    end do
+    allocate(beta_cells(max(1_i32, n_beta_u)), bcache(max(1_i32, n_beta_u)))
+    if (n_beta_u > 0_i32) then
+      do ic = 1_i32, nc
+        if (beta_slot_of_cell(ic) > 0_i32) beta_cells(beta_slot_of_cell(ic)) = ic
+      end do
+      !$omp parallel do default(none) shared(n_beta_u, beta_cells, quad, kern_ptr, f_eff, g_eff, is_same_fg, bcache) &
+      !$omp private(ib_u, ic, p0, p1, n_b, bt, b_rad) schedule(dynamic, 1)
+      do ib_u = 1_i32, n_beta_u
+        ic = beta_cells(ib_u)
+        p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
+        n_b = int(p1 - p0 + 1_i64, i32)
+        bt  = beta_tier_from_npts(n_b)
+        bcache(ib_u)%tier = 0_i32
+        if (bt < 1_i32 .or. bt > BETA_N_TIERS) cycle
+        if (.not. kern_ptr%beta_kerns(bt)%ready) cycle
+        bcache(ib_u)%tier = bt
+        b_rad = 0.5_dp * quad%cells(ic)%side
+        allocate(bcache(ib_u)%flm(kern_ptr%beta_kerns(bt)%nylm, kern_ptr%beta_kerns(bt)%n_rad, 1), &
+                 bcache(ib_u)%pref_in(kern_ptr%beta_kerns(bt)%nylm, kern_ptr%beta_kerns(bt)%n_pan, 1), &
+                 bcache(ib_u)%suff_out(kern_ptr%beta_kerns(bt)%nylm, kern_ptr%beta_kerns(bt)%n_pan, 1), &
+                 bcache(ib_u)%mom(kern_ptr%beta_kerns(bt)%nylm, 1))
+        call beta_prep_potential(kern_ptr%beta_kerns(bt), b_rad, f_eff(p0:p1), &
+                                 bcache(ib_u)%flm(:, :, 1), bcache(ib_u)%pref_in(:, :, 1), &
+                                 bcache(ib_u)%suff_out(:, :, 1), bcache(ib_u)%mom(:, 1))
+        if (.not. is_same_fg) then
+          allocate(bcache(ib_u)%flm_g(kern_ptr%beta_kerns(bt)%nylm, kern_ptr%beta_kerns(bt)%n_rad), &
+                   bcache(ib_u)%pref_in_g(kern_ptr%beta_kerns(bt)%nylm, kern_ptr%beta_kerns(bt)%n_pan), &
+                   bcache(ib_u)%suff_out_g(kern_ptr%beta_kerns(bt)%nylm, kern_ptr%beta_kerns(bt)%n_pan), &
+                   bcache(ib_u)%mom_g(kern_ptr%beta_kerns(bt)%nylm))
+          call beta_prep_potential(kern_ptr%beta_kerns(bt), b_rad, g_eff(p0:p1), &
+                                   bcache(ib_u)%flm_g, bcache(ib_u)%pref_in_g, &
+                                   bcache(ib_u)%suff_out_g, bcache(ib_u)%mom_g)
+        end if
+      end do
+      !$omp end parallel do
+    end if
+
     !$omp parallel default(none) &
     !$omp shared(kern_ptr, tree_ptr, quad, f_vals, g_vals, wf, wg, f_eff, g_eff, slot_of_pt, &
-    !$omp        cell_active, cell_has_rep, j_tl, n_cube, rank, nprocs, is_same_fg) &
+    !$omp        cell_active, cell_has_rep, beta_slot_of_cell, bcache, j_tl, n_cube, rank, nprocs, is_same_fg) &
     !$omp private(tid, ip, ic, jc, oid, neg_o, kind_id, k_d2, p0, p1, q0, q1, sa, sb, h, h5, inv_h, &
-    !$omp         d, val1, val2, fa_p, gb_p, fb_p, ga_p, fb_b, gb_b, both_int, n_b, bt, n_ext, &
+    !$omp         d, val1, val2, fa_p, gb_p, fb_p, ga_p, both_int, bs, bt, n_ext, &
     !$omp         b_ctr, b_rad, i, j, dx, dy, dz, r, inv_r)
     tid = omp_thread_num_safe() + 1_i32
     allocate(fa_p(n_cube), gb_p(n_cube), fb_p(n_cube), ga_p(n_cube))
@@ -1561,38 +1929,49 @@ contains
     end do
     !$omp end do
 
-    ! 2b. Non-far beta-sphere pairs (self + nearby cells only; distant cells handled by FMM!)
+    ! 2b. Non-far beta-sphere pairs (using precomputed per-beta-sphere expansions!)
     !$omp do schedule(dynamic, 4)
     do ip = rank + 1_i32, tree_ptr%n_near_beta, nprocs
       ic = tree_ptr%near_beta_ib(ip); jc = tree_ptr%near_beta_ie(ip)
       if (.not. cell_active(ic) .or. .not. cell_active(jc)) cycle
       if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
-      p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
-      n_b = int(p1 - p0 + 1_i64, i32)
-      bt  = beta_tier_from_npts(n_b)
+      bs = beta_slot_of_cell(ic)
+      if (bs <= 0_i32) cycle
+      bt = bcache(bs)%tier
       if (bt < 1_i32 .or. bt > BETA_N_TIERS) cycle
-      if (.not. kern_ptr%beta_kerns(bt)%ready) cycle
+      p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
       sa = slot_of_pt(p0)
       if (sa <= 0_i32) cycle
       b_ctr = 0.5_dp * (quad%cells(ic)%xmin + quad%cells(ic)%xmax)
       b_rad = 0.5_dp * quad%cells(ic)%side
-      allocate(fb_b(n_b), gb_b(n_b))
-      fb_b = f_eff(p0:p1)
-      gb_b = g_eff(p0:p1)
       if (ic == jc) then
         j_tl(sa, sa, tid) = j_tl(sa, sa, tid) + &
-          beta_sphere_self_coulomb_cont(kern_ptr%beta_kerns(bt), b_rad, fb_b, gb_b)
+          beta_sphere_self_coulomb_cont(kern_ptr%beta_kerns(bt), b_rad, f_eff(p0:p1), g_eff(p0:p1))
       else
         q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
         n_ext = int(q1 - q0 + 1_i64, i32)
         if (n_ext > 0_i32) then
-          call beta_sphere_ext_coulomb_mat(kern_ptr%beta_kerns(bt), b_ctr, b_rad, fb_b, gb_b, &
-                                           n_ext, quad%x(:, q0:q1), quad%w(q0:q1), &
-                                           f_vals(q0:q1), g_vals(q0:q1), &
-                                           slot_of_pt(q0:q1), sa, j_tl(:, :, tid))
+          if (is_same_fg) then
+            call beta_sphere_ext_coulomb_prepped_single(kern_ptr%beta_kerns(bt), b_ctr, b_rad, &
+                                                        bcache(bs)%flm(:, :, 1), bcache(bs)%pref_in(:, :, 1), &
+                                                        bcache(bs)%suff_out(:, :, 1), bcache(bs)%mom(:, 1), &
+                                                        bcache(bs)%flm(:, :, 1), bcache(bs)%pref_in(:, :, 1), &
+                                                        bcache(bs)%suff_out(:, :, 1), bcache(bs)%mom(:, 1), &
+                                                        n_ext, quad%x(:, q0:q1), quad%w(q0:q1), &
+                                                        f_vals(q0:q1), g_vals(q0:q1), &
+                                                        slot_of_pt(q0:q1), sa, j_tl(:, :, tid))
+          else
+            call beta_sphere_ext_coulomb_prepped_single(kern_ptr%beta_kerns(bt), b_ctr, b_rad, &
+                                                        bcache(bs)%flm(:, :, 1), bcache(bs)%pref_in(:, :, 1), &
+                                                        bcache(bs)%suff_out(:, :, 1), bcache(bs)%mom(:, 1), &
+                                                        bcache(bs)%flm_g, bcache(bs)%pref_in_g, &
+                                                        bcache(bs)%suff_out_g, bcache(bs)%mom_g, &
+                                                        n_ext, quad%x(:, q0:q1), quad%w(q0:q1), &
+                                                        f_vals(q0:q1), g_vals(q0:q1), &
+                                                        slot_of_pt(q0:q1), sa, j_tl(:, :, tid))
+          end if
         end if
       end if
-      deallocate(fb_b, gb_b)
     end do
     !$omp end do
 
@@ -1761,7 +2140,8 @@ contains
       end if
     end if
 
-    deallocate(slot_of_pt, cell_active, cell_has_rep, wf, wg, f_eff, g_eff, my_basins, basin_to_vec, j_tl)
+    deallocate(slot_of_pt, cell_active, cell_has_rep, beta_slot_of_cell, beta_cells, bcache, &
+               wf, wg, f_eff, g_eff, my_basins, basin_to_vec, j_tl)
     if (.not. present(tree_in)) call cell_fmm_tree_destroy(local_tree)
     call err%clear()
   end subroutine compute_cell_fmm_coulomb_matrix
@@ -1776,7 +2156,8 @@ contains
                                                  perf, slot_of_pt_in, src_basin_mask)
     type(quadrature_t),       intent(in)    :: quad
     integer(i32),             intent(in)    :: n_pairs, nb
-    real(dp),                 intent(in)    :: pair_vals(quad%nq, n_pairs), pair_w(n_pairs)
+    real(dp), target,         intent(in)    :: pair_vals(quad%nq, n_pairs)
+    real(dp),                 intent(in)    :: pair_w(n_pairs)
     integer(i64),             intent(in)    :: basin_ids(:)
     real(dp),                 intent(inout) :: out_mat(nb, nb)
     type(error_t),            intent(inout) :: err
@@ -1797,15 +2178,19 @@ contains
 
     integer(i32) :: nc, nt, tid, n_cube, b_cap, n_src, b, k, kk, k0, k1, nk, b0, b1, nbc, nv, iv
     integer(i32) :: il, nd, ci, ic, jc, sa, sb, ip, oid, kind_id, k_d2, d, k_act, n_b, bt, n_ext
-    integer(i32) :: ni, nj, n_uniq, iu, uniq_slots(16), tslot, istat
-    integer(i64) :: q, p0, p1, q0, q1, i, j
-    real(dp) :: eps, t0, t1, max_c, h, h5, inv_h, acc, val1, val2, b_ctr(3), b_rad, dx, dy, dz, r
+    integer(i32) :: ni, nj, n_uniq, iu, tslot, istat, n_beta_u, ib_u, bs, kc_act
+    integer(i32), allocatable :: uniq_slots(:), beta_slot_of_cell(:), beta_cells(:), kc_list(:)
+    integer(i64) :: q, p0, p1, q0, q1, i, j, bytes_per_vec
+    real(dp) :: eps, t0, t1, max_c, h, h5, inv_h, acc, val1, b_ctr(3), b_rad, dx, dy, dz, r
     logical :: has_pou, both_int, is_single
     integer(i32), allocatable :: slot_of_pt(:), src_basins(:), basin_to_loc(:), k_list(:)
     logical,      allocatable :: cell_mask(:,:), cell_has_rep(:), tgt_act(:,:)
     real(dp),     allocatable :: wp(:,:), j_tl(:,:,:), f_mat(:,:), g_mat(:,:), h_mat(:,:), w_act(:)
-    real(dp),     allocatable :: fb_mat(:,:), fe_mat(:,:), fa_c(:), gb_c(:), g_invr(:,:), wf_i(:,:), wg_j(:,:)
+    real(dp),     allocatable, target :: f_eff_buf(:,:)
+    real(dp),     pointer :: f_eff_ptr(:,:)
+    real(dp),     allocatable :: fb_mat(:,:), fe_mat(:,:), g_invr(:,:), wf_i(:,:), wg_j(:,:)
     complex(dp),  allocatable :: m_pos(:,:,:), l_pos(:,:,:), m_cell(:,:)
+    type(beta_prep_cache_t), allocatable :: bcache(:)
 
     if (n_pairs <= 0_i32 .or. nb <= 0_i32 .or. quad%nq <= 0_i64 .or. quad%ncells <= 0_i32) then
       call err%clear(); return
@@ -1813,9 +2198,6 @@ contains
 
     eps   = 5.0e-6_dp;         if (present(eps_fmm))      eps   = eps_fmm
     b_cap = DEFAULT_VEC_BATCH; if (present(max_batch_nd)) b_cap = max(8_i32, max_batch_nd)
-    if (present(max_mem_mb)) then
-      if (max_mem_mb > 0_i64) b_cap = min(b_cap, 64_i32)
-    end if
 
     if (present(kern_in)) then
       kern_ptr => kern_in
@@ -1831,6 +2213,13 @@ contains
       call cell_fmm_tree_build(quad, eps, local_tree, err)
       if (.not. err%is_ok()) return
       tree_ptr => local_tree
+    end if
+
+    if (present(max_mem_mb)) then
+      if (max_mem_mb > 0_i64) then
+        bytes_per_vec = max(1_i64, 48_i64 * int(tree_ptr%n_lm_pos, i64) * int(max(1_i32, tree_ptr%n_nodes), i64))
+        b_cap = max(1_i32, min(b_cap, int(max(1_i64, (max_mem_mb * 1024_i64 * 1024_i64) / bytes_per_vec), i32)))
+      end if
     end if
 
     nc = quad%ncells
@@ -1851,13 +2240,32 @@ contains
       call build_point_slot_map(quad%nq, quad%basin_id, quad%status, nb, basin_ids, slot_of_pt)
     end if
 
-    !$omp parallel do default(none) shared(quad, n_pairs, pair_vals, wp) private(k, q) schedule(static)
-    do k = 1_i32, n_pairs
-      do q = 1_i64, quad%nq
-        wp(q, k) = quad%w(q) * pair_vals(q, k)
+    if (has_pou) then
+      allocate(f_eff_buf(quad%nq, n_pairs), stat=istat)
+      if (istat /= 0) then
+        deallocate(slot_of_pt, cell_mask, cell_has_rep, wp, src_basins, basin_to_loc, j_tl)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate cell_fmm f_eff workspace")
+        return
+      end if
+      !$omp parallel do default(none) shared(quad, n_pairs, pair_vals, wp, f_eff_buf) private(k, q) schedule(static)
+      do k = 1_i32, n_pairs
+        do q = 1_i64, quad%nq
+          wp(q, k)        = quad%w(q) * pair_vals(q, k)
+          f_eff_buf(q, k) = pair_vals(q, k) * quad%pou_w(q)
+        end do
       end do
-    end do
-    !$omp end parallel do
+      !$omp end parallel do
+      f_eff_ptr => f_eff_buf
+    else
+      !$omp parallel do default(none) shared(quad, n_pairs, pair_vals, wp) private(k, q) schedule(static)
+      do k = 1_i32, n_pairs
+        do q = 1_i64, quad%nq
+          wp(q, k) = quad%w(q) * pair_vals(q, k)
+        end do
+      end do
+      !$omp end parallel do
+      f_eff_ptr => pair_vals
+    end if
 
     if (present(cell_mask_in)) then
       cell_mask = cell_mask_in
@@ -1941,11 +2349,12 @@ contains
             end do
           end block
 
-          ! Leaf P2M for all (k in k0..k1, b in b0..b1)
+          ! Leaf P2M for all (k in k0..k1, b in b0..b1) evaluating solid harmonics ONCE per point!
           !$omp parallel default(none) &
-          !$omp shared(tree_ptr, quad, wp, slot_of_pt, cell_mask, basin_to_loc, k0, k1, nbc, m_pos) &
-          !$omp private(il, nd, ci, ic, p0, p1, sb, b, k, kk, iv, n_uniq, iu, uniq_slots, is_single, tslot, m_cell)
-          allocate(m_cell(tree_ptr%n_lm_pos, k1 - k0 + 1_i32))
+          !$omp shared(tree_ptr, quad, wp, slot_of_pt, cell_mask, basin_to_loc, k0, k1, nbc, nb, m_pos) &
+          !$omp private(il, nd, ci, ic, p0, p1, sb, b, k, kk, iv, n_uniq, iu, uniq_slots, is_single, &
+          !$omp         tslot, m_cell, kc_act, kc_list)
+          allocate(m_cell(tree_ptr%n_lm_pos, k1 - k0 + 1_i32), uniq_slots(nb), kc_list(k1 - k0 + 1_i32))
           !$omp do schedule(dynamic, 16)
           do il = 1_i32, tree_ptr%n_leaves
             nd = tree_ptr%leaf_nodes(il)
@@ -1954,25 +2363,34 @@ contains
               p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
               if (p1 < p0) cycle
 
+              kc_act = 0_i32
+              do kk = k0, k1
+                if (cell_mask(ic, kk)) then
+                  kc_act = kc_act + 1_i32
+                  kc_list(kc_act) = kk
+                end if
+              end do
+              if (kc_act == 0_i32) cycle
+
               call collect_cell_slots(quad%cells(ic), slot_of_pt(p0:p1), is_single, n_uniq, uniq_slots, basin_to_loc)
               do iu = 1_i32, n_uniq
                 sb    = uniq_slots(iu)
                 b     = basin_to_loc(sb)
                 tslot = merge(0_i32, sb, is_single)
-                do kk = k0, k1
-                  if (.not. cell_mask(ic, kk)) cycle
-                  k = kk - k0 + 1_i32
-                  m_cell(:, k) = (0.0_dp, 0.0_dp)
-                  call accum_cell_p2m_single(tree_ptr, quad, ic, tree_ptr%node_ctr(:, nd), &
-                                             wp(p0:p1, kk), slot_of_pt(p0:p1), tslot, m_cell(:, k))
-                  iv = b + (k - 1_i32) * nbc
+                m_cell(:, 1:kc_act) = (0.0_dp, 0.0_dp)
+                call accum_cell_p2m_batch(tree_ptr, quad, ic, tree_ptr%node_ctr(:, nd), &
+                                          kc_act, kc_list(1:kc_act), wp, slot_of_pt(p0:p1), &
+                                          tslot, m_cell(:, 1:kc_act))
+                do k = 1_i32, kc_act
+                  kk = kc_list(k)
+                  iv = b + (kk - k0) * nbc
                   m_pos(iv, :, nd) = m_pos(iv, :, nd) + m_cell(:, k)
                 end do
               end do
             end do
           end do
           !$omp end do
-          deallocate(m_cell)
+          deallocate(m_cell, uniq_slots, kc_list)
           !$omp end parallel
 
           call fmm_upward_m2l_downward(tree_ptr, nv, m_pos, l_pos, tgt_vec_act_in=tgt_act)
@@ -1980,10 +2398,11 @@ contains
 
           ! Leaf contraction: J(sa, sb) += sum_{kk=k0..k1} pair_w(kk) * Re(dot(M(sa, kk), L(sb, kk)))
           !$omp parallel default(none) &
-          !$omp shared(tree_ptr, quad, wp, pair_w, slot_of_pt, cell_mask, src_basins, b0, nbc, nv, k0, k1, l_pos, j_tl) &
-          !$omp private(tid, il, nd, ci, ic, p0, p1, sa, sb, b, k, kk, iv, n_uniq, iu, uniq_slots, is_single, tslot, m_cell, val1)
+          !$omp shared(tree_ptr, quad, wp, pair_w, slot_of_pt, cell_mask, src_basins, b0, nbc, nb, nv, k0, k1, l_pos, j_tl) &
+          !$omp private(tid, il, nd, ci, ic, p0, p1, sa, sb, b, k, kk, iv, n_uniq, iu, uniq_slots, is_single, &
+          !$omp         tslot, m_cell, kc_act, kc_list, val1)
           tid = omp_thread_num_safe() + 1_i32
-          allocate(m_cell(tree_ptr%n_lm_pos, k1 - k0 + 1_i32))
+          allocate(m_cell(tree_ptr%n_lm_pos, k1 - k0 + 1_i32), uniq_slots(nb), kc_list(k1 - k0 + 1_i32))
           !$omp do schedule(dynamic, 16)
           do il = 1_i32, tree_ptr%n_leaves
             nd = tree_ptr%leaf_nodes(il)
@@ -1992,19 +2411,28 @@ contains
               p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
               if (p1 < p0) cycle
 
+              kc_act = 0_i32
+              do kk = k0, k1
+                if (cell_mask(ic, kk)) then
+                  kc_act = kc_act + 1_i32
+                  kc_list(kc_act) = kk
+                end if
+              end do
+              if (kc_act == 0_i32) cycle
+
               call collect_cell_slots(quad%cells(ic), slot_of_pt(p0:p1), is_single, n_uniq, uniq_slots)
               do iu = 1_i32, n_uniq
                 sa    = uniq_slots(iu)
                 tslot = merge(0_i32, sa, is_single)
-                do kk = k0, k1
-                  if (.not. cell_mask(ic, kk)) cycle
-                  k = kk - k0 + 1_i32
-                  m_cell(:, k) = (0.0_dp, 0.0_dp)
-                  call accum_cell_p2m_single(tree_ptr, quad, ic, tree_ptr%node_ctr(:, nd), &
-                                             wp(p0:p1, kk), slot_of_pt(p0:p1), tslot, m_cell(:, k))
+                m_cell(:, 1:kc_act) = (0.0_dp, 0.0_dp)
+                call accum_cell_p2m_batch(tree_ptr, quad, ic, tree_ptr%node_ctr(:, nd), &
+                                          kc_act, kc_list(1:kc_act), wp, slot_of_pt(p0:p1), &
+                                          tslot, m_cell(:, 1:kc_act))
+                do k = 1_i32, kc_act
+                  kk = kc_list(k)
                   do b = 1_i32, nbc
                     sb = src_basins(b0 + b - 1_i32)
-                    iv = b + (k - 1_i32) * nbc
+                    iv = b + (kk - k0) * nbc
                     val1 = contract_ml_pos(tree_ptr%lmax, tree_ptr%n_lm_pos, nv, iv, m_cell(:, k), l_pos(:, :, nd))
                     j_tl(sa, sb, tid) = j_tl(sa, sb, tid) + pair_w(kk) * val1
                   end do
@@ -2013,7 +2441,7 @@ contains
             end do
           end do
           !$omp end do
-          deallocate(m_cell)
+          deallocate(m_cell, uniq_slots, kc_list)
           !$omp end parallel
 
           deallocate(m_pos, l_pos, tgt_act)
@@ -2029,15 +2457,58 @@ contains
     ! 2. PURE CONTINUOUS BATCHED NEAR-FIELD + MID-FIELD (DGEMM across all K pairs!)
     ! =========================================================================
     t0 = wall_time_sec()
+
+    ! Precompute spherical-harmonic expansions ONCE per unique beta-sphere cell across all n_pairs!
+    allocate(beta_slot_of_cell(nc))
+    beta_slot_of_cell = 0_i32
+    n_beta_u = 0_i32
+    do ip = 1_i32, tree_ptr%n_near_beta
+      ic = tree_ptr%near_beta_ib(ip)
+      if (beta_slot_of_cell(ic) == 0_i32) then
+        n_beta_u = n_beta_u + 1_i32
+        beta_slot_of_cell(ic) = n_beta_u
+      end if
+    end do
+    allocate(beta_cells(max(1_i32, n_beta_u)), bcache(max(1_i32, n_beta_u)))
+    if (n_beta_u > 0_i32) then
+      do ic = 1_i32, nc
+        if (beta_slot_of_cell(ic) > 0_i32) beta_cells(beta_slot_of_cell(ic)) = ic
+      end do
+      !$omp parallel do default(none) shared(n_beta_u, beta_cells, quad, kern_ptr, n_pairs, f_eff_ptr, bcache) &
+      !$omp private(ib_u, ic, p0, p1, n_b, bt, b_rad, fb_mat) schedule(dynamic, 1)
+      do ib_u = 1_i32, n_beta_u
+        ic = beta_cells(ib_u)
+        p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
+        n_b = int(p1 - p0 + 1_i64, i32)
+        bt  = beta_tier_from_npts(n_b)
+        bcache(ib_u)%tier = 0_i32
+        if (bt < 1_i32 .or. bt > BETA_N_TIERS) cycle
+        if (.not. kern_ptr%beta_kerns(bt)%ready) cycle
+        bcache(ib_u)%tier = bt
+        b_rad = 0.5_dp * quad%cells(ic)%side
+        allocate(fb_mat(n_b, n_pairs), &
+                 bcache(ib_u)%flm(kern_ptr%beta_kerns(bt)%nylm, kern_ptr%beta_kerns(bt)%n_rad, n_pairs), &
+                 bcache(ib_u)%pref_in(kern_ptr%beta_kerns(bt)%nylm, kern_ptr%beta_kerns(bt)%n_pan, n_pairs), &
+                 bcache(ib_u)%suff_out(kern_ptr%beta_kerns(bt)%nylm, kern_ptr%beta_kerns(bt)%n_pan, n_pairs), &
+                 bcache(ib_u)%mom(kern_ptr%beta_kerns(bt)%nylm, n_pairs))
+        fb_mat = f_eff_ptr(p0:p1, 1:n_pairs)
+        call beta_prep_potential_batch(kern_ptr%beta_kerns(bt), b_rad, n_pairs, fb_mat, &
+                                       bcache(ib_u)%flm, bcache(ib_u)%pref_in, &
+                                       bcache(ib_u)%suff_out, bcache(ib_u)%mom)
+        deallocate(fb_mat)
+      end do
+      !$omp end parallel do
+    end if
+
     !$omp parallel default(none) &
-    !$omp shared(kern_ptr, tree_ptr, quad, nc, n_pairs, pair_vals, pair_w, wp, cell_mask, cell_has_rep, &
-    !$omp        slot_of_pt, j_tl, n_cube, has_pou) &
+    !$omp shared(kern_ptr, tree_ptr, quad, nc, n_pairs, pair_vals, f_eff_ptr, pair_w, wp, &
+    !$omp        cell_mask, cell_has_rep, beta_slot_of_cell, bcache, slot_of_pt, j_tl, n_cube) &
     !$omp private(tid, ip, ic, jc, oid, kind_id, k_d2, p0, p1, q0, q1, sa, sb, h, h5, inv_h, d, k, kk, &
-    !$omp         k_act, acc, val1, val2, both_int, f_mat, g_mat, h_mat, w_act, k_list, fa_c, gb_c, &
-    !$omp         fb_mat, fe_mat, n_b, bt, n_ext, b_ctr, b_rad, ni, nj, i, j, dx, dy, dz, r, g_invr, wf_i, wg_j)
+    !$omp         k_act, acc, val1, both_int, f_mat, g_mat, h_mat, w_act, k_list, &
+    !$omp         fe_mat, bs, bt, n_ext, b_ctr, b_rad, ni, nj, i, j, dx, dy, dz, r, g_invr, wf_i, wg_j)
     tid = omp_thread_num_safe() + 1_i32
     allocate(f_mat(n_cube, n_pairs), g_mat(n_cube, n_pairs), h_mat(n_cube, n_pairs), &
-             w_act(n_pairs), k_list(n_pairs), fa_c(n_cube), gb_c(n_cube))
+             w_act(n_pairs), k_list(n_pairs))
 
     ! 2a. Same-level touching intact cubes (batched DGEMM!)
     !$omp do schedule(dynamic, 32)
@@ -2056,11 +2527,7 @@ contains
 
       if (kind_id == 0_i32) then
         do k = 1_i32, k_act
-          if (has_pou) then
-            f_mat(1:n_cube, k) = pair_vals(p0:p1, k_list(k)) * quad%pou_w(p0:p1)
-          else
-            f_mat(1:n_cube, k) = pair_vals(p0:p1, k_list(k))
-          end if
+          f_mat(1:n_cube, k) = f_eff_ptr(p0:p1, k_list(k))
         end do
         if (both_int) then
           sa = slot_of_pt(p0); sb = slot_of_pt(q0)
@@ -2081,19 +2548,11 @@ contains
         end if
       else
         do k = 1_i32, k_act
-          if (has_pou) then
-            do d = 1_i32, n_cube
-              f_mat(d, k) = pair_vals(p0 + int(kern_ptr%perm_src(d, oid) - 1_i32, i64), k_list(k)) * &
-                            quad%pou_w(p0 + int(kern_ptr%perm_src(d, oid) - 1_i32, i64))
-              g_mat(d, k) = pair_vals(q0 + int(kern_ptr%perm_src(d, oid) - 1_i32, i64), k_list(k)) * &
-                            quad%pou_w(q0 + int(kern_ptr%perm_src(d, oid) - 1_i32, i64))
-            end do
-          else
-            do d = 1_i32, n_cube
-              f_mat(d, k) = pair_vals(p0 + int(kern_ptr%perm_src(d, oid) - 1_i32, i64), k_list(k))
-              g_mat(d, k) = pair_vals(q0 + int(kern_ptr%perm_src(d, oid) - 1_i32, i64), k_list(k))
-            end do
-          end if
+          kk = k_list(k)
+          do d = 1_i32, n_cube
+            f_mat(d, k) = f_eff_ptr(p0 + int(kern_ptr%perm_src(d, oid) - 1_i32, i64), kk)
+            g_mat(d, k) = f_eff_ptr(q0 + int(kern_ptr%perm_src(d, oid) - 1_i32, i64), kk)
+          end do
         end do
         if (both_int) then
           sa = slot_of_pt(p0); sb = slot_of_pt(q0)
@@ -2139,33 +2598,26 @@ contains
     end do
     !$omp end do
 
-    ! 2b. Non-far beta-sphere pairs (batched!)
+    ! 2b. Non-far beta-sphere pairs (using precomputed per-beta-sphere expansions + BLAS-3 DGEMM!)
     !$omp do schedule(dynamic, 4)
     do ip = 1_i32, tree_ptr%n_near_beta
       ic = tree_ptr%near_beta_ib(ip); jc = tree_ptr%near_beta_ie(ip)
       if (.not. cell_has_rep(ic) .and. .not. cell_has_rep(jc)) cycle
       call collect_active_pairs(nc, n_pairs, ic, jc, cell_mask, pair_w, k_act, k_list, w_act)
       if (k_act == 0_i32) cycle
-      p0 = quad%cell_offsets(ic); p1 = quad%cell_offsets(ic + 1_i32) - 1_i64
-      n_b = int(p1 - p0 + 1_i64, i32)
-      bt  = beta_tier_from_npts(n_b)
+      bs = beta_slot_of_cell(ic)
+      if (bs <= 0_i32) cycle
+      bt = bcache(bs)%tier
       if (bt < 1_i32 .or. bt > BETA_N_TIERS) cycle
-      if (.not. kern_ptr%beta_kerns(bt)%ready) cycle
+      p0 = quad%cell_offsets(ic)
       sa = slot_of_pt(p0)
       if (sa <= 0_i32) cycle
       b_ctr = 0.5_dp * (quad%cells(ic)%xmin + quad%cells(ic)%xmax)
       b_rad = 0.5_dp * quad%cells(ic)%side
-      allocate(fb_mat(n_b, k_act))
-      do k = 1_i32, k_act
-        if (has_pou) then
-          fb_mat(:, k) = pair_vals(p0:p1, k_list(k)) * quad%pou_w(p0:p1)
-        else
-          fb_mat(:, k) = pair_vals(p0:p1, k_list(k))
-        end if
-      end do
       if (ic == jc) then
         j_tl(sa, sa, tid) = j_tl(sa, sa, tid) + &
-          beta_sphere_self_coulomb_cont_batch(kern_ptr%beta_kerns(bt), b_rad, k_act, fb_mat, w_act(1:k_act))
+          beta_sphere_self_coulomb_prepped_batch(kern_ptr%beta_kerns(bt), b_rad, k_act, &
+                                                 k_list(1:k_act), bcache(bs)%flm, w_act(1:k_act))
       else
         q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
         n_ext = int(q1 - q0 + 1_i64, i32)
@@ -2174,14 +2626,15 @@ contains
           do k = 1_i32, k_act
             fe_mat(:, k) = pair_vals(q0:q1, k_list(k))
           end do
-          call beta_sphere_ext_coulomb_cont_batch(kern_ptr%beta_kerns(bt), b_ctr, b_rad, n_ext, &
-                                                  quad%x(:, q0:q1), quad%w(q0:q1), &
-                                                  slot_of_pt(q0:q1), sa, k_act, &
-                                                  fb_mat, fe_mat, w_act(1:k_act), j_tl(:, :, tid))
+          call beta_sphere_ext_coulomb_prepped_batch(kern_ptr%beta_kerns(bt), b_ctr, b_rad, n_ext, &
+                                                     quad%x(:, q0:q1), quad%w(q0:q1), &
+                                                     slot_of_pt(q0:q1), sa, k_act, k_list(1:k_act), &
+                                                     bcache(bs)%flm, bcache(bs)%pref_in, &
+                                                     bcache(bs)%suff_out, bcache(bs)%mom, &
+                                                     fe_mat, w_act(1:k_act), j_tl(:, :, tid))
           deallocate(fe_mat)
         end if
       end if
-      deallocate(fb_mat)
     end do
     !$omp end do
 
@@ -2200,19 +2653,13 @@ contains
         q0 = quad%cell_offsets(jc); q1 = quad%cell_offsets(jc + 1_i32) - 1_i64
         sa = slot_of_pt(p0); sb = slot_of_pt(q0)
         if (sa > 0_i32 .and. sb > 0_i32) then
-          acc = 0.0_dp
           do k = 1_i32, k_act
             kk = k_list(k)
-            if (has_pou) then
-              fa_c = pair_vals(p0:p1, kk) * quad%pou_w(p0:p1)
-              gb_c = pair_vals(q0:q1, kk) * quad%pou_w(q0:q1)
-            else
-              fa_c = pair_vals(p0:p1, kk)
-              gb_c = pair_vals(q0:q1, kk)
-            end if
-            call eval_cross_level_cont_both(kern_ptr, quad, ic, jc, fa_c, gb_c, gb_c, fa_c, val1, val2)
-            acc = acc + w_act(k) * val1
+            f_mat(1:n_cube, k) = f_eff_ptr(p0:p1, kk)
+            g_mat(1:n_cube, k) = f_eff_ptr(q0:q1, kk)
           end do
+          call eval_cross_level_cont_batch(kern_ptr, quad, ic, jc, k_act, &
+                                           f_mat(:, 1:k_act), g_mat(:, 1:k_act), w_act(1:k_act), acc)
           j_tl(sa, sb, tid) = j_tl(sa, sb, tid) + acc
           j_tl(sb, sa, tid) = j_tl(sb, sa, tid) + acc
         end if
@@ -2318,32 +2765,62 @@ contains
         j_tl(sb, sa, tid) = j_tl(sb, sa, tid) + acc
         deallocate(g_invr, wf_i, wg_j)
       else
-        do i = p0, p1
-          sa = slot_of_pt(i)
-          if (sa <= 0_i32) cycle
+        block
+          integer(i32) :: a_m, b_m, ni_a, nj_b
+          integer(i32) :: si_a(ni), sj_b(nj)
+          real(dp) :: xi_m(ni), yi_m(ni), zi_m(ni), xj_m(nj), yj_m(nj), zj_m(nj)
+          integer(i64) :: pi_a(ni), pj_b(nj)
+          ni_a = 0_i32
+          do i = p0, p1
+            sa = slot_of_pt(i)
+            if (sa <= 0_i32) cycle
+            ni_a = ni_a + 1_i32
+            pi_a(ni_a) = i; si_a(ni_a) = sa
+            xi_m(ni_a) = quad%x(1, i); yi_m(ni_a) = quad%x(2, i); zi_m(ni_a) = quad%x(3, i)
+          end do
+          nj_b = 0_i32
           do j = q0, q1
             sb = slot_of_pt(j)
             if (sb <= 0_i32) cycle
-            dx = quad%x(1, i) - quad%x(1, j)
-            dy = quad%x(2, i) - quad%x(2, j)
-            dz = quad%x(3, i) - quad%x(3, j)
-            r  = sqrt(dx*dx + dy*dy + dz*dz)
-            if (r <= DIST_ZERO_TOL) cycle
-            acc = 0.0_dp
-            do k = 1_i32, k_act
-              kk  = k_list(k)
-              acc = acc + w_act(k) * wp(i, kk) * wp(j, kk)
-            end do
-            acc = acc / r
-            j_tl(sa, sb, tid) = j_tl(sa, sb, tid) + acc
-            j_tl(sb, sa, tid) = j_tl(sb, sa, tid) + acc
+            nj_b = nj_b + 1_i32
+            pj_b(nj_b) = j; sj_b(nj_b) = sb
+            xj_m(nj_b) = quad%x(1, j); yj_m(nj_b) = quad%x(2, j); zj_m(nj_b) = quad%x(3, j)
           end do
-        end do
+          if (ni_a > 0_i32 .and. nj_b > 0_i32) then
+            allocate(wf_i(ni_a, k_act), wg_j(nj_b, k_act), g_invr(ni_a, nj_b))
+            do k = 1_i32, k_act
+              kk = k_list(k)
+              do a_m = 1_i32, ni_a
+                wf_i(a_m, k) = w_act(k) * wp(pi_a(a_m), kk)
+              end do
+              do b_m = 1_i32, nj_b
+                wg_j(b_m, k) = wp(pj_b(b_m), kk)
+              end do
+            end do
+            call dgemm('N', 'T', int(ni_a), int(nj_b), int(k_act), 1.0_dp, &
+                       wf_i, int(ni_a), wg_j, int(nj_b), 0.0_dp, g_invr, int(ni_a))
+            do b_m = 1_i32, nj_b
+              sb = sj_b(b_m)
+              do a_m = 1_i32, ni_a
+                dx = xi_m(a_m) - xj_m(b_m)
+                dy = yi_m(a_m) - yj_m(b_m)
+                dz = zi_m(a_m) - zj_m(b_m)
+                r  = sqrt(dx*dx + dy*dy + dz*dz)
+                if (r <= DIST_ZERO_TOL) cycle
+                acc = g_invr(a_m, b_m) / r
+                sa  = si_a(a_m)
+                j_tl(sa, sb, tid) = j_tl(sa, sb, tid) + acc
+                j_tl(sb, sa, tid) = j_tl(sb, sa, tid) + acc
+              end do
+            end do
+            deallocate(wf_i, wg_j, g_invr)
+          end if
+        end block
       end if
     end do
     !$omp end do
 
-    deallocate(f_mat, g_mat, h_mat, w_act, k_list, fa_c, gb_c)
+    deallocate(f_mat, g_mat, h_mat, w_act, k_list)
     !$omp end parallel
     t1 = wall_time_sec()
     if (present(perf)) perf%t_nearfield = perf%t_nearfield + (t1 - t0)
@@ -2352,7 +2829,9 @@ contains
       out_mat = out_mat + j_tl(:, :, tid)
     end do
 
-    deallocate(slot_of_pt, cell_mask, cell_has_rep, wp, src_basins, basin_to_loc, j_tl)
+    if (allocated(f_eff_buf)) deallocate(f_eff_buf)
+    deallocate(slot_of_pt, cell_mask, cell_has_rep, beta_slot_of_cell, beta_cells, bcache, &
+               wp, src_basins, basin_to_loc, j_tl)
     if (.not. present(tree_in)) call cell_fmm_tree_destroy(local_tree)
     call err%clear()
   end subroutine compute_cell_fmm_pair_batch_coulomb

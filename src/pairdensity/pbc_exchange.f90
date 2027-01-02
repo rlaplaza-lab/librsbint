@@ -2,7 +2,8 @@ module librsbint_pbc_exchange
   use librsbint_kinds,         only: dp, i32, i64
   use librsbint_errors,        only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
   use librsbint_utils,         only: build_point_slot_map
-  use librsbint_lattice,       only: lattice_t, lattice_init, ewald_nuclear_repulsion
+  use librsbint_lattice,       only: lattice_t, lattice_init, ewald_nuclear_repulsion, &
+                                     lattice_infer_bvk_mesh
   use librsbint_basis,         only: gaussian_basis_t
   use librsbint_orbitals,      only: electronic_state_t, REPR_GRID
   use librsbint_periodic_grid, only: periodic_grid_eval_bloch_batch
@@ -84,25 +85,9 @@ contains
     if (exx_mode == EXXDIV_EWALD) then
       block
         type(lattice_t) :: lat_bvk
-        real(dp) :: a_bvk(3, 3), kf(3), k_min_step(3), dk
+        real(dp) :: a_bvk(3, 3)
         integer(i32) :: ax, nmesh(3)
-        ! Infer BvK supercell mesh [nk1, nk2, nk3] from smallest non-zero fractional k-spacing
-        nmesh = 1_i32
-        if (nk > 1_i32) then
-          k_min_step = 1.0_dp
-          do ik = 1_i32, nk
-            kf = matmul(transpose(quad%lattice%a), kpts_c(:, ik)) / (2.0_dp * 3.14159265358979323846_dp)
-            do ax = 1_i32, 3_i32
-              dk = abs(kf(ax) - nint(kf(ax)))
-              if (dk > 1.0e-5_dp .and. dk < k_min_step(ax)) k_min_step(ax) = dk
-            end do
-          end do
-          do ax = 1_i32, 3_i32
-            if (quad%lattice%pbc(ax) .and. k_min_step(ax) < 0.99_dp) then
-              nmesh(ax) = max(1_i32, nint(1.0_dp / k_min_step(ax), i32))
-            end if
-          end do
-        end if
+        call lattice_infer_bvk_mesh(quad%lattice, nk, kpts_c, nmesh)
         do ax = 1_i32, 3_i32
           a_bvk(:, ax) = real(nmesh(ax), dp) * quad%lattice%a(:, ax)
         end do

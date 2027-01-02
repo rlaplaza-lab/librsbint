@@ -4,7 +4,7 @@ module librsbint_critical_points
   use librsbint_utils,     only: dsyev
   use librsbint_lattice,   only: lattice_wrap_cart, lattice_cart_to_frac
   use librsbint_density,   only: hess6_to_mat3
-  use librsbint_field_api, only: field_t, field_eval_point, field_eval_flow_point
+  use librsbint_field_api, only: field_t, FIELD_ELF, field_eval_point, field_eval_flow_point
   implicit none
   private
 
@@ -24,7 +24,7 @@ module librsbint_critical_points
   real(dp), parameter :: DEFAULT_GRAD_TOL     = 1.0e-8_dp
   real(dp), parameter :: DEFAULT_TRUST_MAX    = 0.25_dp
   real(dp), parameter :: FLAT_ELF_MIN_VAL     = 0.99_dp
-  real(dp), parameter :: FLAT_ELF_PROBE_H     = 5.0e-3_dp
+  real(dp), parameter :: DEGEN_ELF_MIN_VAL    = 0.25_dp
 
   public :: find_critical_point, hessian_eigen3, classify_hessian_eigs
 
@@ -118,18 +118,21 @@ contains
   end subroutine rfo_subspace_step
 
   ! Classify stationary point using flow Hessian (better conditioned for ELF plateaus)
-  ! and report physical Hessian eigenvalues.
-  subroutine finalize_cp_classification(fld, r, mode, flow_eigs, phys_val, phys_eigs, cp_type, err)
+  ! and report physical Hessian eigenvalues. Also accepts flat eta=1 2e ELF plateaus and
+  ! degenerate 1D toroidal / 2D spherical-shell ELF attractor manifolds.
+  subroutine finalize_cp_classification(fld, r, mode, flow_eigs, flow_vecs, phys_val, phys_eigs, cp_type, err)
     type(field_t), intent(in)    :: fld
-    real(dp),      intent(in)    :: r(3), flow_eigs(3)
+    real(dp),      intent(in)    :: r(3), flow_eigs(3), flow_vecs(3, 3)
     integer(i32),  intent(in)    :: mode
     real(dp),      intent(out)   :: phys_val, phys_eigs(3)
     integer(i32),  intent(out)   :: cp_type
     type(error_t), intent(inout) :: err
 
-    real(dp) :: h6_phys(6), vecs_p(3, 3), r_st(3), v_st, v_nb_max
-    integer(i32) :: ax, sgn
-    logical :: ok_p, is_local_max
+    real(dp), parameter :: FLAT_PROBES(4)  = [5.0e-3_dp, 5.0e-2_dp, 0.20_dp, 0.50_dp]
+    real(dp), parameter :: DEGEN_PROBES(2) = [5.0e-3_dp, 2.0e-2_dp]
+    real(dp) :: h6_phys(6), vecs_p(3, 3), r_st(3), v_st, v_nb_min
+    integer(i32) :: ax, sgn, ip
+    logical :: ok_p, is_local_max, dropped_any
 
     call field_eval_point(fld, r, phys_val, hess=h6_phys, err=err)
     if (.not. err%is_ok()) return
@@ -139,21 +142,51 @@ contains
     cp_type = classify_hessian_eigs(flow_eigs)
     if (cp_type == CP_TYPE_NONE) cp_type = classify_hessian_eigs(phys_eigs)
 
-    if (mode == CP_MODE_MAXIMUM .and. cp_type == CP_TYPE_NONE .and. &
-        phys_val > FLAT_ELF_MIN_VAL .and. maxval(flow_eigs) <= 1.0e-8_dp) then
+    ! 1. Degenerate 1D ring / 2D spherical-shell ELF maxima: at least one strictly negative
+    !    transverse curvature, no positive curvature, and non-increasing along flat eigenvectors.
+    if (mode == CP_MODE_MAXIMUM .and. cp_type == CP_TYPE_NONE .and. fld%kind == FIELD_ELF .and. &
+        phys_val >= DEGEN_ELF_MIN_VAL .and. minval(flow_eigs) <= -1.0e-4_dp .and. &
+        maxval(flow_eigs) <= 1.0e-5_dp) then
       is_local_max = .true.
-      v_nb_max = -huge(1.0_dp)
       do ax = 1_i32, 3_i32
-        do sgn = -1_i32, 1_i32, 2_i32
-          r_st = r
-          r_st(ax) = r(ax) + real(sgn, dp) * FLAT_ELF_PROBE_H
-          call field_eval_point(fld, r_st, v_st, err=err)
-          if (.not. err%is_ok()) return
-          v_nb_max = max(v_nb_max, v_st)
-          if (v_st > phys_val + 1.0e-12_dp) is_local_max = .false.
+        if (flow_eigs(ax) <= -1.0e-5_dp) cycle
+        do ip = 1_i32, 2_i32
+          do sgn = -1_i32, 1_i32, 2_i32
+            r_st = r + real(sgn, dp) * DEGEN_PROBES(ip) * flow_vecs(:, ax)
+            call field_eval_point(fld, r_st, v_st, err=err)
+            if (.not. err%is_ok()) return
+            if (v_st > phys_val + 1.0e-6_dp) then
+              is_local_max = .false.; exit
+            end if
+          end do
+          if (.not. is_local_max) exit
         end do
+        if (.not. is_local_max) exit
       end do
-      if (is_local_max .and. v_nb_max < phys_val - 1.0e-14_dp) then
+      if (is_local_max) cp_type = CP_TYPE_ATTRACTOR
+    end if
+
+    ! 2. Flat eta ~ 1.0 valence plateaus (e.g. 2e V(Li,Li) in Li2): probe multi-scale radii.
+    if (mode == CP_MODE_MAXIMUM .and. cp_type == CP_TYPE_NONE .and. &
+        phys_val > FLAT_ELF_MIN_VAL .and. maxval(flow_eigs) <= 1.0e-6_dp) then
+      is_local_max = .true.
+      dropped_any  = .false.
+      v_nb_min     = phys_val
+      do ip = 1_i32, 4_i32
+        do ax = 1_i32, 3_i32
+          do sgn = -1_i32, 1_i32, 2_i32
+            r_st = r
+            r_st(ax) = r(ax) + real(sgn, dp) * FLAT_PROBES(ip)
+            call field_eval_point(fld, r_st, v_st, err=err)
+            if (.not. err%is_ok()) return
+            if (ip <= 2_i32 .and. v_st > phys_val + 1.0e-10_dp) is_local_max = .false.
+            if (v_st < phys_val - 1.0e-12_dp) dropped_any = .true.
+            v_nb_min = min(v_nb_min, v_st)
+          end do
+        end do
+        if (.not. is_local_max .or. dropped_any) exit
+      end do
+      if (is_local_max .and. (dropped_any .or. (fld%kind == FIELD_ELF .and. phys_val >= 0.9999_dp))) then
         cp_type = CP_TYPE_ATTRACTOR
       end if
     end if
@@ -202,6 +235,7 @@ contains
     hess_eigs = 0.0_dp
     cp_type   = CP_TYPE_NONE
     converged = .false.
+    gnorm     = huge(1.0_dp)
 
     select case (mode)
     case (CP_MODE_MAXIMUM); n_desc = 0_i32
@@ -225,7 +259,7 @@ contains
 
       if (gnorm < gtol) then
         cp_pos = r
-        call finalize_cp_classification(fld, r, mode, flow_eigs, cp_val, hess_eigs, cp_type, err)
+        call finalize_cp_classification(fld, r, mode, flow_eigs, vecs, cp_val, hess_eigs, cp_type, err)
         if (.not. err%is_ok()) return
         converged = (mode == CP_MODE_ANY) .or. mode_matches_type(mode, cp_type)
         return
@@ -312,7 +346,7 @@ contains
             call field_eval_point(fld, r, cp_val, err=err)
             return
           end if
-          call finalize_cp_classification(fld, r, mode, flow_eigs, cp_val, hess_eigs, cp_type, err)
+          call finalize_cp_classification(fld, r, mode, flow_eigs, vecs, cp_val, hess_eigs, cp_type, err)
           if (.not. err%is_ok()) return
           converged = (mode == CP_MODE_ANY) .or. mode_matches_type(mode, cp_type)
           return
@@ -322,6 +356,20 @@ contains
         if (delta < 1.0e-9_dp) exit
       end if
     end do
+
+    ! Accept nearly-stationary ELF maxima/manifolds where trust-region hit floor with tiny gradient
+    if (mode == CP_MODE_MAXIMUM .and. gnorm < 1.0e-4_dp) then
+      call field_eval_flow_point(fld, r, fval, flow_grad=g, flow_hess=h6, err=err)
+      if (.not. err%is_ok()) return
+      call hessian_eigen3(h6, flow_eigs, vecs, ok_eig)
+      if (ok_eig) then
+        cp_pos = r
+        call finalize_cp_classification(fld, r, mode, flow_eigs, vecs, cp_val, hess_eigs, cp_type, err)
+        if (.not. err%is_ok()) return
+        converged = mode_matches_type(mode, cp_type)
+        return
+      end if
+    end if
 
     cp_pos = r
     call field_eval_point(fld, r, cp_val, err=err)

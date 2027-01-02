@@ -6,19 +6,20 @@
 - **Screened AO/MO evaluation**: Active shells are screened per octree cell AABB before contracting against occupied MO factors ($O(n_{\text{act}} N_{\text{occ}})$ instead of dense $O(N_{\text{ao}}^2)$).
 - **Batched gradient flow**: RK45 steepest-ascent trajectories are evaluated simultaneously across all boundary/stencil points in each cell.
 - **Thread-local accumulation**: Quadrature loops, CSR near-field sweeps, semilocal Libxc evaluations, and basin reductions use per-thread buffers and deterministic reductions—zero atomics in inner loops.
-- **Thread safety**:
-  - `libxc` evaluations allocate clean local `xc_func_type` structs per cell batch.
-  - `FMM3D` (`lfmm3d_s_c_p_vec`) contains internal Fortran `SAVE` state (e.g. `legeexps.f`) and uses internal OpenMP multithreading; `librsbint` always invokes FMM3D outside outer OpenMP regions.
+- **Thread safety & BLAS clamping**:
+  - `libxc` evaluations reuse per-functional thread-safe descriptors cleanly inside OpenMP regions.
+  - Native Cell-Level Octree FMM (`octree_fmm`) uses pure OpenMP level-parallel M2M/M2L/L2L and batched BLAS-3 `DGEMM` with zero mutable `SAVE` state.
+  - `src/core/blas_threads.c` automatically clamps OpenBLAS/BLIS/MKL thread pools to 1 inside OpenMP regions to prevent oversubscription (still export `OPENBLAS_NUM_THREADS=1` / `MKL_NUM_THREADS=1` on HPC nodes for deterministic pinning).
 
 ## 2. Scaling on Single Fat Nodes (32–128+ Cores) & Multi-Node Clusters
-Because FMM3D's internal OpenMP scaling saturates around 4–12 threads on small localized sub-domain trees, **hybrid MPI + OpenMP** gives the best strong scaling on large multi-core fat nodes as well as multi-node clusters:
+On multi-core fat nodes and clusters, **hybrid MPI + OpenMP** reduces thread synchronization and per-rank memory overhead while achieving near-linear strong scaling (e.g., on CSIC Drago 32-core nodes, `2 MPI × 16 OpenMP` on naphthalene reaches **4.83×** over 4 cores in `39.6 s`, and `4 MPI × 8 OpenMP` on 24-atom caffeine reaches **99.3% efficiency** from 16 to 32 cores in `247.5 s` with lower peak RSS than pure OpenMP):
 
 ```bash
-# Example: 64-core fat node -> 8 MPI ranks x 8 OpenMP threads (single-threaded BLAS)
+# Example: 32-core node -> 4 MPI ranks x 8 OpenMP threads (single-threaded BLAS)
 export OMP_NUM_THREADS=8
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
-mpiexec -n 8 python run_tm_iqa.py
+mpiexec -n 4 python run_tm_iqa.py
 ```
 
 How work is distributed across MPI ranks:
@@ -55,8 +56,8 @@ srun python run_tm_iqa.py
 
 ### HPC Compiler & Build Presets
 `librsbint` ships [CMakePresets.json](https://github.com/rlaplaza-lab/librsbint/blob/main/CMakePresets.json) and `scripts/build_deps.sh` for non-root cluster builds across GNU (`gfortran`), Intel oneAPI (`ifx`/`ifort` + MKL), Cray (`ftn`), LLVM Flang, and NVHPC:
-- `FindLibxc.cmake` and `FindFMM3D.cmake` automatically honor `LIBXC_ROOT`, `FMM3D_ROOT`, `EBROOTLIBXC`/`EBROOTFMM3D` (EasyBuild), `CONDA_PREFIX`, `SPACK_VIEW`, and `pkg-config`, and support both shared and static libraries.
-- Pass `-DLIBRSBINT_REQUIRE_MPI=ON -DLIBRSBINT_REQUIRE_FMM3D=ON -DLIBRSBINT_REQUIRE_LIBXC=ON` (enabled automatically in `--preset hpc-gnu` and `--preset hpc-intel`) so misconfigured module environments fail fast at configure time.
+- `FindLibxc.cmake` and `FindMolsymm.cmake` automatically honor `LIBXC_ROOT`, `MOLSYMM_ROOT`, `EBROOTLIBXC` (EasyBuild), `CONDA_PREFIX`, `SPACK_VIEW`, and `pkg-config`, and support both shared and static libraries.
+- Native Cell-FMM requires no external library. Pass `-DLIBRSBINT_REQUIRE_MPI=ON -DLIBRSBINT_REQUIRE_LIBXC=ON` (enabled automatically in `--preset hpc-gnu` and `--preset hpc-intel`) so misconfigured module environments fail fast at configure time.
 
 ## 3. MO Localization, Screening, and PySCF Interoperability
 - By default (`localize_mos=True`, `eps_screen=1e-6` Eh), `librsbint` applies built-in **Löwdin Pipek-Mezey** orthogonal localization to the occupied space before computing $X_{AB}$ (unitary invariance guarantees exact $X_{AB}$, $\rho$, $\lambda(A)$, $\delta(A,B)$) and uses energy-audited Young $L^1$–$L^2$ pair screening plus sub-domain FMM on active cells and basins.
@@ -66,7 +67,7 @@ srun python run_tm_iqa.py
 - For CASSCF wavefunctions with many inactive core orbitals, pass `n_core=<n_inactive>` with active-space `(n_act, n_act)` and `(n_act, n_act, n_act, n_act)` RDMs to avoid $O(N_{\text{mo}}^6)$ full-space factorization.
 
 ## 4. Memory Budgeting on Fat Nodes vs Constrained CPUs
-`choose_fmm_batch_nd` (`src/core/timers.f90`) caps the simultaneous multi-density FMM3D batch width `nd` against `max_memory_mb` (default 4096 MiB, `fmm_batch_cap=32`). Increase `max_memory_mb` (e.g., `16384` or `32768`) on high-RAM fat nodes via `run_iqa(..., max_memory_mb=16384)` for wider FMM batches; lower it on small laptops/CI runners. Detailed per-stage timings (`t_1e`, `t_coulomb`, `t_fmm_solve`, `t_nearfield`, `t_localize`, `t_exchange`, `t_xc`, `n_pairs_total`, `n_pairs_kept`, `n_fmm_calls`) are reported in `Results.diagnostics`.
+`choose_fmm_batch_nd` (`src/core/timers.f90`) and dynamic Cell-FMM workspace sizing cap simultaneous multi-density batch width `nd` against `max_memory_mb` (default 4096 MiB, `fmm_batch_cap=32`). Increase `max_memory_mb` (e.g., `16384` or `32768`) on high-RAM fat nodes via `run_iqa(..., max_memory_mb=16384)` for wider Cell-FMM batches; lower it on small laptops/CI runners. Detailed per-stage timings (`t_1e`, `t_coulomb`, `t_fmm_solve`, `t_nearfield`, `t_localize`, `t_exchange`, `t_xc`, `n_pairs_total`, `n_pairs_kept`, `n_fmm_calls`) are reported in `Results.diagnostics`.
 
 ## 5. Reproducible Build Mode
 Building with `-DCMAKE_BUILD_TYPE=Reproducible` enforces `-fno-fast-math -ffp-contract=off -fprotect-parens -fno-unsafe-math-optimizations` and deterministic compensated reductions.

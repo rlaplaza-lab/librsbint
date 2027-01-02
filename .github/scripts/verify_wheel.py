@@ -2,8 +2,8 @@
 
 Runs inside an isolated virtualenv with zero LD_LIBRARY_PATH / DYLD_LIBRARY_PATH overrides
 and zero external QC dependencies (no PySCF required), verifying:
-  - OpenMP, FMM3D, and Libxc are all linked and functional from bundled wheel libraries
-  - QTAIM partition inspection, HF-IQA (FMM3D vs Direct parity), and PBE0 DFT-IQA
+  - OpenMP, Cell-FMM, Libxc, and libmolsymm are linked and functional from bundled wheel libraries
+  - QTAIM partition inspection, HF-IQA (Cell-FMM vs Direct parity), and PBE0 DFT-IQA
   - Results HDF5 round-trip and post-hoc fragment grouping
 """
 
@@ -21,7 +21,7 @@ def main() -> None:
     print("Build summary:", lr.build_summary())
     feats = lr.features()
     print("Features:", feats)
-    for req in ("openmp", "fmm3d", "libxc", "molsymm"):
+    for req in ("openmp", "libxc", "molsymm"):
         if not feats[req]:
             raise RuntimeError(f"Expected bundled wheel feature {req!r}=True, got {feats}")
     print("Libxc version:", lr.libxc_version())
@@ -55,16 +55,16 @@ def main() -> None:
         assert len(rep.basins) == 2 and rep.unmatched_atoms == []
         assert wf.symmetry().point_group == "Dinfh"
 
-        res_fmm = wf.run_iqa(part, grid=grid, method="hf", backend="fmm", eps_fmm=1e-7)
+        res_fmm = wf.run_iqa(part, grid=grid, method="hf", backend="octree_fmm", eps_fmm=5e-6)
         res_dir = wf.run_iqa(part, grid=grid, method="hf", backend="direct", use_symmetry=False)
         assert res_fmm.metadata["symmetry_used"] is True
         diff_e = abs(res_fmm.totals["e_total_assembled"] - res_dir.totals["e_total_assembled"])
-        assert res_fmm.backend == "fmm"
-        assert diff_e < 2e-3, f"FMM (sym) vs direct (nosym) mismatch: {diff_e}"
+        assert res_fmm.backend == "octree_fmm"
+        assert diff_e < 2e-3, f"Cell-FMM (sym) vs direct (nosym) mismatch: {diff_e}"
         assert abs(res_fmm.totals["e_total_assembled"] - (-1.116714)) < 2.5e-2
         assert res_fmm.diagnostics["assembly_residual"] < 1e-12
 
-        res_dft = wf.run_iqa(part, grid=grid, method="dft", functional="pbe0", backend="fmm")
+        res_dft = wf.run_iqa(part, grid=grid, method="dft", functional="pbe0", backend="octree_fmm")
         assert res_dft.diagnostics["assembly_residual"] < 1e-12
         assert res_dft.diagnostics["dft_additivity_residual"] < 1e-12
 
@@ -74,7 +74,7 @@ def main() -> None:
             grouped = reloaded.group({"H2": ["H*"]})
             assert np.isclose(grouped.e_self[0], res_dft.totals["e_total_assembled"], atol=1e-12)
 
-    print("Wheel verification PASSED (OpenMP + FMM3D + Libxc + HDF5).")
+    print("Wheel verification PASSED (OpenMP + Cell-FMM + Libxc + libmolsymm + HDF5).")
 
 
 if __name__ == "__main__":

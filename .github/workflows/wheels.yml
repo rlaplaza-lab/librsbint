@@ -88,12 +88,12 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Cache FMM3D + Libxc + libmolsymm (manylinux_2_28_${{ matrix.arch }})
+      - name: Cache Libxc + libmolsymm (manylinux_2_28_${{ matrix.arch }})
         id: cache-deps
         uses: actions/cache@v4
         with:
           path: ~/.deps/manylinux_2_28_${{ matrix.arch }}
-          key: wheel-deps-manylinux228-${{ matrix.arch }}-fmm3d-v2.1.0-libxc-6.2.2-molsymm-v3.3.0-v1
+          key: wheel-deps-manylinux228-${{ matrix.arch }}-libxc-6.2.2-molsymm-v3.3.0-v2
 
       - name: Build, repair, and verify wheel in manylinux_2_28 container
         env:
@@ -112,7 +112,7 @@ jobs:
             "$IMAGE" bash -euxo pipefail -c '
               dnf install -y --enablerepo=powertools openblas-devel || dnf install -y openblas-devel
 
-              if [ ! -f /deps/lib/libfmm3d.so ] || [ ! -f /deps/lib/libxc.so ] || [ ! -f /deps/lib/libmolsymm.so ]; then
+              if [ ! -f /deps/lib/libxc.so ] || [ ! -f /deps/lib/libmolsymm.so ]; then
                 ARCH_FLAGS="$DEPS_ARCH_FLAGS" /io/scripts/build_deps.sh /deps
               fi
 
@@ -122,7 +122,7 @@ jobs:
               if [ -n "$PORTABLE_ARCH" ]; then
                 CMAKE_EXTRA="-DLIBRSBINT_PORTABLE_ARCH=${PORTABLE_ARCH}"
               fi
-              export CMAKE_ARGS="-DFMM3D_ROOT=/deps -DLIBXC_ROOT=/deps -DMOLSYMM_ROOT=/deps -DLIBRSBINT_ENABLE_MPI=OFF -DLIBRSBINT_ENABLE_HDF5=OFF -DLIBRSBINT_REQUIRE_OPENMP=ON -DLIBRSBINT_REQUIRE_FMM3D=ON -DLIBRSBINT_REQUIRE_LIBXC=ON -DLIBRSBINT_REQUIRE_MOLSYMM=ON -DLIBRSBINT_WARNINGS_AS_ERRORS=ON ${CMAKE_EXTRA}"
+              export CMAKE_ARGS="-DLIBXC_ROOT=/deps -DMOLSYMM_ROOT=/deps -DLIBRSBINT_ENABLE_MPI=OFF -DLIBRSBINT_ENABLE_HDF5=OFF -DLIBRSBINT_REQUIRE_OPENMP=ON -DLIBRSBINT_REQUIRE_LIBXC=ON -DLIBRSBINT_REQUIRE_MOLSYMM=ON -DLIBRSBINT_WARNINGS_AS_ERRORS=ON ${CMAKE_EXTRA}"
               mkdir -p /tmp/raw-wheels
               "$PY" -m build --wheel --outdir /tmp/raw-wheels /io
 
@@ -180,14 +180,14 @@ jobs:
           echo "GFORTRAN=$GFORTRAN" >> "$GITHUB_ENV"
           "$GFORTRAN" --version
 
-      - name: Cache FMM3D + Libxc + libmolsymm (macos-${{ matrix.arch }})
+      - name: Cache Libxc + libmolsymm (macos-${{ matrix.arch }})
         id: cache-deps
         uses: actions/cache@v4
         with:
           path: ~/.deps/macos-${{ matrix.arch }}
-          key: wheel-deps-macos-${{ matrix.arch }}-fmm3d-v2.1.0-libxc-6.2.2-molsymm-v3.3.0-v1
+          key: wheel-deps-macos-${{ matrix.arch }}-libxc-6.2.2-molsymm-v3.3.0-v2
 
-      - name: Build FMM3D + Libxc + libmolsymm (on cache miss)
+      - name: Build Libxc + libmolsymm (on cache miss)
         if: steps.cache-deps.outputs.cache-hit != 'true'
         run: |
           FC="$GFORTRAN" CC=clang CXX=clang++ ARCH_FLAGS="" \
@@ -201,7 +201,7 @@ jobs:
           python -m pip install --upgrade pip build delocate pytest
           mkdir -p raw-wheels wheelhouse
 
-          CMAKE_ARGS="-DCMAKE_Fortran_COMPILER=${GFORTRAN} -DCMAKE_C_COMPILER=clang -DBLA_VENDOR=Apple -DFMM3D_ROOT=${DEPS} -DLIBXC_ROOT=${DEPS} -DMOLSYMM_ROOT=${DEPS} -DLIBRSBINT_ENABLE_MPI=OFF -DLIBRSBINT_ENABLE_HDF5=OFF -DLIBRSBINT_REQUIRE_OPENMP=ON -DLIBRSBINT_REQUIRE_FMM3D=ON -DLIBRSBINT_REQUIRE_LIBXC=ON -DLIBRSBINT_REQUIRE_MOLSYMM=ON -DLIBRSBINT_WARNINGS_AS_ERRORS=ON" \
+          CMAKE_ARGS="-DCMAKE_Fortran_COMPILER=${GFORTRAN} -DCMAKE_C_COMPILER=clang -DBLA_VENDOR=Apple -DLIBXC_ROOT=${DEPS} -DMOLSYMM_ROOT=${DEPS} -DLIBRSBINT_ENABLE_MPI=OFF -DLIBRSBINT_ENABLE_HDF5=OFF -DLIBRSBINT_REQUIRE_OPENMP=ON -DLIBRSBINT_REQUIRE_LIBXC=ON -DLIBRSBINT_REQUIRE_MOLSYMM=ON -DLIBRSBINT_WARNINGS_AS_ERRORS=ON" \
             python -m build --wheel --outdir raw-wheels .
 
           delocate-wheel --require-archs "${ARCH}" -w wheelhouse -v raw-wheels/*.whl

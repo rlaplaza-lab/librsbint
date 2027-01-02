@@ -1,4 +1,4 @@
-"""Fixed-accuracy lightweight benchmark harness (Direct vs FMM3D, HF / DFT / CASSCF)."""
+"""Fixed-accuracy lightweight benchmark harness (Direct vs Cell-FMM, HF / DFT / CASSCF)."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ def run_benchmarks() -> dict:
     feats = lr.features()
     cases: list[dict] = []
 
-    # 1. H2 STO-3G HF: Direct vs FMM3D at fixed quadrature grid
+    # 1. H2 STO-3G HF: Direct vs Cell-FMM at fixed quadrature grid
     mol_h2 = gto.M(atom="H 0 0 -0.7; H 0 0 0.7", basis="sto-3g", unit="Bohr", verbose=0)
     mf_h2 = scf.RHF(mol_h2).run()
     with (
@@ -38,8 +38,8 @@ def run_benchmarks() -> dict:
         wf.partition("aim", ngrid_axis=9) as p,
         wf.grid(p, atol=4e-4, init_level=2, max_depth=4, max_points=20000, rule_order=4) as g,
     ):
-        for be in ["direct", "fmm"] if feats["fmm3d"] else ["direct"]:
-            res = wf.run_iqa(p, grid=g, method="hf", backend=be, eps_fmm=1e-7)
+        for be in ["direct", "octree_fmm"]:
+            res = wf.run_iqa(p, grid=g, method="hf", backend=be, eps_fmm=5e-6)
             cases.append(_bench_case("H2/STO-3G", "hf", be, res, mf_h2.e_tot))
 
     # 2. H2 STO-3G PBE0 DFT-IQA (Francisco 2016)
@@ -85,13 +85,13 @@ def main() -> None:
         return
     print(f"librsbint {report['library_version']} | {report['build_summary']}")
     print(
-        f"{'Case':<24} {'Method':<15} {'Backend':<7} {'nq':>7} "
+        f"{'Case':<24} {'Method':<15} {'Backend':<10} {'nq':>7} "
         f"{'Time(s)':>8} {'RSS(MB)':>8} {'|dE|(Eh)':>10}"
     )
-    print("-" * 85)
+    print("-" * 88)
     for c in report["cases"]:
         print(
-            f"{c['name']:<24} {c['method']:<15} {c['backend']:<7} {c['nq']:>7d} "
+            f"{c['name']:<24} {c['method']:<15} {c['backend']:<10} {c['nq']:>7d} "
             f"{c['wall_time_s']:>8.3f} {c['peak_rss_mb']:>8.1f} {c['abs_energy_error']:>10.2e}"
         )
 

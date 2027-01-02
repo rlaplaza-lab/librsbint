@@ -9,7 +9,6 @@ module librsbint_elf
 
   real(dp), parameter, public :: ELF_DEFAULT_RHO_MIN = 1.0e-12_dp
   real(dp), parameter, public :: ELF_DEFAULT_REG_EPS = 0.0_dp
-  real(dp), parameter, public :: ELF_DEFAULT_FD_STEP = 1.0e-5_dp
   real(dp), parameter         :: CHI_OVERFLOW_CAP    = 1.0e150_dp
 
   integer(i32), parameter :: H_I(6) = [1, 1, 1, 2, 2, 3]

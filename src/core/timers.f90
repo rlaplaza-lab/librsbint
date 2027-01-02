@@ -7,7 +7,6 @@ module librsbint_timers
   private
 
   type, public :: perf_counters_t
-    real(dp)     :: t_quad      = 0.0_dp
     real(dp)     :: t_1e        = 0.0_dp
     real(dp)     :: t_coulomb   = 0.0_dp
     real(dp)     :: t_fmm_solve = 0.0_dp
@@ -22,7 +21,7 @@ module librsbint_timers
     real(dp)     :: peak_rss_mb = 0.0_dp
   end type perf_counters_t
 
-  public :: wall_time_sec, peak_rss_mb, estimate_coulomb_memory_mb, choose_fmm_batch_nd
+  public :: wall_time_sec, peak_rss_mb
 
 contains
 
@@ -61,39 +60,5 @@ contains
     end do
     close(u)
   end function peak_rss_mb
-
-  ! Pre-allocation memory estimate (MiB) for Coulomb/FMM workspace
-  pure real(dp) function estimate_coulomb_memory_mb(nq, batch_nd, use_fmm) result(mb)
-    integer(i64), intent(in) :: nq
-    integer(i32), intent(in) :: batch_nd
-    logical,      intent(in) :: use_fmm
-    real(dp) :: bytes
-
-    ! Base point cloud: 3*8 (coords) + 8 (weights) + 8 (basin_id) + 8 (densities)
-    bytes = real(nq, dp) * 48.0_dp
-    if (use_fmm) then
-      ! charge(nd, nq) + pot(nd, nq) + FMM internal tree/multipole workspace (~160 B/pt)
-      bytes = bytes + real(nq, dp) * (16.0_dp * real(max(1_i32, batch_nd), dp) + 160.0_dp)
-    end if
-    mb = bytes / (1024.0_dp * 1024.0_dp)
-  end function estimate_coulomb_memory_mb
-
-  ! Select safe FMM multi-density batch size nd respecting memory budget.
-  ! Accounts for FMM3D internal multipole/local/plane-wave expansions (~4 KiB/pt/vec at eps~1e-7).
-  pure integer(i32) function choose_fmm_batch_nd(nq, total_vecs, max_mem_mb, user_cap) result(nd)
-    integer(i64), intent(in) :: nq
-    integer(i32), intent(in) :: total_vecs
-    integer(i64), intent(in) :: max_mem_mb
-    integer(i32), intent(in), optional :: user_cap
-    real(dp) :: avail_bytes, bytes_per_vec
-    integer(i32) :: cap
-
-    cap = 32_i32
-    if (present(user_cap)) cap = max(1_i32, user_cap)
-    avail_bytes   = max(64.0_dp, real(max_mem_mb, dp) * 0.50_dp) * 1024.0_dp * 1024.0_dp
-    bytes_per_vec = max(1.0_dp, 4096.0_dp * real(max(1_i64, nq), dp))
-    nd = int(min(real(cap, dp), max(1.0_dp, avail_bytes / bytes_per_vec)), i32)
-    nd = max(1_i32, min(nd, max(1_i32, total_vecs)))
-  end function choose_fmm_batch_nd
 
 end module librsbint_timers

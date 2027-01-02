@@ -47,14 +47,14 @@
         "LIBRSBINT_ENABLE_OPENMP": "OFF",
         "LIBRSBINT_ENABLE_MPI": "OFF",
         "LIBRSBINT_ENABLE_HDF5": "OFF",
-        "LIBRSBINT_ENABLE_FMM3D": "OFF",
         "LIBRSBINT_ENABLE_LIBXC": "OFF",
+        "LIBRSBINT_ENABLE_MOLSYMM": "OFF",
         "LIBRSBINT_BUILD_TESTS": "ON"
       }
     },
     {
       "name": "hpc-gnu",
-      "displayName": "HPC GNU (OpenMP + MPI + FMM3D + Libxc + -march=native)",
+      "displayName": "HPC GNU (OpenMP + MPI + Libxc + Cell-FMM + -march=native)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/hpc-gnu",
       "cacheVariables": {
@@ -62,14 +62,13 @@
         "LIBRSBINT_MARCH_NATIVE": "ON",
         "LIBRSBINT_REQUIRE_OPENMP": "ON",
         "LIBRSBINT_REQUIRE_MPI": "ON",
-        "LIBRSBINT_REQUIRE_FMM3D": "ON",
         "LIBRSBINT_REQUIRE_LIBXC": "ON",
         "LIBRSBINT_BUILD_TESTS": "ON"
       }
     },
     {
       "name": "hpc-intel",
-      "displayName": "HPC Intel oneAPI (ifx/icx + MKL + MPI + FMM3D + Libxc + -xHost)",
+      "displayName": "HPC Intel oneAPI (ifx/icx + MKL + MPI + Libxc + Cell-FMM + -xHost)",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/hpc-intel",
       "cacheVariables": {
@@ -80,7 +79,6 @@
         "LIBRSBINT_MARCH_NATIVE": "ON",
         "LIBRSBINT_REQUIRE_OPENMP": "ON",
         "LIBRSBINT_REQUIRE_MPI": "ON",
-        "LIBRSBINT_REQUIRE_FMM3D": "ON",
         "LIBRSBINT_REQUIRE_LIBXC": "ON",
         "LIBRSBINT_BUILD_TESTS": "ON"
       }

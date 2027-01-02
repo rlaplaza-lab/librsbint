@@ -20,7 +20,7 @@ module librsbint_cell_rules
 
   integer(i32), parameter :: MAX_CELL_BASINS = 16_i32
 
-  public :: eval_cell_rule_scalar, eval_cell_points_classified, eval_cell_error_pair
+  public :: eval_cell_points_classified, eval_cell_error_pair
 
 contains
 
@@ -80,48 +80,6 @@ contains
     if (.not. err%is_ok()) return
     call err%clear()
   end subroutine eval_cell_points_classified
-
-  ! Integrate a scalar integrand (or constant 1.0 if fld is absent) over a single cell
-  ! returning total positive-basin mass, absolute integrand norm, and unassigned/ambiguous mass.
-  subroutine eval_cell_rule_scalar(cell, part, order, integral_val, abs_integral, &
-                                   ambiguous_val, err, fld, lut)
-    type(octree_cell_t),   intent(in)    :: cell
-    type(partition_t),     intent(in)    :: part
-    integer(i32),          intent(in)    :: order
-    real(dp),              intent(out)   :: integral_val, abs_integral, ambiguous_val
-    type(error_t),         intent(inout) :: err
-    type(field_t),         intent(in), optional :: fld
-    type(octree_lookup_t), intent(in), optional :: lut
-
-    integer(i32) :: npts, q
-    real(dp) :: pts(3, order*order*order), wts(order*order*order), fvals(order*order*order)
-    integer(i64) :: bids(order*order*order)
-    integer(i32) :: sts(order*order*order)
-
-    integral_val  = 0.0_dp
-    abs_integral  = 0.0_dp
-    ambiguous_val = 0.0_dp
-
-    call eval_cell_points_classified(cell, part, order, npts, pts, wts, bids, sts, err, lut=lut)
-    if (.not. err%is_ok() .or. npts == 0_i32) return
-
-    if (present(fld)) then
-      call field_eval_batch(fld, pts(:, 1:npts), fvals(1:npts), err=err)
-      if (.not. err%is_ok()) return
-    else
-      fvals(1:npts) = 1.0_dp
-    end if
-
-    do q = 1_i32, npts
-      if (sts(q) == CLASS_OK .and. bids(q) > 0_i64) then
-        integral_val = integral_val + wts(q) * fvals(q)
-        abs_integral = abs_integral + wts(q) * abs(fvals(q))
-      else if (bids(q) == BASIN_AMBIGUOUS) then
-        ambiguous_val = ambiguous_val + wts(q) * abs(fvals(q))
-      end if
-    end do
-    call err%clear()
-  end subroutine eval_cell_rule_scalar
 
   ! Apply smooth C^infty octree partition-of-unity weight (1 - sum_k chi_k) to integrand values
   pure subroutine apply_octree_pou_weights(npts, pts, n_beta, beta_centers, beta_radii, fvals, lat)

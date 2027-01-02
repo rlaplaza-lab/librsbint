@@ -28,7 +28,6 @@ Examples
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import hashlib
 import json
 import math
@@ -524,82 +523,9 @@ def _maybe_run_iqa(
 
 def _write_canonical_hdf5_standalone(path: Path, data: dict[str, Any]) -> None:
     """Write canonical librsbint HDF5 v0.1 without requiring compiled librsbint/cffi."""
-    import h5py
+    from librsbint.io import write_data_hdf5
 
-    s, b, e = data["system"], data["basis"], data["electronic"]
-    pd = data.get("pairdensity")
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with h5py.File(tmp, "w") as f:
-        f.attrs["schema_name"] = "librsbint"
-        f.attrs["schema_version"] = "0.1"
-        gsys = f.create_group("system")
-        gsys.create_dataset(
-            "atomic_numbers", data=np.ascontiguousarray(s["atomic_numbers"], np.int32)
-        )
-        gsys.create_dataset(
-            "nuclear_charges", data=np.ascontiguousarray(s["nuclear_charges"], np.float64)
-        )
-        gsys.create_dataset("coords", data=np.ascontiguousarray(s["coords_bohr"], np.float64))
-        gsys.attrs["net_charge"] = float(s["net_charge"])
-        gsys.attrs["spin_mult"] = int(s["spin_mult"])
-        gsys.attrs["nuclear_repulsion"] = float(s["nuclear_repulsion"])
-        gsys.attrs["method"] = str(s.get("method", "unknown"))
-        gsys.attrs["reference_e_total"] = float(s.get("reference_e_total", float("nan")))
-        gsys.attrs["reference_e_xc"] = float(s.get("reference_e_xc", float("nan")))
-
-        gbas = f.create_group("basis")
-        for key, dtype in (
-            ("shell_centers", np.int32),
-            ("shell_ang_mom", np.int32),
-            ("shell_is_spherical", np.int8),
-            ("shell_prim_offsets", np.int32),
-            ("prim_exponents", np.float64),
-            ("prim_coeffs", np.float64),
-        ):
-            gbas.create_dataset(key, data=np.ascontiguousarray(b[key], dtype=dtype))
-        gbas.attrs["ao_ordering"] = str(b.get("ao_ordering", "pyscf_cart"))
-        gbas.attrs["spherical_convention"] = str(b.get("spherical_convention", "pyscf_sph"))
-        gbas.attrs["normalization_convention"] = str(
-            b.get("normalization_convention", "pyscf_radial")
-        )
-        gbas.attrs["nao"] = int(b["nao"])
-
-        gel = f.create_group("electronic")
-        for key in (
-            "overlap",
-            "dm_alpha",
-            "dm_beta",
-            "mo_coeff_alpha",
-            "mo_coeff_beta",
-            "mo_occ_alpha",
-            "mo_occ_beta",
-        ):
-            if key in e and e[key] is not None:
-                gel.create_dataset(key, data=np.ascontiguousarray(e[key], dtype=np.float64))
-        gel.attrs["is_complex"] = False
-        gel.attrs["n_alpha"] = float(e["n_alpha"])
-        gel.attrs["n_beta"] = float(e["n_beta"])
-        gel.attrs["is_restricted"] = bool(e.get("is_restricted", False))
-        gel.attrs["method"] = str(e.get("method", s.get("method", "unknown")))
-        gel.attrs["functional_id"] = str(e.get("functional_id", ""))
-
-        for grp in ("partition", "quadrature", "pairdensity", "results", "errors"):
-            f.require_group(grp)
-        if pd is not None:
-            gpd = f["pairdensity"]
-            for key in ("dm1_mo", "dm2_mo"):
-                if key in pd and pd[key] is not None:
-                    gpd.create_dataset(key, data=np.ascontiguousarray(pd[key], dtype=np.float64))
-            gpd.attrs["tensor_ordering"] = "chemist"
-            gpd.attrs["normalization"] = "N(N-1)"
-            gpd.attrs["spin_convention"] = "spin_summed"
-            gpd.attrs["method"] = str(pd.get("method", s.get("method", "unknown")))
-
-        gprov = f.create_group("provenance")
-        gprov.attrs["library_version"] = "0.1.0"
-        gprov.attrs["build_summary"] = "pyscf-standalone"
-        gprov.attrs["timestamp_utc"] = dt.datetime.now(dt.timezone.utc).isoformat()
-    tmp.replace(path)
+    write_data_hdf5(path, data, extra_provenance={"build_summary": "pyscf-standalone"})
 
 
 def _extract_pyscf_standalone(mol: Any, obj: Any, kind: str) -> dict[str, Any]:

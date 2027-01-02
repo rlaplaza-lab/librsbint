@@ -18,7 +18,7 @@ module librsbint_exp_sum_coulomb
 
   public :: exp_sum_1r_init, exp_sum_1d_lagrange_matrix, exp_sum_cube_pair_contract
   public :: exp_sum_build_canonical_cube_matrix
-  public :: exp_sum_init_cross21_tables, exp_sum_cross21_contract_both
+  public :: exp_sum_init_cross21_tables, exp_sum_cross21_contract_both, exp_sum_cross21_contract_batch
 
 contains
 
@@ -440,6 +440,34 @@ contains
     val_12 = jac * acc12
     val_21 = jac * acc21
   end subroutine exp_sum_cross21_contract_both
+
+  ! Batched single-direction contraction for 2:1 cross-level cubes across K symmetric pairs:
+  !   val = sum_{k=1..k_act} w_act(k) * I(f1(:,:,:,k), g2(:,:,:,k))
+  pure subroutine exp_sum_cross21_contract_batch(esum, p, k_cross, cross_act, idx1, idx2, idx3, h_large, &
+                                                 k_act, f1, g2, w_act, val)
+    type(exp_sum_1r_t), intent(in)  :: esum
+    integer(i32),       intent(in)  :: p, idx1, idx2, idx3, k_act
+    real(dp),           intent(in)  :: k_cross(p, p, 4, esum%n_terms), h_large
+    logical,            intent(in)  :: cross_act(4, esum%n_terms)
+    real(dp),           intent(in)  :: f1(p, p, p, k_act), g2(p, p, p, k_act), w_act(k_act)
+    real(dp),           intent(out) :: val
+
+    real(dp) :: acc, jac, om
+    integer(i32) :: m, k
+
+    acc = 0.0_dp
+    do m = 1_i32, esum%n_terms
+      if (.not. (cross_act(idx1, m) .and. cross_act(idx2, m) .and. cross_act(idx3, m))) cycle
+      om = esum%omegas(m)
+      do k = 1_i32, k_act
+        acc = acc + (om * w_act(k)) * contract_3d_sep(p, k_cross(:, :, idx1, m), &
+                                                      k_cross(:, :, idx2, m), k_cross(:, :, idx3, m), &
+                                                      f1(:, :, :, k), g2(:, :, :, k))
+      end do
+    end do
+    jac = 0.125_dp * (h_large * h_large) * (h_large * h_large) * h_large
+    val = jac * acc
+  end subroutine exp_sum_cross21_contract_batch
 
   ! O(R * p^4) 3D sum-factorized continuous Coulomb integral between ANY two interior cubes
   ! C1 = [xmin1, xmin1 + h1]^3 and C2 = [xmin2, xmin2 + h2]^3 (handles cross-level pairs h1 /= h2!).

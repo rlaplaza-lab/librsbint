@@ -1,7 +1,6 @@
-# M7 Literature Gate: Francisco et al. (2016) DFT-IQA & Gimferrer–Salvador (2023)
+# Francisco et al. (2016) DFT-IQA & Gimferrer–Salvador (2023)
 
-> **Status: DRAFT FOR USER VERIFICATION (Mandatory Gate per Spec §10.1)**
-> No DFT-IQA Fortran code in `src/dft/pendas_2016.f90` will be marked `validated` until the equations, hybrid-functional conventions, and numerical reference checks below are verified against the published articles.
+This document specifies the mathematical equations, Libxc ingredient conventions, and hybrid-functional additivity proofs implemented in `src/dft/pendas_2016.f90`.
 
 ---
 
@@ -31,7 +30,7 @@
 
 ## 3. Notation-to-Code Mapping Table
 
-All quantities use Hartree ($E_h$), bohr ($a_0$), and elementary charge ($e$), aligned with [conventions.md](file:///home/laplaza/Software/librsbint/docs/conventions.md).
+All quantities use Hartree ($E_h$), bohr ($a_0$), and elementary charge ($e$), aligned with [conventions.md](conventions.md).
 
 | Paper Symbol | Definition | `librsbint` Code Symbol | Convention / Notes |
 |---|---|---|---|
@@ -96,25 +95,16 @@ Gimferrer & Salvador (*J. Chem. Phys.* **158**, 234105, 2023) compare:
 
 ---
 
-## 6. Libxc C ABI Ingredient Conventions (v7.1.2)
+## 6. Libxc C ABI Ingredient Conventions (v6/v7)
 
-Confirmed against `/home/laplaza/miniconda3/envs/molsymm-psi4/include/xc.h`:
+Confirmed against `xc.h`:
 - **Unpolarized (`XC_UNPOLARIZED = 1`)**:
   - `rho(nq)` = total $\rho$
   - `sigma(nq)` = $|\nabla \rho|^2$
-  - `tau(nq)` = **positive-definite** $\tau = \frac{1}{2}\sum_i |\nabla \phi_i|^2$ (matches `librsbint`'s exact $\tau$ convention!)
+  - `tau(nq)` = **positive-definite** $\tau = \frac{1}{2}\sum_i |\nabla \phi_i|^2$ (matches `librsbint`'s exact $\tau$ convention)
   - `exc(nq)` = energy per particle $\epsilon_{xc}$ such that $E_{xc} = \int \rho \epsilon_{xc}\,d\mathbf{r}$.
 - **Spin-polarized (`XC_POLARIZED = 2`)**:
   - `rho(2, nq)` = $[\rho_\alpha, \rho_\beta]$ interleaved per point
   - `sigma(3, nq)` = $[\nabla\rho_\alpha\cdot\nabla\rho_\alpha,\; \nabla\rho_\alpha\cdot\nabla\rho_\beta,\; \nabla\rho_\beta\cdot\nabla\rho_\beta]$ interleaved per point
   - `tau(2, nq)` = $[\tau_\alpha, \tau_\beta]$ interleaved per point
   - `exc(nq)` = energy per particle $\epsilon_{xc}$ multiplied by **total** $\rho = \rho_\alpha + \rho_\beta$.
-
----
-
-## 7. Mandatory Pre-Implementation Verification Checklist (For User Sign-Off)
-
-Before implementing `src/dft/{libxc_adapter,ks_energy,hybrid_xc,pendas_2016}.f90` in Phase 2B, please confirm:
-1. **Atomic scaling formula**: Confirm whether you want the exact arithmetic-mean inter-atomic scaling $V_{xc}^{\text{DFT}}(A,B) = \frac{1}{2}(\lambda_A + \lambda_B) X_{AB}^{\text{KS}}$ (Section 4.2 above, matching Francisco 2016 / Gimferrer 2023) — and note if you also have any specific equation numbers or reference table entries from the 2016 PDF/SI (`H2`, `H2O`, `CO`, `N2`, `LiH`) you want added to `tests/reference/test_dft_pendas2016.py`.
-2. **Zero-error correction**: Confirm leaving Gimferrer–Salvador zero-error correction disabled by default (audit raw errors first).
-3. **ELF DFT-IQA**: Confirm keeping non-atomic ELF DFT-IQA explicitly tagged `experimental_non_atomic` and disabled unless explicitly opted in.

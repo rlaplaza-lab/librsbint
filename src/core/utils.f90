@@ -114,8 +114,8 @@ module librsbint_utils
   end interface
 
   public :: dgemm, dsyrk, dsyev, dgemv, dgeqp3, dorgqr, dgesvd, dgels, dpotrf, dpotrs, zgemm, zherk
-  public :: find_basin_slot, build_point_slot_map
-  public :: sort_indices_by_dp, sort_i64_asc
+  public :: find_basin_slot, build_point_slot_map, collect_unique_basins
+  public :: sort_indices_by_dp, sort_i64_asc, grow_i32
 
 contains
 
@@ -248,5 +248,71 @@ contains
       root = sw
     end do
   end subroutine sift_i64
+
+  subroutine grow_i32(arr, old_n, new_n)
+    integer(i32), allocatable, intent(inout) :: arr(:)
+    integer(i32), intent(in) :: old_n, new_n
+    integer(i32), allocatable :: tmp(:)
+    allocate(tmp(new_n))
+    tmp(1:old_n) = arr(1:old_n)
+    call move_alloc(tmp, arr)
+  end subroutine grow_i32
+
+  ! Collect sorted unique positive basin IDs from (basin_id, status) arrays.
+  subroutine collect_unique_basins(nq, basin_id, status, nb, uniq_ids)
+    integer(i64), intent(in) :: nq
+    integer(i64), intent(in) :: basin_id(:)
+    integer(i32), intent(in) :: status(:)
+    integer(i32), intent(out) :: nb
+    integer(i64), allocatable, intent(out) :: uniq_ids(:)
+
+    integer(i64), allocatable :: buf(:), tmp(:)
+    integer(i64) :: q, bid, last_id
+    integer(i32) :: cap, n_seen, lo, hi, mid, j
+
+    nb = 0_i32
+    cap = 64_i32
+    allocate(buf(cap))
+    n_seen = 0_i32
+    last_id = -1_i64
+
+    do q = 1_i64, nq
+      if (status(q) /= CLASS_OK) cycle
+      bid = basin_id(q)
+      if (bid <= 0_i64 .or. bid == last_id) cycle
+      last_id = bid
+
+      ! Binary search in sorted buf(1:n_seen)
+      lo = 1_i32; hi = n_seen
+      do while (lo <= hi)
+        mid = (lo + hi) / 2_i32
+        if (buf(mid) == bid) then
+          lo = -1_i32; exit
+        else if (buf(mid) < bid) then
+          lo = mid + 1_i32
+        else
+          hi = mid - 1_i32
+        end if
+      end do
+      if (lo < 0_i32) cycle
+
+      if (n_seen == cap) then
+        allocate(tmp(2_i32 * cap))
+        tmp(1:n_seen) = buf(1:n_seen)
+        call move_alloc(tmp, buf)
+        cap = 2_i32 * cap
+      end if
+      do j = n_seen, lo, -1_i32
+        buf(j + 1_i32) = buf(j)
+      end do
+      buf(lo) = bid
+      n_seen = n_seen + 1_i32
+    end do
+
+    nb = n_seen
+    allocate(uniq_ids(max(1_i32, nb)))
+    if (nb > 0_i32) uniq_ids(1:nb) = buf(1:nb)
+    deallocate(buf)
+  end subroutine collect_unique_basins
 
 end module librsbint_utils

@@ -14,8 +14,7 @@ module librsbint_build_info
 
   logical, parameter, public :: LIBRSBINT_HAS_OPENMP = (@HAVE_OPENMP@ == 1)
   logical, parameter, public :: LIBRSBINT_HAS_MPI    = (@HAVE_MPI@ == 1)
-  logical, parameter, public :: LIBRSBINT_HAS_HDF5   = (@HAVE_HDF5@ == 1)
-  logical, parameter, public :: LIBRSBINT_HAS_FMM3D   = (@HAVE_FMM3D@ == 1)
+  logical, parameter, public :: LIBRSBINT_HAS_HDF5    = (@HAVE_HDF5@ == 1)
   logical, parameter, public :: LIBRSBINT_HAS_LIBXC   = (@HAVE_LIBXC@ == 1)
   logical, parameter, public :: LIBRSBINT_HAS_MOLSYMM = (@HAVE_MOLSYMM@ == 1)
 end module librsbint_build_info

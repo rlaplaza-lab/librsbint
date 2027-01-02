@@ -64,35 +64,33 @@ contains
 
     chunk = (n + int(nt, i64) - 1_i64) / int(nt, i64)
 
+    !$omp parallel num_threads(nt) default(none) &
+    !$omp shared(n, keys, idx, keys_tmp, idx_tmp, hist, pref, chunk, nt) &
+    !$omp private(pass, sh, tid, i0, i1, i, b, acc, cnt)
+    tid = omp_thread_num_safe() + 1_i32
+    i0  = int(tid - 1_i32, i64) * chunk + 1_i64
+    i1  = min(n, i0 + chunk - 1_i64)
+
     do pass = 0_i32, 7_i32
       sh = pass * 8_i32
-      hist = 0_i64
+      hist(:, tid) = 0_i64
 
       if (mod(pass, 2_i32) == 0_i32) then
-        !$omp parallel default(none) shared(n, keys, hist, chunk, sh, nt) private(tid, i0, i1, i, b)
-        tid = omp_thread_num_safe() + 1_i32
-        i0  = int(tid - 1_i32, i64) * chunk + 1_i64
-        i1  = min(n, i0 + chunk - 1_i64)
         do i = i0, i1
           b = int(iand(ishft(keys(i), -sh), 255_i64), i32)
           hist(b, tid) = hist(b, tid) + 1_i64
         end do
-        !$omp end parallel
-
+        !$omp barrier
+        !$omp single
         acc = 1_i64
         do b = 0_i32, 255_i32
-          do tid = 1_i32, nt
-            cnt = hist(b, tid)
-            pref(b, tid) = acc
+          do i = 1_i64, int(nt, i64)
+            cnt = hist(b, int(i, i32))
+            pref(b, int(i, i32)) = acc
             acc = acc + cnt
           end do
         end do
-
-        !$omp parallel default(none) shared(n, keys, idx, keys_tmp, idx_tmp, pref, chunk, sh, nt) &
-        !$omp private(tid, i0, i1, i, b, acc)
-        tid = omp_thread_num_safe() + 1_i32
-        i0  = int(tid - 1_i32, i64) * chunk + 1_i64
-        i1  = min(n, i0 + chunk - 1_i64)
+        !$omp end single
         do i = i0, i1
           b   = int(iand(ishft(keys(i), -sh), 255_i64), i32)
           acc = pref(b, tid)
@@ -100,32 +98,22 @@ contains
           idx_tmp(acc)  = idx(i)
           pref(b, tid)  = acc + 1_i64
         end do
-        !$omp end parallel
       else
-        !$omp parallel default(none) shared(n, keys_tmp, hist, chunk, sh, nt) private(tid, i0, i1, i, b)
-        tid = omp_thread_num_safe() + 1_i32
-        i0  = int(tid - 1_i32, i64) * chunk + 1_i64
-        i1  = min(n, i0 + chunk - 1_i64)
         do i = i0, i1
           b = int(iand(ishft(keys_tmp(i), -sh), 255_i64), i32)
           hist(b, tid) = hist(b, tid) + 1_i64
         end do
-        !$omp end parallel
-
+        !$omp barrier
+        !$omp single
         acc = 1_i64
         do b = 0_i32, 255_i32
-          do tid = 1_i32, nt
-            cnt = hist(b, tid)
-            pref(b, tid) = acc
+          do i = 1_i64, int(nt, i64)
+            cnt = hist(b, int(i, i32))
+            pref(b, int(i, i32)) = acc
             acc = acc + cnt
           end do
         end do
-
-        !$omp parallel default(none) shared(n, keys, idx, keys_tmp, idx_tmp, pref, chunk, sh, nt) &
-        !$omp private(tid, i0, i1, i, b, acc)
-        tid = omp_thread_num_safe() + 1_i32
-        i0  = int(tid - 1_i32, i64) * chunk + 1_i64
-        i1  = min(n, i0 + chunk - 1_i64)
+        !$omp end single
         do i = i0, i1
           b   = int(iand(ishft(keys_tmp(i), -sh), 255_i64), i32)
           acc = pref(b, tid)
@@ -133,9 +121,10 @@ contains
           idx(acc)  = idx_tmp(i)
           pref(b, tid) = acc + 1_i64
         end do
-        !$omp end parallel
       end if
+      !$omp barrier
     end do
+    !$omp end parallel
 
     deallocate(keys_tmp, idx_tmp, hist, pref)
     call err%clear()
@@ -203,13 +192,13 @@ contains
     real(dp),        intent(in), optional :: rho_vac, merge_tol
     integer(i32),    intent(out), optional :: basin_map_out(nx, ny, nz)
 
-    integer(i64) :: ntot, n_act, n_vac, n_bnd, v, k, nb_v, nxy, p0, p1, pool_used, pool_cap
+    integer(i64) :: ntot, n_act, n_vac, n_bnd, v, k, nb_v, nxy, p0, p1, m64, pool_used, pool_cap
     integer(i32) :: n_nb, nb_off(3, 26), ix, iy, iz, jx, jy, jz, d, n_up, b_id, nb, b_cap, istat
     integer(i32) :: n_loc, slot, m, n_ext, ie, nt, tid, n_raw_b, j, b_merge, b_canon
-    real(dp) :: nb_wt(26), v_vac, mtol, dvox, f_cur, f_nb, flux_sum, inv_fsum, w_frac, vac_ref
+    real(dp) :: nb_wt(26), v_vac, mtol, dvox, f_cur, f_nb, flux_sum, inv_fsum, w_frac, vac_ref, wsum
     real(dp) :: s_cur(3), r_cur(3), dr_m(3), d2
-    integer(i64), allocatable :: act_keys(:), act_idx(:), th_cnt(:), th_off(:)
-    integer(i32), allocatable :: dom_basin(:), bnd_off(:), bnd_len(:), pool_bid(:), b_remap(:)
+    integer(i64), allocatable :: act_keys(:), act_idx(:), th_cnt(:), th_off(:), bnd_off(:)
+    integer(i32), allocatable :: dom_basin(:), bnd_len(:), pool_bid(:)
     real(dp),     allocatable :: pool_wt(:), ref_flat(:), attr_pos(:,:), attr_val(:)
     real(dp),     allocatable :: vol_tl(:,:), ref_tl(:,:), ext_tl(:,:,:)
     integer(i32) :: loc_bid(MAX_VOX_BASINS), up_bid(26)
@@ -236,13 +225,13 @@ contains
       return
     end if
 
-    ! 1. OpenMP pass: flatten grid & count non-vacuum active voxels per thread
+    ! 1. OpenMP pass: flatten grid, count non-vacuum active voxels per thread, and scatter keys
     nt = max(1_i32, omp_max_threads_safe())
     allocate(th_cnt(nt), th_off(nt))
     th_cnt  = 0_i64
     vac_ref = 0.0_dp
 
-    !$omp parallel default(none) shared(nx, ny, nz, nxy, ref_grid, ref_flat, v_vac, th_cnt) &
+    !$omp parallel num_threads(nt) default(none) shared(nx, ny, nz, nxy, ref_grid, ref_flat, v_vac, th_cnt) &
     !$omp reduction(+:vac_ref) private(tid, ix, iy, iz, v, f_cur)
     tid = omp_thread_num_safe() + 1_i32
     !$omp do schedule(static)
@@ -292,8 +281,8 @@ contains
       return
     end if
 
-    ! Scatter active voxels with radix keys (OpenMP parallel)
-    !$omp parallel default(none) shared(nx, ny, nz, nxy, ref_flat, v_vac, th_off, act_keys, act_idx) &
+    ! Scatter active voxels with radix keys using identical num_threads(nt) static partition
+    !$omp parallel num_threads(nt) default(none) shared(nx, ny, nz, nxy, ref_flat, v_vac, th_off, act_keys, act_idx) &
     !$omp private(tid, ix, iy, iz, v, k, f_cur)
     tid = omp_thread_num_safe() + 1_i32
     k   = th_off(tid)
@@ -337,7 +326,7 @@ contains
     end if
 
     dom_basin = 0_i32
-    bnd_off   = 0_i32
+    bnd_off   = 0_i64
     bnd_len   = 0_i32
     pool_used = 0_i64
     n_bnd     = 0_i64
@@ -508,10 +497,10 @@ contains
             call add_local_weight(loc_bid, loc_wt, n_loc, up_bid(d), w_frac)
           else
             nb_v = up_vox(d)
-            p0   = int(bnd_off(nb_v), i64)
+            p0   = bnd_off(nb_v)
             p1   = p0 + int(bnd_len(nb_v), i64) - 1_i64
-            do m = int(p0, i32), int(p1, i32)
-              call add_local_weight(loc_bid, loc_wt, n_loc, pool_bid(m), w_frac * pool_wt(m))
+            do m64 = p0, p1
+              call add_local_weight(loc_bid, loc_wt, n_loc, pool_bid(m64), w_frac * pool_wt(m64))
             end do
           end if
         end do
@@ -519,6 +508,10 @@ contains
         if (n_loc == 1_i32) then
           dom_basin(v) = loc_bid(1)
         else
+          wsum = sum(loc_wt(1:n_loc))
+          if (wsum > 0.0_dp .and. abs(wsum - 1.0_dp) > 1.0e-12_dp) then
+            loc_wt(1:n_loc) = loc_wt(1:n_loc) / wsum
+          end if
           if (pool_used + int(n_loc, i64) > pool_cap) then
             block
               integer(i32), allocatable :: tb(:)
@@ -532,7 +525,7 @@ contains
             end block
           end if
           dom_basin(v) = -1_i32
-          bnd_off(v)   = int(pool_used + 1_i64, i32)
+          bnd_off(v)   = pool_used + 1_i64
           bnd_len(v)   = n_loc
           do m = 1_i32, n_loc
             pool_bid(pool_used + int(m, i64)) = loc_bid(m)
@@ -549,8 +542,7 @@ contains
     res%n_boundary_voxels = n_bnd
     allocate(res%attractor_coords(3, max(1_i32, nb)), res%attractor_vals(max(1_i32, nb)), &
              res%volumes(max(1_i32, nb)), res%ref_integrals(max(1_i32, nb)), &
-             res%extra_integrals(max(1_i32, nb), max(1_i32, n_ext)), &
-             b_remap(max(1_i32, nb)))
+             res%extra_integrals(max(1_i32, nb), max(1_i32, n_ext)))
     if (nb > 0_i32) then
       res%attractor_coords(:, 1:nb) = attr_pos(:, 1:nb)
       res%attractor_vals(1:nb)      = attr_val(1:nb)
@@ -562,11 +554,12 @@ contains
              ext_tl(max(1_i32, nb), max(1_i32, n_ext), nt))
     vol_tl = 0.0_dp; ref_tl = 0.0_dp; ext_tl = 0.0_dp
 
-    !$omp parallel default(none) &
+    !$omp parallel num_threads(nt) default(none) &
     !$omp shared(n_act, act_idx, dom_basin, bnd_off, bnd_len, pool_bid, pool_wt, &
     !$omp        ref_flat, extra_grids, n_ext, nx, ny, nxy, dvox, vol_tl, ref_tl, ext_tl) &
-    !$omp private(tid, k, v, b_id, f_cur, p0, p1, m, slot, w_frac, ix, iy, iz, ie)
+    !$omp private(tid, k, v, b_id, f_cur, p0, p1, m64, slot, w_frac, ix, iy, iz, ie)
     tid = omp_thread_num_safe() + 1_i32
+    ix = 1_i32; iy = 1_i32; iz = 1_i32
     !$omp do schedule(static)
     do k = 1_i64, n_act
       v     = act_idx(k)
@@ -585,11 +578,11 @@ contains
           ext_tl(b_id, ie, tid) = ext_tl(b_id, ie, tid) + dvox * extra_grids(ix, iy, iz, ie)
         end do
       else if (b_id < 0_i32) then
-        p0 = int(bnd_off(v), i64)
+        p0 = bnd_off(v)
         p1 = p0 + int(bnd_len(v), i64) - 1_i64
-        do m = int(p0, i32), int(p1, i32)
-          slot   = pool_bid(m)
-          w_frac = dvox * pool_wt(m)
+        do m64 = p0, p1
+          slot   = pool_bid(m64)
+          w_frac = dvox * pool_wt(m64)
           vol_tl(slot, tid) = vol_tl(slot, tid) + w_frac
           ref_tl(slot, tid) = ref_tl(slot, tid) + w_frac * f_cur
           do ie = 1_i32, n_ext
@@ -615,7 +608,7 @@ contains
     if (present(basin_map_out)) then
       !$omp parallel do collapse(2) default(none) &
       !$omp shared(nx, ny, nz, nxy, dom_basin, bnd_off, bnd_len, pool_bid, pool_wt, basin_map_out) &
-      !$omp private(ix, iy, iz, v, b_id, p0, p1, m, b_canon, w_frac) schedule(static)
+      !$omp private(ix, iy, iz, v, b_id, p0, p1, m64, b_canon, w_frac) schedule(static)
       do iz = 1_i32, nz
         do iy = 1_i32, ny
           do ix = 1_i32, nx
@@ -624,11 +617,11 @@ contains
             if (b_id >= 0_i32) then
               basin_map_out(ix, iy, iz) = b_id
             else
-              p0 = int(bnd_off(v), i64); p1 = p0 + int(bnd_len(v), i64) - 1_i64
+              p0 = bnd_off(v); p1 = p0 + int(bnd_len(v), i64) - 1_i64
               b_canon = pool_bid(p0); w_frac = pool_wt(p0)
-              do m = int(p0 + 1_i64, i32), int(p1, i32)
-                if (pool_wt(m) > w_frac) then
-                  w_frac = pool_wt(m); b_canon = pool_bid(m)
+              do m64 = p0 + 1_i64, p1
+                if (pool_wt(m64) > w_frac) then
+                  w_frac = pool_wt(m64); b_canon = pool_bid(m64)
                 end if
               end do
               basin_map_out(ix, iy, iz) = b_canon
@@ -640,7 +633,7 @@ contains
     end if
 
     deallocate(ref_flat, act_idx, dom_basin, bnd_off, bnd_len, pool_bid, pool_wt, &
-               attr_pos, attr_val, vol_tl, ref_tl, ext_tl, b_remap)
+               attr_pos, attr_val, vol_tl, ref_tl, ext_tl)
     call err%clear()
   end subroutine yt_partition_and_integrate
 

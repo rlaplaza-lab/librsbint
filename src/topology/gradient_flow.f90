@@ -7,7 +7,7 @@ module librsbint_gradient_flow
                                  lattice_cart_to_tile
   use librsbint_cell,      only: octree_lookup_t, octree_lookup_interior_basin
   use librsbint_field_api, only: field_t, field_eval_flow_batch
-  use librsbint_partition, only: partition_t, PART_KIND_ELF
+  use librsbint_partition, only: partition_t, PART_KIND_ELF, basin_manifold_distance
   implicit none
   private
 
@@ -71,14 +71,14 @@ contains
     real(dp), parameter :: E1  = -5.0_dp / 72.0_dp, E2 = 1.0_dp / 12.0_dp
     real(dp), parameter :: E3  =  1.0_dp / 9.0_dp,  E4 = -1.0_dp / 8.0_dp
 
-    integer(i32) :: n_act, n_next, ia, q, step, best_k, istat
+    integer(i32) :: n_act, n_next, ia, q, step, best_k, istat, n_eu, ie
     integer(i64) :: lut_bid
-    real(dp) :: rcap, cap2, dmin, rtrap, dot_to_attr, err_rk, gnm, h_cap
-    real(dp) :: p_eu(3, 1), f_eu(1), pv_eu(1), k_eu(3, 1), gn_eu(1)
+    real(dp) :: rcap, cap2, dmin, rtrap, dot_to_attr, err_rk, gnm, h_cap, near_pt(3)
     real(dp),     allocatable :: r(:,:), k1(:,:), f0(:), p0(:), gn(:), h(:), bmin_pad(:,:), bmax_pad(:,:)
-    integer(i32), allocatable :: stall_cnt(:), act(:), next_act(:)
-    real(dp),     allocatable :: p_stage(:,:), v_stage(:), pv_stage(:), g_stage(:,:)
+    integer(i32), allocatable :: stall_cnt(:), act(:), next_act(:), eu_ia(:)
+    real(dp),     allocatable :: p_stage(:,:), v_stage(:), pv_stage(:), g_stage(:,:), eu_gn(:)
     real(dp),     allocatable :: k2(:,:), k3(:,:), k4(:,:), r_next(:,:), f_try(:), p_try(:), gn_try(:)
+    logical,      allocatable :: used_eu(:)
     logical :: use_lut, lut_hit
 
     basin_ids   = BASIN_AMBIGUOUS
@@ -102,8 +102,8 @@ contains
 
     allocate(r(3, npts), k1(3, npts), f0(npts), p0(npts), gn(npts), h(npts), &
              bmin_pad(3, npts), bmax_pad(3, npts), &
-             stall_cnt(npts), act(npts), next_act(npts), &
-             p_stage(3, npts), v_stage(npts), pv_stage(npts), g_stage(3, npts), &
+             stall_cnt(npts), act(npts), next_act(npts), eu_ia(npts), used_eu(npts), &
+             p_stage(3, npts), v_stage(npts), pv_stage(npts), g_stage(3, npts), eu_gn(npts), &
              k2(3, npts), k3(3, npts), k4(3, npts), &
              r_next(3, npts), f_try(npts), p_try(npts), gn_try(npts), stat=istat)
     if (istat /= 0) then
@@ -128,7 +128,7 @@ contains
           cycle
         end if
       end if
-      call nearest_attractor(part, r(:, q), best_k, dmin)
+      call nearest_attractor(part, r(:, q), best_k, dmin, near_pt)
       rtrap = max(0.5_dp * rcap, part%basins(best_k)%trap_radius)
       if (dmin <= rtrap) then
         basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 1.0_dp
@@ -140,16 +140,16 @@ contains
     end do
 
     if (n_act == 0_i32) then
-      deallocate(r, k1, f0, p0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, &
-                 p_stage, v_stage, pv_stage, g_stage, k2, k3, k4, r_next, f_try, p_try, gn_try)
+      deallocate(r, k1, f0, p0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, eu_ia, used_eu, &
+                 p_stage, v_stage, pv_stage, g_stage, eu_gn, k2, k3, k4, r_next, f_try, p_try, gn_try)
       call err%clear(); return
     end if
 
     call field_eval_flow_batch(part%field, p_stage(:, 1:n_act), v_stage(1:n_act), &
                                flow_grad=g_stage(:, 1:n_act), phys_val=pv_stage(1:n_act), err=err)
     if (.not. err%is_ok()) then
-      deallocate(r, k1, f0, p0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, &
-                 p_stage, v_stage, pv_stage, g_stage, k2, k3, k4, r_next, f_try, p_try, gn_try)
+      deallocate(r, k1, f0, p0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, eu_ia, used_eu, &
+                 p_stage, v_stage, pv_stage, g_stage, eu_gn, k2, k3, k4, r_next, f_try, p_try, gn_try)
       return
     end if
 
@@ -172,7 +172,7 @@ contains
         basin_ids(q) = BASIN_OUTSIDE; statuses(q) = CLASS_OUTSIDE; confidences(q) = 1.0_dp
         cycle
       end if
-      call nearest_attractor(part, r(:, q), best_k, dmin)
+      call nearest_attractor(part, r(:, q), best_k, dmin, near_pt)
       h(q) = min(h_cap, max(part%step_min, 0.30_dp * dmin))
       n_next = n_next + 1_i32
       next_act(n_next) = q
@@ -189,7 +189,15 @@ contains
         if (present(nsteps_out)) nsteps_out(q) = step
         if (.not. part%lattice%is_periodic) then
           if (any(r(:, q) < bmin_pad(:, q)) .or. any(r(:, q) > bmax_pad(:, q))) then
-            basin_ids(q) = BASIN_OUTSIDE; statuses(q) = CLASS_OUTSIDE; confidences(q) = 1.0_dp
+            if (part%kind == PART_KIND_ELF .and. part%exhaustive .and. part%nbasins > 0_i32) then
+              ! In Gaussian basis sets, ELF eta -> 1 asymptotically in outer valence tails,
+              ! sending outer-lobe trajectories outward past the padded box. Assign such
+              ! exhaustive-ELF trajectories to the nearest basin of their starting point.
+              call nearest_attractor(part, pts(:, q), best_k, dmin, near_pt)
+              basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 0.8_dp
+            else
+              basin_ids(q) = BASIN_OUTSIDE; statuses(q) = CLASS_OUTSIDE; confidences(q) = 1.0_dp
+            end if
             cycle
           end if
         else if (part%lattice%pbc_dim < 3_i32) then
@@ -223,22 +231,14 @@ contains
           end if
         end if
 
-        call nearest_attractor(part, r(:, q), best_k, dmin)
+        call nearest_attractor(part, r(:, q), best_k, dmin, near_pt)
         rtrap = part%basins(best_k)%trap_radius
         if (rtrap > 0.0_dp .and. dmin <= rtrap) then
           basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 1.0_dp
           cycle
         end if
         if (dmin * dmin <= cap2) then
-          if (part%lattice%is_periodic) then
-            block
-              real(dp) :: dr_a(3)
-              call lattice_mic_vec(part%lattice, r(:, q), part%basins(best_k)%attractor_pos, dr_a)
-              dot_to_attr = dot_product(dr_a, k1(:, q))
-            end block
-          else
-            dot_to_attr = dot_product(part%basins(best_k)%attractor_pos - r(:, q), k1(:, q))
-          end if
+          dot_to_attr = dot_product(near_pt - r(:, q), k1(:, q))
           if (dmin <= 0.35_dp * rcap .or. dot_to_attr > 0.2_dp * dmin) then
             basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 1.0_dp
             cycle
@@ -251,10 +251,11 @@ contains
         end if
 
         if (gn(q) < part%grad_tol) then
-          if (p0(q) < part%min_field_val) then
+          if (part%kind == PART_KIND_ELF .and. part%exhaustive .and. part%nbasins > 0_i32 .and. &
+              p0(q) >= 1.0e-3_dp) then
+            basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 0.85_dp
+          else if (p0(q) < part%min_field_val) then
             basin_ids(q) = BASIN_OUTSIDE; statuses(q) = CLASS_OUTSIDE; confidences(q) = 0.5_dp
-          else if (part%kind == PART_KIND_ELF .and. p0(q) > 0.9999_dp) then
-            basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 0.9_dp
           else
             basin_ids(q) = BASIN_AMBIGUOUS; statuses(q) = CLASS_AMBIGUOUS; confidences(q) = 0.0_dp
           end if
@@ -296,27 +297,51 @@ contains
                                      f_try(1:n_act), p_try(1:n_act), k4(:, 1:n_act), gn_try(1:n_act), err)
       if (.not. err%is_ok()) exit
 
-      n_next = 0_i32
+      ! Batch Euler fallback for any accepted steps that dipped below f0
+      n_eu = 0_i32
+      used_eu(1:n_act) = .false.
       do ia = 1_i32, n_act
         q = act(ia)
         err_rk = h(q) * sqrt(sum((E1 * k1(:, q) + E2 * k2(:, ia) + E3 * k3(:, ia) + E4 * k4(:, ia))**2))
         if ((err_rk <= RK23_TOL .and. f_try(ia) >= f0(q) - 1.0e-12_dp * max(1.0_dp, abs(f0(q)))) .or. &
             h(q) <= part%step_min) then
           if (f_try(ia) < f0(q) - 1.0e-10_dp * max(1.0_dp, abs(f0(q)))) then
-            p_eu(:, 1) = r(:, q) + part%step_min * k1(:, q)
-            r_next(:, ia) = p_eu(:, 1)
-            call eval_unit_flow_grad_batch(part%field, p_eu, 1_i32, f_eu, pv_eu, k_eu, gn_eu, err)
-            if (.not. err%is_ok()) exit
-            f_try(ia)  = f_eu(1)
-            p_try(ia)  = pv_eu(1)
-            k4(:, ia)  = k_eu(:, 1)
-            gn_try(ia) = gn_eu(1)
+            n_eu = n_eu + 1_i32
+            eu_ia(n_eu)      = ia
+            used_eu(ia)      = .true.
+            p_stage(:, n_eu) = r(:, q) + part%step_min * k1(:, q)
+            r_next(:, ia)    = p_stage(:, n_eu)
+          end if
+        end if
+      end do
+      if (n_eu > 0_i32) then
+        call eval_unit_flow_grad_batch(part%field, p_stage(:, 1:n_eu), n_eu, &
+                                       v_stage(1:n_eu), pv_stage(1:n_eu), g_stage(:, 1:n_eu), &
+                                       eu_gn(1:n_eu), err)
+        if (.not. err%is_ok()) exit
+        do ie = 1_i32, n_eu
+          ia         = eu_ia(ie)
+          f_try(ia)  = v_stage(ie)
+          p_try(ia)  = pv_stage(ie)
+          k4(:, ia)  = g_stage(:, ie)
+          gn_try(ia) = eu_gn(ie)
+        end do
+      end if
+
+      n_next = 0_i32
+      do ia = 1_i32, n_act
+        q = act(ia)
+        err_rk = h(q) * sqrt(sum((E1 * k1(:, q) + E2 * k2(:, ia) + E3 * k3(:, ia) + E4 * k4(:, ia))**2))
+        if (used_eu(ia) .or. &
+            (err_rk <= RK23_TOL .and. f_try(ia) >= f0(q) - 1.0e-12_dp * max(1.0_dp, abs(f0(q)))) .or. &
+            h(q) <= part%step_min) then
+          if (used_eu(ia)) then
             if (f_try(ia) <= f0(q)) then
               stall_cnt(q) = stall_cnt(q) + 1_i32
               if (stall_cnt(q) >= MAX_STALL_STEPS) then
-                call nearest_attractor(part, r(:, q), best_k, dmin)
+                call nearest_attractor(part, r(:, q), best_k, dmin, near_pt)
                 if (dmin <= max(1.5_dp * rcap, part%basins(best_k)%trap_radius) .or. &
-                    (part%kind == PART_KIND_ELF .and. p0(q) > 0.999_dp)) then
+                    (part%kind == PART_KIND_ELF .and. part%exhaustive .and. p0(q) >= 1.0e-3_dp)) then
                   basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 0.8_dp
                 else
                   basin_ids(q) = BASIN_AMBIGUOUS; statuses(q) = CLASS_AMBIGUOUS; confidences(q) = 0.0_dp
@@ -356,51 +381,59 @@ contains
       act(1:n_act) = next_act(1:n_act)
     end do
 
-    ! Capture trajectories that finished inside an ELF eta > 0.999 valence plateau
-    if (part%kind == PART_KIND_ELF .and. n_act > 0_i32) then
+    ! Capture trajectories that finished inside an ELF valence plateau or converged onto a pruned outer bump
+    if (part%kind == PART_KIND_ELF .and. part%exhaustive .and. n_act > 0_i32) then
       do ia = 1_i32, n_act
         q = act(ia)
-        if (p0(q) > 0.999_dp) then
-          call nearest_attractor(part, r(:, q), best_k, dmin)
+        if (p0(q) >= 1.0e-3_dp) then
+          call nearest_attractor(part, r(:, q), best_k, dmin, near_pt)
           basin_ids(q) = part%basins(best_k)%id; statuses(q) = CLASS_OK; confidences(q) = 0.8_dp
         end if
       end do
     end if
 
-    deallocate(r, k1, f0, p0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, &
-               p_stage, v_stage, pv_stage, g_stage, k2, k3, k4, r_next, f_try, p_try, gn_try)
+    deallocate(r, k1, f0, p0, gn, h, bmin_pad, bmax_pad, stall_cnt, act, next_act, eu_ia, used_eu, &
+               p_stage, v_stage, pv_stage, g_stage, eu_gn, k2, k3, k4, r_next, f_try, p_try, gn_try)
     if (err%is_ok()) call err%clear()
   end subroutine trace_gradient_ascent_batch
 
-  pure subroutine nearest_attractor(part, r, best_k, dmin)
+  pure subroutine nearest_attractor(part, r, best_k, dmin, nearest_pt)
     type(partition_t), intent(in)  :: part
     real(dp),          intent(in)  :: r(3)
     integer(i32),      intent(out) :: best_k
-    real(dp),          intent(out) :: dmin
+    real(dp),          intent(out) :: dmin, nearest_pt(3)
     integer(i32) :: k
-    real(dp) :: d2, best2, dr(3)
+    real(dp) :: d_k, pt_k(3), dr(3)
 
-    best_k = 1_i32
-    best2  = huge(1.0_dp)
-    if (part%lattice%is_periodic) then
-      do k = 1_i32, part%nbasins
-        call lattice_mic_vec(part%lattice, r, part%basins(k)%attractor_pos, dr)
-        d2 = dot_product(dr, dr)
-        if (d2 < best2) then
-          best2  = d2
-          best_k = k
+    best_k     = 1_i32
+    dmin       = huge(1.0_dp)
+    nearest_pt = part%basins(1)%attractor_pos
+    do k = 1_i32, part%nbasins
+      call basin_manifold_distance(part%lattice, part%basins(k), r, d_k, pt_k)
+      if (d_k < dmin) then
+        dmin       = d_k
+        best_k     = k
+        nearest_pt = pt_k
+      end if
+    end do
+    if (part%n_reps > 0_i32 .and. allocated(part%rep_pos)) then
+      do k = 1_i32, part%n_reps
+        if (part%lattice%is_periodic) then
+          call lattice_mic_vec(part%lattice, r, part%rep_pos(:, k), dr)
+          d_k  = sqrt(dot_product(dr, dr))
+          pt_k = r + dr
+        else
+          dr   = part%rep_pos(:, k) - r
+          d_k  = sqrt(dot_product(dr, dr))
+          pt_k = part%rep_pos(:, k)
         end if
-      end do
-    else
-      do k = 1_i32, part%nbasins
-        d2 = sum((r - part%basins(k)%attractor_pos)**2)
-        if (d2 < best2) then
-          best2  = d2
-          best_k = k
+        if (d_k < dmin) then
+          dmin       = d_k
+          best_k     = part%rep_basin_idx(k)
+          nearest_pt = pt_k
         end if
       end do
     end if
-    dmin = sqrt(best2)
   end subroutine nearest_attractor
 
 end module librsbint_gradient_flow

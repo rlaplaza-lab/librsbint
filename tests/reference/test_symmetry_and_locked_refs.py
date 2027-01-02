@@ -447,8 +447,7 @@ def test_h2o_c2v_correlated_rdm2_and_fmm_speedup():
         _assert_exact_symmetry(res_hf_on, bsym)
         assert np.allclose(res_hf_on.populations, res_hf_off.populations, atol=5e-3)
         assert np.allclose(res_hf_on.e_self, res_hf_off.e_self, atol=1e-2)
-        if lr.features()["fmm3d"]:
-            assert res_hf_on.diagnostics["n_fmm_calls"] <= res_hf_off.diagnostics["n_fmm_calls"]
+        assert res_hf_on.diagnostics["n_fmm_calls"] <= res_hf_off.diagnostics["n_fmm_calls"]
 
         res_rdm_on = wf.run_iqa(
             part,

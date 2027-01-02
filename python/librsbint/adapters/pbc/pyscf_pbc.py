@@ -100,6 +100,14 @@ def extract_pyscf_pbc_data(
     if is_kscf:
         raw_kpts = mf.kpts
         if hasattr(raw_kpts, "kpts_ibz") and hasattr(raw_kpts, "weights_ibz"):
+            n_bz = len(getattr(raw_kpts, "kpts", raw_kpts.kpts_ibz))
+            n_ibz = len(raw_kpts.kpts_ibz)
+            if n_ibz < n_bz:
+                raise ValueError(
+                    "PySCF KPoints IBZ-reduced wavefunctions (n_ibz < n_bz) cannot be passed "
+                    "directly to full-BZ Bloch integration; pass an unfolded full-BZ k-mesh "
+                    "(e.g. cell.make_kpts([...]) without space_group_symmetry=True)."
+                )
             kpts_cart = np.ascontiguousarray(raw_kpts.kpts_ibz, dtype=np.float64)
             k_weights = np.ascontiguousarray(raw_kpts.weights_ibz, dtype=np.float64)
         else:

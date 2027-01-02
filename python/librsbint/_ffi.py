@@ -185,7 +185,6 @@ def features() -> dict[str, bool]:
         "openmp": bool(m & (1 << 0)),
         "mpi": bool(m & (1 << 1)),
         "hdf5": bool(m & (1 << 2)),
-        "fmm3d": bool(m & (1 << 3)),
         "libxc": bool(m & (1 << 4)),
         "molsymm": bool(m & (1 << 5)),
     }

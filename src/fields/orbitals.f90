@@ -387,8 +387,30 @@ contains
         end do
         if (err_o > tol) then
           deallocate(sc, chsc)
-          call err%set(LIBRSBINT_ERR_INVARIANT, "Bloch MO orthonormality C^H(k) S(k) C(k) = I failed")
+          call err%set(LIBRSBINT_ERR_INVARIANT, "Bloch alpha MO orthonormality C^H(k) S(k) C(k) = I failed")
           return
+        end if
+        if (.not. is_restricted .and. present(mo_k_beta) .and. present(mo_occ_k_beta)) then
+          call zgemm('N', 'N', int(nao), int(nm), int(nao), (1.0_dp, 0.0_dp), &
+                     state%overlap_k(:, :, ik), int(nao), mo_k_beta(:, :, ik), int(nao), &
+                     (0.0_dp, 0.0_dp), sc, int(nao))
+          call zgemm('C', 'N', int(nm), int(nm), int(nao), (1.0_dp, 0.0_dp), &
+                     mo_k_beta(:, :, ik), int(nao), sc, int(nao), (0.0_dp, 0.0_dp), chsc, int(nm))
+          err_o = 0.0_dp
+          do j = 1_i32, nm
+            do i = 1_i32, nm
+              if (i == j) then
+                err_o = max(err_o, abs(chsc(i, j) - (1.0_dp, 0.0_dp)))
+              else
+                err_o = max(err_o, abs(chsc(i, j)))
+              end if
+            end do
+          end do
+          if (err_o > tol) then
+            deallocate(sc, chsc)
+            call err%set(LIBRSBINT_ERR_INVARIANT, "Bloch beta MO orthonormality C^H(k) S(k) C(k) = I failed")
+            return
+          end if
         end if
       end do
       deallocate(sc, chsc)

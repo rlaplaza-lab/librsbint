@@ -388,7 +388,7 @@ def test_results_utf8_hdf5_coarsen_rdm_audit_and_ven_vnn_grouping(tmp_path: Path
     assert np.allclose(grp.v_en, np.array([[-15.0, -5.0], [-1.0, -4.0]]))
     assert np.allclose(grp.v_nn, v_nn)
 
-    # RDM audit does not report bogus HF delocalization sum error
+    # RDM audit enforces the exact correlated localization/delocalization sum rule
     res_rdm = Results(
         method="rdm",
         backend="direct",
@@ -404,8 +404,8 @@ def test_results_utf8_hdf5_coarsen_rdm_audit_and_ven_vnn_grouping(tmp_path: Path
         v_nn=np.zeros((2, 2)),
         j_matrix=np.eye(2),
         x_matrix=np.zeros((2, 2)),
-        loc_idx=np.zeros(2),
-        deloc_matrix=np.zeros((2, 2)),
+        loc_idx=np.array([0.6, 0.6]),
+        deloc_matrix=np.array([[0.0, 0.8], [0.8, 0.0]]),
         e_self=np.array([-0.5, -0.5]),
         v_cl=np.zeros((2, 2)),
         v_xc=np.zeros((2, 2)),
@@ -417,7 +417,7 @@ def test_results_utf8_hdf5_coarsen_rdm_audit_and_ven_vnn_grouping(tmp_path: Path
             "tail_electrons": 0.0,
         },
     )
-    assert res_rdm.audit(expected_electrons=2.0)["max_deloc_sum_err"] == 0.0
+    assert res_rdm.audit(expected_electrons=2.0)["max_deloc_sum_err"] < 1e-12
 
     # BasinResults and ELFResults UTF-8 HDF5 round-trip
     br = lr.BasinResults(

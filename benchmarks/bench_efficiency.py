@@ -150,6 +150,7 @@ def run_case(
     nq_bl, t_bl, dN_bl = _pyscf_becke_lebedev_1e(mol, mf, level=3)
     grid.close()
     part.close()
+    wf.close()
 
     return {
         "name": case.name,
@@ -174,7 +175,7 @@ def run_case(
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--suite", choices=("standard", "large"), default="standard")
-    ap.add_argument("--backend", choices=("octree_fmm", "fmm", "direct"), default="octree_fmm")
+    ap.add_argument("--backend", choices=("octree_fmm", "direct"), default="octree_fmm")
     ap.add_argument("--eps-fmm", type=float, default=5e-6)
     ap.add_argument("--cutcell-mode", choices=("off", "implicit", "all"), default="implicit")
     ap.add_argument("--max-memory-mb", type=int, default=1024)

@@ -27,18 +27,26 @@ module librsbint_partition
   integer(i32), parameter, public :: BOOL_DIFFERENCE        = 3_i32
   integer(i32), parameter, public :: BOOL_COMMON_REFINEMENT = 4_i32
 
+  integer(i32), parameter, public :: MANIFOLD_POINT         = 0_i32
+  integer(i32), parameter, public :: MANIFOLD_RING          = 1_i32
+  integer(i32), parameter, public :: MANIFOLD_SPHERE        = 2_i32
+
   type, public :: basin_t
-    integer(i64) :: id               = 0_i64
-    integer(i64) :: component_id     = 0_i64
-    real(dp)     :: attractor_pos(3) = 0.0_dp
-    real(dp)     :: attractor_val    = 0.0_dp
-    real(dp)     :: hess_eigs(3)     = 0.0_dp
-    real(dp)     :: bbox_min(3)      = 0.0_dp
-    real(dp)     :: bbox_max(3)      = 0.0_dp
-    real(dp)     :: trap_radius      = 0.0_dp   ! Certified positively-invariant trapping ball radius
-    real(dp)     :: beta_radius      = 0.0_dp   ! Optional certified nuclear beta-sphere radius
-    logical      :: is_nuclear       = .false.
-    integer(i32) :: nucleus_idx      = 0_i32
+    integer(i64) :: id                 = 0_i64
+    integer(i64) :: component_id       = 0_i64
+    real(dp)     :: attractor_pos(3)   = 0.0_dp
+    real(dp)     :: attractor_val      = 0.0_dp
+    real(dp)     :: hess_eigs(3)       = 0.0_dp
+    real(dp)     :: bbox_min(3)        = 0.0_dp
+    real(dp)     :: bbox_max(3)        = 0.0_dp
+    real(dp)     :: trap_radius        = 0.0_dp   ! Certified positively-invariant trapping radius
+    real(dp)     :: beta_radius        = 0.0_dp   ! Optional certified nuclear beta-sphere radius
+    logical      :: is_nuclear         = .false.
+    integer(i32) :: nucleus_idx        = 0_i32
+    integer(i32) :: manifold_kind      = MANIFOLD_POINT
+    real(dp)     :: manifold_center(3) = 0.0_dp
+    real(dp)     :: manifold_axis(3)   = [0.0_dp, 0.0_dp, 1.0_dp]
+    real(dp)     :: manifold_radius    = 0.0_dp
   end type basin_t
 
   type, public :: partition_t
@@ -54,6 +62,10 @@ module librsbint_partition
     type(field_t), pointer :: field => null()
     integer(i32) :: nbasins = 0_i32
     type(basin_t), allocatable :: basins(:)
+    integer(i32) :: n_reps = 0_i32
+    real(dp),     allocatable :: rep_pos(:,:)
+    integer(i32), allocatable :: rep_basin_idx(:)
+    real(dp),     allocatable :: rep_trap_rad(:)
     real(dp)     :: capture_radius  = 0.08_dp
     real(dp)     :: grad_tol        = 1.0e-10_dp
     real(dp)     :: step_max        = 0.20_dp
@@ -74,7 +86,7 @@ module librsbint_partition
   end type partition_t
 
   public :: partition_make_implicit, partition_make_boolean, partition_update_hash
-  public :: implicit_signed_distance
+  public :: implicit_signed_distance, basin_manifold_distance
 
 contains
 
@@ -94,8 +106,9 @@ contains
     end if
     if (part%nbasins > 0_i32 .and. allocated(part%basins)) then
       do k = 1_i32, part%nbasins
-        h = fnv1a_hash_i64([part%basins(k)%id], h)
-        h = fnv1a_hash_dp(part%basins(k)%attractor_pos, h)
+        h = fnv1a_hash_i64([part%basins(k)%id, int(part%basins(k)%manifold_kind, i64)], h)
+        h = fnv1a_hash_dp([part%basins(k)%attractor_pos, part%basins(k)%manifold_center, &
+                           part%basins(k)%manifold_axis, part%basins(k)%manifold_radius], h)
       end do
     end if
     part%partition_hash = h
@@ -260,5 +273,59 @@ contains
       sdf = 1.0_dp
     end select
   end function implicit_signed_distance
+
+  ! Exact Euclidean distance from point r to a basin attractor manifold (point, ring, or sphere),
+  ! plus the nearest point on the manifold (in the same periodic image as r when periodic).
+  pure subroutine basin_manifold_distance(lat, b, r, dist, nearest_pt)
+    use librsbint_lattice, only: lattice_mic_vec
+    type(lattice_t), intent(in)  :: lat
+    type(basin_t),   intent(in)  :: b
+    real(dp),        intent(in)  :: r(3)
+    real(dp),        intent(out) :: dist, nearest_pt(3)
+    real(dp) :: dr(3), rad, z, v_perp(3), rho
+
+    select case (b%manifold_kind)
+    case (MANIFOLD_SPHERE)
+      if (lat%is_periodic) then
+        call lattice_mic_vec(lat, b%manifold_center, r, dr)
+      else
+        dr = r - b%manifold_center
+      end if
+      rad  = sqrt(dr(1)*dr(1) + dr(2)*dr(2) + dr(3)*dr(3))
+      dist = abs(rad - b%manifold_radius)
+      if (rad > 1.0e-12_dp) then
+        nearest_pt = r + ((b%manifold_radius - rad) / rad) * dr
+      else
+        nearest_pt = b%attractor_pos
+      end if
+
+    case (MANIFOLD_RING)
+      if (lat%is_periodic) then
+        call lattice_mic_vec(lat, b%manifold_center, r, dr)
+      else
+        dr = r - b%manifold_center
+      end if
+      z      = dot_product(dr, b%manifold_axis)
+      v_perp = dr - z * b%manifold_axis
+      rho    = sqrt(v_perp(1)*v_perp(1) + v_perp(2)*v_perp(2) + v_perp(3)*v_perp(3))
+      dist   = sqrt((rho - b%manifold_radius)**2 + z * z)
+      if (rho > 1.0e-12_dp) then
+        nearest_pt = r - z * b%manifold_axis + ((b%manifold_radius - rho) / rho) * v_perp
+      else
+        nearest_pt = b%attractor_pos
+      end if
+
+    case default
+      if (lat%is_periodic) then
+        call lattice_mic_vec(lat, r, b%attractor_pos, dr)
+        dist       = sqrt(dr(1)*dr(1) + dr(2)*dr(2) + dr(3)*dr(3))
+        nearest_pt = r + dr
+      else
+        dr         = b%attractor_pos - r
+        dist       = sqrt(dr(1)*dr(1) + dr(2)*dr(2) + dr(3)*dr(3))
+        nearest_pt = b%attractor_pos
+      end if
+    end select
+  end subroutine basin_manifold_distance
 
 end module librsbint_partition

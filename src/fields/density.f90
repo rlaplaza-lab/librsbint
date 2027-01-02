@@ -343,8 +343,7 @@ contains
       if (do_h .or. do_gt .or. need_t3_calc) then
         allocate(mo_h(n_occ, npts, 6))
         do c = 1_i32, 6_i32
-          call dgemm('T', 'N', int(n_occ), int(npts), int(n_act), 1.0_dp, &
-                     c_sub, int(n_act), ao_hess(:, :, c), int(n_act), 0.0_dp, mo_h(:, :, c), int(n_occ))
+          call safe_dgemm_tn(n_occ, npts, n_act, c_sub, ao_hess(:, :, c), mo_h(:, :, c))
         end do
         if (do_h) then
           do q = 1_i32, npts
@@ -369,8 +368,7 @@ contains
         if (need_t3_calc) then
           allocate(mo_t3(n_occ, npts, 10))
           do c = 1_i32, 10_i32
-            call dgemm('T', 'N', int(n_occ), int(npts), int(n_act), 1.0_dp, &
-                       c_sub, int(n_act), ao_third(:, :, c), int(n_act), 0.0_dp, mo_t3(:, :, c), int(n_occ))
+            call safe_dgemm_tn(n_occ, npts, n_act, c_sub, ao_third(:, :, c), mo_t3(:, :, c))
           end do
           if (do_t3 .or. do_gl) then
             do q = 1_i32, npts
@@ -507,8 +505,7 @@ contains
         if (do_ht) then
           allocate(m_hess(n_act, npts, 6))
           do c = 1_i32, 6_i32
-            call dgemm('N', 'N', int(n_act), int(npts), int(n_act), 1.0_dp, &
-                       d_sub, int(n_act), ao_hess(:, :, c), int(n_act), 0.0_dp, m_hess(:, :, c), int(n_act))
+            call safe_dgemm_nn(n_act, npts, n_act, d_sub, ao_hess(:, :, c), m_hess(:, :, c))
           end do
           do q = 1_i32, npts
             do c = 1_i32, 6_i32

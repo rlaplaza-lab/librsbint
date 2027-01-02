@@ -15,12 +15,7 @@ from ._common import (
     write_hdf5_strings,
 )
 from ._ffi import _OwnedHandle, check_status, get_ffi_and_lib
-from .basins import (
-    Partition,
-    _unpack_wf_and_partition,
-    _unpack_wf_and_partition_opt,
-    _unpack_wf_or_sbs_opt,
-)
+from .basins import Partition, _unpack_wf_and_partition, _unpack_wf_or_sbs
 from .model import ElectronicState, GaussianBasis
 from .results import _FluctuationMixin, compute_population_fluctuations, format_delocalization_table
 
@@ -29,6 +24,7 @@ if TYPE_CHECKING:
 
 CUTCELL_MODE_MAP: dict[str, int] = {"off": 0, "implicit": 1, "all": 2}
 RULE_FAMILY_MAP: dict[str, int] = {"tensor_gl": 0, "minimal": 1}
+BACKEND_MAP: dict[str, int] = {"direct": 0, "octree_fmm": 2}
 
 GRID_QUALITY_PRESETS: dict[str, dict[str, int | float]] = {
     "coarse": {
@@ -56,15 +52,13 @@ GRID_QUALITY_PRESETS: dict[str, dict[str, int | float]] = {
 
 
 def resolve_backend(backend: str) -> str:
-    """Resolve ``'auto'`` to native ``'octree_fmm'`` (Cell-Level Octree FMM)."""
+    """Resolve ``'auto'`` or ``'fmm'`` to native ``'octree_fmm'`` (Cell-Level Octree FMM)."""
     key = backend.strip().lower()
-    if key == "auto":
+    if key in ("auto", "fmm", "octree_fmm"):
         return "octree_fmm"
-    if key in ("direct", "fmm", "octree_fmm"):
-        return key
-    raise ValueError(
-        f"Unknown backend {backend!r}; expected 'auto', 'octree_fmm', 'fmm', or 'direct'"
-    )
+    if key == "direct":
+        return "direct"
+    raise ValueError(f"Unknown backend {backend!r}; expected 'auto', 'octree_fmm', or 'direct'")
 
 
 def _check_max_basins(out_nb: int, max_basins: int, caller: str) -> int:
@@ -118,8 +112,13 @@ class Grid(_OwnedHandle):
         use_tail_frusta: bool = False,
     ) -> Grid:
         """Build an adaptive octree quadrature grid for a partition."""
-        _, system, basis, st, part = _unpack_wf_and_partition_opt(
-            wf_or_system, basis_or_partition, state, partition, caller="Grid.build"
+        _, system, basis, st, part = _unpack_wf_and_partition(
+            wf_or_system,
+            basis_or_partition,
+            state,
+            partition,
+            caller="Grid.build",
+            require_basis=False,
         )
         cm_key = cutcell_mode.strip().lower()
         if cm_key not in CUTCELL_MODE_MAP:
@@ -217,7 +216,7 @@ def integrate_1e(
         symmetrize_1e_dict,
     )
 
-    system, bas, st = _unpack_wf_or_sbs_opt(wf_or_system, basis, state)
+    system, bas, st = _unpack_wf_or_sbs(wf_or_system, basis, state, require_basis=False)
     eff_use_sym = bool(use_symmetry) and not getattr(system, "is_periodic", False)
     bsym = (
         None
@@ -307,7 +306,6 @@ def coulomb_matrix(
 
     ffi, lib = get_ffi_and_lib()
     resolved = resolve_backend(backend)
-    b_map = {"direct": 0, "fmm": 1, "octree_fmm": 2}
     check_status(
         lib.librsbint_set_advanced_options(-1, -1, -1, -1, 1 if use_multipoles else 0, -1, -1, -1.0)
     )
@@ -322,7 +320,7 @@ def coulomb_matrix(
                 grid.handle,
                 basis.handle,
                 state.handle,
-                b_map[resolved],
+                BACKEND_MAP[resolved],
                 float(eps_fmm),
                 int(max_basins),
                 out_nb,

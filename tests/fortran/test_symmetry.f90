@@ -3,16 +3,15 @@ program test_symmetry
   use librsbint_adaptive,        only: build_adaptive_quadrature, quadrature_t
   use librsbint_attractors,      only: partition_from_field
   use librsbint_basis,           only: basis_build, gaussian_basis_t, NORM_RAW_UNIT
-  use librsbint_build_info,      only: LIBRSBINT_HAS_FMM3D
   use librsbint_c_api,           only: c_system_symmetry, librsbint_create_system, &
                                        librsbint_destroy_handle, librsbint_finalize, librsbint_init
+  use librsbint_cell_fmm,        only: compute_cell_fmm_coulomb_matrix
   use librsbint_coulomb_direct,  only: compute_direct_coulomb_matrix
   use librsbint_density,         only: eval_density_batch
   use librsbint_errors,          only: error_t, LIBRSBINT_ERR_NOT_BUILT, LIBRSBINT_OK
   use librsbint_exchange_hf,     only: compute_hf_exchange_matrix, COULOMB_BACKEND_DIRECT, &
-                                       COULOMB_BACKEND_FMM
+                                       COULOMB_BACKEND_OCTREE_FMM
   use librsbint_field_api,       only: field_make_electronic, FIELD_RHO, field_t
-  use librsbint_fmm_adapter,     only: compute_fmm_coulomb_matrix
   use librsbint_kinds,           only: dp, i32, i64
   use librsbint_molsymm_adapter, only: molsymm_analyze_system, molsymm_info_clear, molsymm_info_t, &
                                        molsymm_is_available, molsymm_symmetrize_system
@@ -200,22 +199,20 @@ contains
     call assert_close(j_on(1, 1), j_off(1, 1), 1.0e-11_dp, "H2 direct J ON vs OFF diag")
     call assert_close(j_on(1, 2), j_off(1, 2), 1.0e-11_dp, "H2 direct J ON vs OFF offdiag")
 
-    ! FMM Coulomb ON vs OFF (when FMM3D built)
-    if (LIBRSBINT_HAS_FMM3D) then
-      call compute_fmm_coulomb_matrix(quad, rho_tot, rho_tot, r1_off%basin_ids(1:2), 2_i32, j_off, err, &
-                                      eps_fmm=1.0e-7_dp)
-      call assert_ok(err, "H2 FMM J OFF")
-      call compute_fmm_coulomb_matrix(quad, rho_tot, rho_tot, r1_off%basin_ids(1:2), 2_i32, j_on, err, &
-                                      eps_fmm=1.0e-7_dp, src_basin_mask=sym%is_rep_basin)
-      call assert_ok(err, "H2 FMM J ON")
-      call symmetry_expand_basin_matrix(sym, j_on)
-      call assert_close(j_on(1, 1), j_on(2, 2),  1.0e-14_dp, "H2 FMM J ON diag sym")
-      call assert_close(j_on(1, 1), j_off(1, 1), 1.0e-7_dp,  "H2 FMM J ON vs OFF diag")
-      call assert_close(j_on(1, 2), j_off(1, 2), 1.0e-7_dp,  "H2 FMM J ON vs OFF offdiag")
-    end if
+    ! Octree-FMM Coulomb ON vs OFF
+    call compute_cell_fmm_coulomb_matrix(quad, rho_tot, rho_tot, r1_off%basin_ids(1:2), 2_i32, j_off, err, &
+                                         eps_fmm=1.0e-7_dp)
+    call assert_ok(err, "H2 Octree-FMM J OFF")
+    call compute_cell_fmm_coulomb_matrix(quad, rho_tot, rho_tot, r1_off%basin_ids(1:2), 2_i32, j_on, err, &
+                                         eps_fmm=1.0e-7_dp, src_basin_mask=sym%is_rep_basin)
+    call assert_ok(err, "H2 Octree-FMM J ON")
+    call symmetry_expand_basin_matrix(sym, j_on)
+    call assert_close(j_on(1, 1), j_on(2, 2),  1.0e-14_dp, "H2 Octree-FMM J ON diag sym")
+    call assert_close(j_on(1, 1), j_off(1, 1), 1.0e-7_dp,  "H2 Octree-FMM J ON vs OFF diag")
+    call assert_close(j_on(1, 2), j_off(1, 2), 1.0e-7_dp,  "H2 Octree-FMM J ON vs OFF offdiag")
     deallocate(rho_tot)
 
-    ! HF Exchange ON vs OFF (Direct + FMM when built)
+    ! HF Exchange ON vs OFF (Direct + Octree-FMM)
     call compute_hf_exchange_matrix(quad, bas, st, r1_off%basin_ids(1:2), 2_i32, x_off, err, &
                                     backend=COULOMB_BACKEND_DIRECT, loc_idx_out=loc_off, deloc_mat_out=del_off)
     call assert_ok(err, "H2 HF X OFF")
@@ -228,17 +225,15 @@ contains
     call assert_close(x_on(1, 2), x_off(1, 2), 1.0e-11_dp, "H2 HF X ON vs OFF offdiag")
     call assert_close(loc_on(1),  loc_on(2),   1.0e-14_dp, "H2 HF loc ON sym")
 
-    if (LIBRSBINT_HAS_FMM3D) then
-      call compute_hf_exchange_matrix(quad, bas, st, r1_off%basin_ids(1:2), 2_i32, x_off, err, &
-                                      backend=COULOMB_BACKEND_FMM, eps_fmm=1.0e-7_dp)
-      call assert_ok(err, "H2 FMM X OFF")
-      call compute_hf_exchange_matrix(quad, bas, st, r1_off%basin_ids(1:2), 2_i32, x_on, err, &
-                                      backend=COULOMB_BACKEND_FMM, eps_fmm=1.0e-7_dp, sym_in=sym)
-      call assert_ok(err, "H2 FMM X ON")
-      call assert_close(x_on(1, 1), x_on(2, 2),  1.0e-14_dp, "H2 FMM X ON diag sym")
-      call assert_close(x_on(1, 1), x_off(1, 1), 1.0e-7_dp,  "H2 FMM X ON vs OFF diag")
-      call assert_close(x_on(1, 2), x_off(1, 2), 1.0e-7_dp,  "H2 FMM X ON vs OFF offdiag")
-    end if
+    call compute_hf_exchange_matrix(quad, bas, st, r1_off%basin_ids(1:2), 2_i32, x_off, err, &
+                                    backend=COULOMB_BACKEND_OCTREE_FMM, eps_fmm=1.0e-7_dp)
+    call assert_ok(err, "H2 Octree-FMM X OFF")
+    call compute_hf_exchange_matrix(quad, bas, st, r1_off%basin_ids(1:2), 2_i32, x_on, err, &
+                                    backend=COULOMB_BACKEND_OCTREE_FMM, eps_fmm=1.0e-7_dp, sym_in=sym)
+    call assert_ok(err, "H2 Octree-FMM X ON")
+    call assert_close(x_on(1, 1), x_on(2, 2),  1.0e-14_dp, "H2 Octree-FMM X ON diag sym")
+    call assert_close(x_on(1, 1), x_off(1, 1), 1.0e-7_dp,  "H2 Octree-FMM X ON vs OFF diag")
+    call assert_close(x_on(1, 2), x_off(1, 2), 1.0e-7_dp,  "H2 Octree-FMM X ON vs OFF offdiag")
 
     call symmetry_clear(sym)
   end subroutine test_h2_symmetry_on_off_parity

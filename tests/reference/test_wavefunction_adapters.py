@@ -223,7 +223,7 @@ def _assert_fields_match(wf_ref: lr.Wavefunction, wf_test: lr.Wavefunction, atol
 
 def _assert_h2_qtaim_iqa_recovery(wf: lr.Wavefunction, ref_etot: float):
     """Run full QTAIM HF-IQA on toy H2 and verify exact total energy recovery."""
-    backend = "fmm" if lr.features()["fmm3d"] else "direct"
+    backend = "octree_fmm"
     with (
         lr.Partition.qtaim(wf.system, wf.basis, wf.state, ngrid_axis=9) as qtaim,
         lr.Grid.build(

@@ -9,15 +9,14 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from ._ffi import check_status, get_ffi_and_lib
-from .basins import BasinGroups, BasinInfo, Partition, _unpack_wf_and_partition
-from .integrate import Grid, _check_max_basins, resolve_backend
+from .basins import BasinGroups, BasinGroupSpec, BasinInfo, Partition, _unpack_wf_and_partition
+from .integrate import BACKEND_MAP, Grid, _check_max_basins, resolve_backend
 from .model import ElectronicState, GaussianBasis, System
 from .results import Results
 
 if TYPE_CHECKING:
     from .symmetry import BasinSymmetry
 
-BACKEND_MAP = {"direct": 0, "fmm": 1, "octree_fmm": 2}
 NUCLEAR_POLICY_MAP = {"separate": 0, "by_basin": 1, "auto": 1}
 RDM_ORDER_MAP = {"chemist": 1, "physicist": 2}
 ISDF_MODE_MAP = {"off": 0, "auto": 1, "on": 2}
@@ -31,12 +30,14 @@ DFT_FUNCTIONAL_PRESETS: dict[str, tuple[list[int], list[float]]] = {
     "pbeh": ([406], [1.0]),
 }
 
-BasinGroupSpec = (
-    BasinGroups
-    | Mapping[str, Sequence[int | str | BasinInfo]]
-    | Mapping[int, int]
-    | Sequence[Sequence[int]]
-)
+DFT_FUNCTIONAL_EXX: dict[str, float] = {
+    "lda": 0.0,
+    "svwn": 0.0,
+    "pbe": 0.0,
+    "b3lyp": 0.20,
+    "pbe0": 0.25,
+    "pbeh": 0.25,
+}
 
 
 def libxc_version() -> tuple[int, int, int]:
@@ -250,6 +251,8 @@ def run_iqa(
     nuclear_policy: str = "by_basin",
     quality: str | None = None,
     atol: float | None = None,
+    rtol: float | None = None,
+    init_level: int = 2,
     max_depth: int | None = None,
     max_points: int | None = None,
     rule_order: int | None = None,
@@ -362,6 +365,8 @@ def run_iqa(
             part,
             quality=quality,
             atol=atol,
+            rtol=rtol,
+            init_level=init_level,
             max_depth=max_depth,
             max_points=max_points,
             rule_order=rule_order,
@@ -477,6 +482,8 @@ def run_iqa(
             out_rank = ffi.new("int32_t *")
             w_xc_buf = np.zeros((max_basins, max_basins), dtype=np.float64)
             w_full_buf = np.zeros((max_basins, max_basins), dtype=np.float64)
+            loc_buf = np.zeros(max_basins, dtype=np.float64)
+            deloc_buf = np.zeros((max_basins, max_basins), dtype=np.float64)
             scalars = np.zeros(18, dtype=np.float64)
             rdm_tail = (
                 nmo,
@@ -496,6 +503,8 @@ def run_iqa(
                 *common_out_prefix,
                 ffi.from_buffer("double *", w_xc_buf),
                 ffi.from_buffer("double *", w_full_buf),
+                ffi.from_buffer("double *", loc_buf),
+                ffi.from_buffer("double *", deloc_buf),
                 *common_out_suffix,
                 ffi.from_buffer("double *", scalars),
             )
@@ -507,8 +516,8 @@ def run_iqa(
                 check_status(lib.librsbint_run_rdm2_iqa(*common_handles, *rdm_tail))
             nb = _check_max_basins(int(out_nb[0]), max_basins, "run_iqa(rdm)")
             x_mat = w_xc_buf[:nb, :nb].copy()
-            loc_arr = np.zeros(nb, dtype=np.float64)
-            deloc_arr = np.zeros((nb, nb), dtype=np.float64)
+            loc_arr = loc_buf[:nb].copy()
+            deloc_arr = deloc_buf[:nb, :nb].copy()
             w_out = w_full_buf[:nb, :nb].copy()
             extra_totals = {"e_xc_pair": float(scalars[3]), "e_ee": float(scalars[17])}
             extra_diag = {
@@ -670,6 +679,8 @@ def run_iqa(
                 "peak_rss_mb": float(scalars[11]),
                 "nq": float(ginfo["nq"]),
                 "ncells": float(ginfo["ncells"]),
+                "est_err_smooth": float(ginfo["est_err_smooth"]),
+                "est_err_geometry": float(ginfo["est_err_geometry"]),
                 **extra_diag,
                 **perf,
             },
@@ -695,5 +706,7 @@ def run_iqa(
         sym_stack.close()
         if grouped:
             lib.librsbint_set_basin_groups(0, ffi.NULL, ffi.NULL, 0)
+        lib.librsbint_set_iqa_options(1, 1e-6, 4096, 48)
+        lib.librsbint_set_advanced_options(-1, -1, -1, -1, 1, 0, ISDF_MODE_MAP["auto"], 8.0)
         if owns_grid:
             active_grid.close()

@@ -24,7 +24,6 @@ extern "C" {
 #define LIBRSBINT_FEAT_OPENMP  (1 << 0)
 #define LIBRSBINT_FEAT_MPI     (1 << 1)
 #define LIBRSBINT_FEAT_HDF5    (1 << 2)
-#define LIBRSBINT_FEAT_FMM3D   (1 << 3)
 #define LIBRSBINT_FEAT_LIBXC   (1 << 4)
 #define LIBRSBINT_FEAT_MOLSYMM (1 << 5)
 
@@ -38,7 +37,6 @@ int32_t librsbint_version(int32_t *major, int32_t *minor, int32_t *patch);
 int32_t librsbint_features(int32_t *mask);
 int32_t librsbint_build_summary(char *buf, int32_t buf_len);
 int32_t librsbint_last_error(int32_t *code, char *buf, int32_t buf_len);
-int32_t librsbint_set_log_level(int32_t level);
 
 /* Parallelism queries */
 int32_t librsbint_mpi_rank_size(int32_t *rank, int32_t *nprocs);
@@ -143,26 +141,6 @@ enum librsbint_field_kind_e {
     LIBRSBINT_FIELD_NEG_LAP_RHO = 8
 };
 
-int32_t librsbint_create_partition_qtaim(
-    librsbint_handle_t sys_handle,
-    librsbint_handle_t basis_handle,
-    librsbint_handle_t state_handle,
-    const double *bbox_min,           /* length 3 */
-    const double *bbox_max,           /* length 3 */
-    int32_t ngrid_axis,
-    librsbint_handle_t *out_handle
-);
-
-int32_t librsbint_create_partition_elf(
-    librsbint_handle_t sys_handle,
-    librsbint_handle_t basis_handle,
-    librsbint_handle_t state_handle,
-    const double *bbox_min,
-    const double *bbox_max,
-    int32_t ngrid_axis,
-    librsbint_handle_t *out_handle
-);
-
 int32_t librsbint_create_partition_field(
     int32_t field_kind,               /* LIBRSBINT_FIELD_* */
     librsbint_handle_t sys_handle,
@@ -262,23 +240,12 @@ int32_t librsbint_integrate_1e(
     double *tail_electrons
 );
 
-/* M4/M5: Classical Coulomb matrix J_AB (backend: 0=direct, 1=fmm3d, 2=octree_fmm) */
-int32_t librsbint_direct_coulomb(
-    librsbint_handle_t quad_handle,
-    librsbint_handle_t basis_handle,
-    librsbint_handle_t state_handle,
-    int32_t max_basins,
-    int32_t *out_nbasins,
-    int64_t *basin_ids,
-    double *j_matrix,                 /* (max_basins, max_basins) symmetric raw ordered J_AB */
-    double *out_e_hartree             /* 0.5 * sum_{A,B} J_AB */
-);
-
+/* M4/M5: Classical Coulomb matrix J_AB (backend: 0=direct, 2=octree_fmm) */
 int32_t librsbint_coulomb_matrix(
     librsbint_handle_t quad_handle,
     librsbint_handle_t basis_handle,
     librsbint_handle_t state_handle,
-    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
+    int32_t backend,                  /* 0=direct, 2=octree_fmm (1 aliases to 2) */
     double eps_fmm,
     int32_t max_basins,
     int32_t *out_nbasins,
@@ -302,7 +269,7 @@ int32_t librsbint_hf_exchange(
     librsbint_handle_t quad_handle,
     librsbint_handle_t basis_handle,
     librsbint_handle_t state_handle,
-    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
+    int32_t backend,                  /* 0=direct, 2=octree_fmm (1=alias for octree_fmm) */
     double eps_fmm,
     int32_t max_basins,
     int32_t *out_nbasins,
@@ -319,7 +286,7 @@ int32_t librsbint_run_hf_iqa(
     librsbint_handle_t sys_handle,
     librsbint_handle_t basis_handle,
     librsbint_handle_t state_handle,
-    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
+    int32_t backend,                  /* 0=direct, 2=octree_fmm (1=alias for octree_fmm) */
     double eps_fmm,
     int32_t duffy_order,
     int32_t nuclear_policy,           /* 0=separate, 1=by_basin */
@@ -359,7 +326,7 @@ int32_t librsbint_run_dft_iqa(
     const double *comp_weights,
     double exx_override,              /* < 0.0 => use Libxc hybrid exx coef automatically */
     int32_t allow_experimental_non_atomic,
-    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
+    int32_t backend,                  /* 0=direct, 2=octree_fmm (1=alias for octree_fmm) */
     double eps_fmm,
     int32_t duffy_order,
     int32_t nuclear_policy,           /* 0=separate, 1=by_basin */
@@ -402,7 +369,7 @@ int32_t librsbint_run_rdm2_iqa(
     int32_t ordering,                 /* 1=chemist (pq|rs), 2=physicist <pr|qs> */
     double eig_tol,
     double tol_invariant,             /* < 0.0 => record invariants without failing (perturbative MP2) */
-    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
+    int32_t backend,                  /* 0=direct, 2=octree_fmm (1=alias for octree_fmm) */
     double eps_fmm,
     int32_t duffy_order,
     int32_t nuclear_policy,           /* 0=separate, 1=by_basin */
@@ -421,6 +388,8 @@ int32_t librsbint_run_rdm2_iqa(
     double *j_matrix,
     double *w_xc_matrix,              /* raw ordered W_xc(A,B) = W(A,B) - J(A,B) */
     double *w_full_matrix,            /* raw ordered full pair matrix W(A,B) = J(A,B) + W_xc(A,B) */
+    double *loc_idx,                  /* length max_basins: correlated localization index lambda(A) */
+    double *deloc_matrix,             /* (max_basins, max_basins): correlated delocalization delta(A, B) */
     double *e_self,
     double *v_cl,
     double *v_xc,
@@ -446,8 +415,8 @@ int32_t librsbint_basin_overlaps(
 int32_t librsbint_set_iqa_options(
     int32_t localize_mos,             /* 1=enable built-in PM localization, 0=keep input MOs */
     double eps_screen,                /* energy-audited pair screening budget (Eh; 0.0 => unscreened) */
-    int64_t max_memory_mb,            /* FMM3D workspace budget in MiB (e.g. 4096) */
-    int32_t fmm_batch_cap             /* max simultaneous FMM3D density vectors nd (e.g. 32) */
+    int64_t max_memory_mb,            /* Cell-FMM workspace budget in MiB (e.g. 4096) */
+    int32_t fmm_batch_cap             /* max simultaneous Cell-FMM density vectors (e.g. 48) */
 );
 
 /* Advanced quadrature, multipole, analytic row-sum, and ISDF/THC options (-1 / <=0 leaves unchanged) */
@@ -527,7 +496,7 @@ int32_t librsbint_run_cas_rdm2_iqa(
     int32_t ordering,                 /* 1=chemist, 2=physicist */
     double eig_tol,
     double tol_invariant,
-    int32_t backend,                  /* 0=direct, 1=fmm3d, 2=octree_fmm */
+    int32_t backend,                  /* 0=direct, 2=octree_fmm (1=alias for octree_fmm) */
     double eps_fmm,
     int32_t duffy_order,
     int32_t nuclear_policy,           /* 0=separate, 1=by_basin */
@@ -546,6 +515,8 @@ int32_t librsbint_run_cas_rdm2_iqa(
     double *j_matrix,
     double *w_xc_matrix,
     double *w_full_matrix,
+    double *loc_idx,
+    double *deloc_matrix,
     double *e_self,
     double *v_cl,
     double *v_xc,
@@ -697,6 +668,7 @@ int32_t librsbint_pbc_ewald_coulomb(
     double *v_en_pbc,                 /* (max_basins, natom) C-order */
     double *j_self_bare,              /* length max_basins */
     double *v_en_self,                /* (max_basins, natom) C-order */
+    double *v_nn_pair,                /* (natom, natom) C-order periodic nuclear repulsion matrix */
     double *scalars_out               /* length 4: [e_hartree, e_ven, e_vnn, e_ewald_tot] */
 );
 

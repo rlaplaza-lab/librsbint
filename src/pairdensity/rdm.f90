@@ -9,13 +9,11 @@ module librsbint_rdm
   use librsbint_adaptive,         only: quadrature_t
   use librsbint_symmetry,         only: basin_symmetry_t, symmetry_matches_basins, &
                                         symmetry_expand_basin_matrix
-  use librsbint_nearfield,        only: nearfield_kernel_t, nearfield_kernel_init, &
-                                        nearfield_graph_t, nearfield_graph_build
+  use librsbint_nearfield,        only: nearfield_kernel_t, nearfield_kernel_init
   use librsbint_coulomb_direct,   only: compute_direct_coulomb_matrix
   use librsbint_cell_fmm,         only: cell_fmm_tree_t, cell_fmm_tree_build, cell_fmm_tree_destroy, &
                                         compute_cell_fmm_pair_batch_coulomb
-  use librsbint_fmm_adapter,      only: compute_fmm_pair_batch_coulomb, compute_fmm_pair_sparse_coulomb
-  use librsbint_orbital_products, only: eval_mo_matrix_on_quad
+  use librsbint_orbital_products, only: eval_mo_matrix_on_quad, compute_basin_overlaps_from_mos
   use librsbint_localization,     only: localize_occupied_mos_pm
   use librsbint_exchange_hf,      only: compute_hf_exchange_from_orbitals, &
                                         COULOMB_BACKEND_DIRECT, COULOMB_BACKEND_FMM, &
@@ -296,9 +294,9 @@ contains
   end subroutine rdm2_validate_and_factorize
 
   subroutine stream_factors_on_mo_grid(quad, mo_grid, factors, basin_ids, nb, w_mat, err, &
-                                       backend, eps_fmm, kern_in, graph_in, tree_in, &
+                                       backend, eps_fmm, kern_in, tree_in, &
                                        max_batch_factors, max_mem_mb, slot_of_pt_in, mpi_ctx, perf, &
-                                       src_basin_mask)
+                                       src_basin_mask, loc_idx_out, deloc_mat_out)
     type(quadrature_t),       intent(in)    :: quad
     real(dp),                 intent(in)    :: mo_grid(:,:)
     type(rdm2_factors_t),     intent(in)    :: factors
@@ -310,42 +308,45 @@ contains
     real(dp),                 intent(in),    optional :: eps_fmm
     integer(i64),             intent(in),    optional :: max_mem_mb
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
-    type(nearfield_graph_t),  target, intent(in), optional :: graph_in
     type(cell_fmm_tree_t),    target, intent(in), optional :: tree_in
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(perf_counters_t),    intent(inout), optional :: perf
     logical,                  intent(in),    optional :: src_basin_mask(:)
+    real(dp),                 intent(out),   optional :: loc_idx_out(nb), deloc_mat_out(nb, nb)
 
     type(nearfield_kernel_t), target  :: local_kern
     type(nearfield_kernel_t), pointer :: kern_ptr
-    type(nearfield_graph_t),  target  :: local_graph
-    type(nearfield_graph_t),  pointer :: graph_ptr
     type(cell_fmm_tree_t),    target  :: local_tree
     type(cell_fmm_tree_t),    pointer :: tree_ptr
-    integer(i32) :: be, bsize, npair, n_my, k0, k1, nb_k, k, kk, ii, p, q_idx
+    integer(i32) :: be, bsize, npair, n_my, k0, k1, nb_k, k, kk, ii, p, q_idx, sa, sb
     integer(i32) :: rank, nprocs, istat, n_nz, iz, err_loc, err_glob
     integer(i64) :: iq, mem_mb
-    integer(i32), allocatable :: my_k(:), nz_idx(:)
+    integer(i32), allocatable :: my_k(:), nz_idx(:), slot_loc(:)
     real(dp),     allocatable :: f_batch(:,:), lam_batch(:), j_tmp(:,:), w_loc(:,:), nz_val(:)
-    real(dp),     allocatable :: vecs_sync(:,:), lam_sync(:)
+    real(dp),     allocatable :: vecs_sync(:,:), lam_sync(:), f_loc(:,:), q_bas(:,:)
     real(dp) :: eps, acc
+    logical :: use_fmm, want_deloc
     type(error_t) :: sync_err
 
+    want_deloc = present(loc_idx_out) .or. present(deloc_mat_out)
+    if (present(loc_idx_out))   loc_idx_out   = 0.0_dp
+    if (present(deloc_mat_out)) deloc_mat_out = 0.0_dp
     if (nb <= 0_i32 .or. quad%nq <= 0_i64 .or. factors%rank <= 0_i32) then
       call err%clear(); return
     end if
 
-    be     = COULOMB_BACKEND_FMM; if (present(backend))           be     = backend
-    eps    = 1.0e-7_dp;           if (present(eps_fmm))           eps    = eps_fmm
-    bsize  = 16_i32;              if (present(max_batch_factors)) bsize  = max(1_i32, max_batch_factors)
-    mem_mb = 4096_i64;            if (present(max_mem_mb))        mem_mb = max(64_i64, max_mem_mb)
+    be     = COULOMB_BACKEND_OCTREE_FMM; if (present(backend))           be     = backend
+    eps    = 5.0e-6_dp;                  if (present(eps_fmm))           eps    = eps_fmm
+    bsize  = 48_i32;                     if (present(max_batch_factors)) bsize  = max(1_i32, max_batch_factors)
+    mem_mb = 4096_i64;                   if (present(max_mem_mb))        mem_mb = max(64_i64, max_mem_mb)
 
     if (be /= COULOMB_BACKEND_DIRECT .and. be /= COULOMB_BACKEND_FMM .and. &
         be /= COULOMB_BACKEND_OCTREE_FMM) then
-      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown 2-RDM Coulomb backend (expected 0=direct, 1=fmm, or 2=octree_fmm)")
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown 2-RDM Coulomb backend (expected 0=direct or 2=octree_fmm)")
       return
     end if
+    use_fmm = (be /= COULOMB_BACKEND_DIRECT)
 
     rank = 0_i32; nprocs = 1_i32
     if (present(mpi_ctx)) then
@@ -361,7 +362,7 @@ contains
       if (.not. err%is_ok()) return
       kern_ptr => local_kern
     end if
-    if (be == COULOMB_BACKEND_OCTREE_FMM) then
+    if (use_fmm) then
       if (present(tree_in)) then
         tree_ptr => tree_in
       else
@@ -369,19 +370,8 @@ contains
         if (.not. err%is_ok()) return
         tree_ptr => local_tree
       end if
-      graph_ptr => local_graph
-    else if (be == COULOMB_BACKEND_FMM) then
-      if (present(graph_in)) then
-        graph_ptr => graph_in
-      else
-        call nearfield_graph_build(quad, local_graph, err)
-        if (.not. err%is_ok()) return
-        graph_ptr => local_graph
-      end if
-      tree_ptr => local_tree
     else
-      graph_ptr => local_graph
-      tree_ptr  => local_tree
+      tree_ptr => local_tree
     end if
 
     npair = factors%n_pair
@@ -391,6 +381,20 @@ contains
       return
     end if
     w_loc = 0.0_dp
+    if (want_deloc) then
+      allocate(f_loc(nb, nb), slot_loc(quad%nq), stat=istat)
+      if (istat /= 0) then
+        deallocate(my_k, w_loc)
+        call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate 2-RDM F(A,B) buffers")
+        return
+      end if
+      f_loc = 0.0_dp
+      if (present(slot_of_pt_in)) then
+        slot_loc = slot_of_pt_in(1:quad%nq)
+      else
+        call build_point_slot_map(quad%nq, quad%basin_id, quad%status, nb, basin_ids, slot_loc)
+      end if
+    end if
     call err%clear()
 
     if (nprocs > 1_i32 .and. present(mpi_ctx)) then
@@ -460,7 +464,29 @@ contains
             !$omp end parallel do
           end do
 
-          if (be == COULOMB_BACKEND_DIRECT) then
+          if (want_deloc) then
+            allocate(q_bas(nb, nb_k))
+            q_bas = 0.0_dp
+            !$omp parallel do default(none) shared(quad, f_batch, slot_loc, nb_k, nb) &
+            !$omp private(k, iq, sa) reduction(+:q_bas) schedule(static)
+            do k = 1_i32, nb_k
+              do iq = 1_i64, quad%nq
+                sa = slot_loc(iq)
+                if (sa > 0_i32 .and. sa <= nb) q_bas(sa, k) = q_bas(sa, k) + quad%w(iq) * f_batch(iq, k)
+              end do
+            end do
+            !$omp end parallel do
+            do k = 1_i32, nb_k
+              do sb = 1_i32, nb
+                do sa = 1_i32, nb
+                  f_loc(sa, sb) = f_loc(sa, sb) - lam_batch(k) * q_bas(sa, k) * q_bas(sb, k)
+                end do
+              end do
+            end do
+            deallocate(q_bas)
+          end if
+
+          if (.not. use_fmm) then
             do k = 1_i32, nb_k
               call compute_direct_coulomb_matrix(quad, f_batch(:, k), f_batch(:, k), basin_ids, nb, &
                                                  j_tmp, err, kern_in=kern_ptr, &
@@ -469,20 +495,13 @@ contains
               if (.not. err%is_ok()) exit
               w_loc = w_loc + lam_batch(k) * j_tmp
             end do
-          else if (be == COULOMB_BACKEND_OCTREE_FMM) then
+          else
             call compute_cell_fmm_pair_batch_coulomb(quad, nb_k, f_batch(:, 1:nb_k), &
                                                      lam_batch(1:nb_k), basin_ids, nb, w_loc, err, &
                                                      eps_fmm=eps, kern_in=kern_ptr, tree_in=tree_ptr, &
                                                      max_batch_nd=bsize, max_mem_mb=mem_mb, perf=perf, &
                                                      slot_of_pt_in=slot_of_pt_in, &
                                                      src_basin_mask=src_basin_mask)
-          else
-            call compute_fmm_pair_batch_coulomb(quad, nb_k, f_batch(:, 1:nb_k), &
-                                                lam_batch(1:nb_k), basin_ids, nb, w_loc, err, &
-                                                eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
-                                                max_batch_nd=bsize, max_mem_mb=mem_mb, perf=perf, &
-                                                slot_of_pt_in=slot_of_pt_in, &
-                                                src_basin_mask=src_basin_mask)
           end if
           if (.not. err%is_ok()) exit
           k0 = k1 + 1_i32
@@ -498,6 +517,7 @@ contains
         if (err%is_ok()) call err%set(LIBRSBINT_ERR_INTERNAL, "Remote MPI rank failed in 2-RDM stream")
       else if (sync_err%is_ok()) then
         call mpi_allreduce_sum_2d_dp(mpi_ctx, w_loc, err)
+        if (err%is_ok() .and. want_deloc) call mpi_allreduce_sum_2d_dp(mpi_ctx, f_loc, err)
       else
         err = sync_err
       end if
@@ -509,16 +529,33 @@ contains
       else
         w_mat = w_mat + 0.5_dp * (w_loc + transpose(w_loc))
       end if
+      if (want_deloc) then
+        f_loc = 0.5_dp * (f_loc + transpose(f_loc))
+        if (present(loc_idx_out)) then
+          do sa = 1_i32, nb
+            loc_idx_out(sa) = f_loc(sa, sa)
+          end do
+        end if
+        if (present(deloc_mat_out)) then
+          deloc_mat_out = 2.0_dp * f_loc
+          do sa = 1_i32, nb
+            deloc_mat_out(sa, sa) = 0.0_dp
+          end do
+        end if
+      end if
     end if
-    if (be == COULOMB_BACKEND_OCTREE_FMM .and. .not. present(tree_in)) then
+    if (use_fmm .and. .not. present(tree_in)) then
       call cell_fmm_tree_destroy(local_tree)
     end if
+    if (allocated(vecs_sync)) deallocate(vecs_sync, lam_sync)
+    if (allocated(f_loc))     deallocate(f_loc, slot_loc)
     deallocate(my_k, w_loc)
   end subroutine stream_factors_on_mo_grid
 
   subroutine compute_rdm2_basin_matrix(quad, basis, state, factors, basin_ids, nb, w_mat, err, &
-                                       backend, eps_fmm, kern_in, graph_in, tree_in, max_batch_factors, &
-                                       max_mem_mb, slot_of_pt_in, mpi_ctx, perf, sym_in)
+                                       backend, eps_fmm, kern_in, tree_in, max_batch_factors, &
+                                       max_mem_mb, slot_of_pt_in, mpi_ctx, perf, sym_in, &
+                                       loc_idx_out, deloc_mat_out)
     type(quadrature_t),       intent(in)    :: quad
     type(gaussian_basis_t),   intent(in)    :: basis
     type(electronic_state_t), intent(in)    :: state
@@ -530,18 +567,20 @@ contains
     integer(i32),             intent(in),    optional :: backend, max_batch_factors
     real(dp),                 intent(in),    optional :: eps_fmm
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
-    type(nearfield_graph_t),  target, intent(in), optional :: graph_in
     type(cell_fmm_tree_t),    target, intent(in), optional :: tree_in
     integer(i64),             intent(in),    optional :: max_mem_mb
     integer(i32),             intent(in),    optional :: slot_of_pt_in(:)
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(perf_counters_t),    intent(inout), optional :: perf
     type(basin_symmetry_t),   intent(in),    optional :: sym_in
+    real(dp),                 intent(out),   optional :: loc_idx_out(nb), deloc_mat_out(nb, nb)
 
     real(dp), allocatable :: mo_grid(:,:)
     logical :: use_sym
 
     w_mat = 0.0_dp
+    if (present(loc_idx_out))   loc_idx_out   = 0.0_dp
+    if (present(deloc_mat_out)) deloc_mat_out = 0.0_dp
     if (nb <= 0_i32 .or. quad%nq <= 0_i64 .or. factors%rank <= 0_i32) then
       call err%clear(); return
     end if
@@ -564,29 +603,32 @@ contains
     if (use_sym) then
       call stream_factors_on_mo_grid(quad, mo_grid, factors, basin_ids, nb, w_mat, err, &
                                      backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                                     graph_in=graph_in, tree_in=tree_in, max_batch_factors=max_batch_factors, &
+                                     tree_in=tree_in, max_batch_factors=max_batch_factors, &
                                      max_mem_mb=max_mem_mb, slot_of_pt_in=slot_of_pt_in, &
                                      mpi_ctx=mpi_ctx, perf=perf, &
-                                     src_basin_mask=sym_in%is_rep_basin)
+                                     src_basin_mask=sym_in%is_rep_basin, &
+                                     loc_idx_out=loc_idx_out, deloc_mat_out=deloc_mat_out)
       if (err%is_ok()) call symmetry_expand_basin_matrix(sym_in, w_mat)
     else
       call stream_factors_on_mo_grid(quad, mo_grid, factors, basin_ids, nb, w_mat, err, &
                                      backend=backend, eps_fmm=eps_fmm, kern_in=kern_in, &
-                                     graph_in=graph_in, tree_in=tree_in, max_batch_factors=max_batch_factors, &
+                                     tree_in=tree_in, max_batch_factors=max_batch_factors, &
                                      max_mem_mb=max_mem_mb, slot_of_pt_in=slot_of_pt_in, &
-                                     mpi_ctx=mpi_ctx, perf=perf)
+                                     mpi_ctx=mpi_ctx, perf=perf, &
+                                     loc_idx_out=loc_idx_out, deloc_mat_out=deloc_mat_out)
     end if
     deallocate(mo_grid)
   end subroutine compute_rdm2_basin_matrix
 
   ! Exact active-space-separated CAS/CASSCF correlated XC pair matrix W_xc(A, B).
-  ! Reuses mo_act via BLAS DGEMM (mo_nat = mo_act * V) and accepts shared nearfield kernel/graph/tree.
+  ! Reuses mo_act via BLAS DGEMM (mo_nat = mo_act * V) and accepts shared nearfield kernel/tree.
   subroutine compute_cas_rdm2_xc_matrix(quad, basis, state, n_core, n_act, dm1_act, dm2_act, &
                                         ordering, eig_tol, tol_invariant, basin_ids, nb, &
                                         w_xc, out_rank, diag_out, err, &
-                                        backend, eps_fmm, kern_in, graph_in, tree_in, eps_screen, &
+                                        backend, eps_fmm, kern_in, tree_in, eps_screen, &
                                         localize_core, max_mem_mb, fmm_batch_cap, slot_of_pt_in, &
-                                        mpi_ctx, perf, isdf_mode, isdf_rank_factor, sym_in)
+                                        mpi_ctx, perf, isdf_mode, isdf_rank_factor, sym_in, &
+                                        loc_idx_out, deloc_mat_out)
     type(quadrature_t),       intent(in)    :: quad
     type(gaussian_basis_t),   intent(in)    :: basis
     type(electronic_state_t), intent(in)    :: state
@@ -602,7 +644,6 @@ contains
     integer(i32),             intent(in),    optional :: backend, fmm_batch_cap, isdf_mode
     real(dp),                 intent(in),    optional :: eps_fmm, eps_screen, isdf_rank_factor
     type(nearfield_kernel_t), target, intent(in), optional :: kern_in
-    type(nearfield_graph_t),  target, intent(in), optional :: graph_in
     type(cell_fmm_tree_t),    target, intent(in), optional :: tree_in
     logical,                  intent(in),    optional :: localize_core
     integer(i64),             intent(in),    optional :: max_mem_mb
@@ -610,26 +651,30 @@ contains
     type(mpi_context_t),      intent(in),    optional :: mpi_ctx
     type(perf_counters_t),    intent(inout), optional :: perf
     type(basin_symmetry_t),   intent(in),    optional :: sym_in
+    real(dp),                 intent(out),   optional :: loc_idx_out(nb), deloc_mat_out(nb, nb)
 
     type(nearfield_kernel_t), target  :: local_kern
     type(nearfield_kernel_t), pointer :: kern_ptr
-    type(nearfield_graph_t),  target  :: local_graph
-    type(nearfield_graph_t),  pointer :: graph_ptr
     type(cell_fmm_tree_t),    target  :: local_tree
     type(cell_fmm_tree_t),    pointer :: tree_ptr
     type(rdm2_factors_t) :: act_fac
     real(dp), allocatable :: c_core(:,:), mo_core(:,:), mo_act(:,:), mo_nat(:,:), d2_xc(:,:,:,:)
     real(dp), allocatable :: occ_core(:), d1_sym(:,:), d1_eigs(:), work(:), p_buf(:), j_pair(:,:), w_ca(:,:)
+    real(dp), allocatable :: p_batch(:,:), w_batch(:), f_tot(:,:), s_act(:,:,:), s_flat(:,:), m_xc(:,:), tmp_ms(:,:)
+    real(dp), allocatable :: loc_cc(:), del_cc(:,:), q_ca(:)
     integer(i32), allocatable :: slot_of_pt(:)
-    logical,  allocatable :: cell_act(:)
-    real(dp) :: n_elec_act, eps, escreen, work_query(1), c_tol, b_rel_tol, pmax_c, w_ca_fac, r_fac
+    logical,  allocatable :: cell_act(:), mask_batch(:,:)
+    real(dp) :: n_elec_act, eps, escreen, work_query(1), c_tol, pmax_c, w_ca_fac, r_fac, wq
     integer(i32) :: bk, b_cap, i, a, p, q_i, r_i, s_i, ic, lwork, info, rank, nprocs, pair_idx, istat, err_loc, err_glob
-    integer(i32) :: imode, npair_act
+    integer(i32) :: imode, npair_act, n_ca_b, sa, sb, nn2
     integer(i64) :: q, p0, p1, mem_mb
-    logical :: do_loc, use_isdf, use_sym
+    logical :: do_loc, use_isdf, use_sym, use_fmm, want_deloc
     type(error_t) :: sync_err
 
     w_xc = 0.0_dp; out_rank = 0_i32
+    want_deloc = present(loc_idx_out) .or. present(deloc_mat_out)
+    if (present(loc_idx_out))   loc_idx_out   = 0.0_dp
+    if (present(deloc_mat_out)) deloc_mat_out = 0.0_dp
     if (nb <= 0_i32 .or. quad%nq <= 0_i64) then
       call err%clear(); return
     end if
@@ -642,20 +687,21 @@ contains
       return
     end if
 
-    bk      = COULOMB_BACKEND_FMM; if (present(backend))          bk      = backend
-    eps     = 1.0e-7_dp;           if (present(eps_fmm))          eps     = eps_fmm
-    escreen = 0.0_dp;              if (present(eps_screen))       escreen = max(0.0_dp, eps_screen)
-    do_loc  = .true.;              if (present(localize_core))    do_loc  = localize_core
-    b_cap   = 48_i32;              if (present(fmm_batch_cap))    b_cap   = max(1_i32, fmm_batch_cap)
-    mem_mb  = 4096_i64;            if (present(max_mem_mb))       mem_mb  = max(64_i64, max_mem_mb)
-    imode   = ISDF_MODE_OFF;       if (present(isdf_mode))        imode   = isdf_mode
-    r_fac   = 8.0_dp;              if (present(isdf_rank_factor)) r_fac   = max(1.0_dp, isdf_rank_factor)
+    bk      = COULOMB_BACKEND_OCTREE_FMM; if (present(backend))          bk      = backend
+    eps     = 5.0e-6_dp;                  if (present(eps_fmm))          eps     = eps_fmm
+    escreen = 0.0_dp;                     if (present(eps_screen))       escreen = max(0.0_dp, eps_screen)
+    do_loc  = .true.;                     if (present(localize_core))    do_loc  = localize_core
+    b_cap   = 48_i32;                     if (present(fmm_batch_cap))    b_cap   = max(1_i32, fmm_batch_cap)
+    mem_mb  = 4096_i64;                   if (present(max_mem_mb))       mem_mb  = max(64_i64, max_mem_mb)
+    imode   = ISDF_MODE_OFF;              if (present(isdf_mode))        imode   = isdf_mode
+    r_fac   = 8.0_dp;                     if (present(isdf_rank_factor)) r_fac   = max(1.0_dp, isdf_rank_factor)
 
     if (bk /= COULOMB_BACKEND_DIRECT .and. bk /= COULOMB_BACKEND_FMM .and. &
         bk /= COULOMB_BACKEND_OCTREE_FMM) then
       call err%set(LIBRSBINT_ERR_INVALID_ARG, "Unknown Coulomb backend in compute_cas_rdm2_xc_matrix")
       return
     end if
+    use_fmm = (bk /= COULOMB_BACKEND_DIRECT)
 
     rank = 0_i32; nprocs = 1_i32
     if (present(mpi_ctx)) then
@@ -671,7 +717,7 @@ contains
       if (.not. err%is_ok()) return
       kern_ptr => local_kern
     end if
-    if (bk == COULOMB_BACKEND_OCTREE_FMM) then
+    if (use_fmm) then
       if (present(tree_in)) then
         tree_ptr => tree_in
       else
@@ -679,19 +725,8 @@ contains
         if (.not. err%is_ok()) return
         tree_ptr => local_tree
       end if
-      graph_ptr => local_graph
-    else if (bk == COULOMB_BACKEND_FMM) then
-      if (present(graph_in)) then
-        graph_ptr => graph_in
-      else
-        call nearfield_graph_build(quad, local_graph, err)
-        if (.not. err%is_ok()) return
-        graph_ptr => local_graph
-      end if
-      tree_ptr => local_tree
     else
-      graph_ptr => local_graph
-      tree_ptr  => local_tree
+      tree_ptr => local_tree
     end if
 
     ! 1. Active-Active block
@@ -727,13 +762,13 @@ contains
       end do
       if (use_sym) then
         call compute_rdm2_isdf(quad, n_act, mo_act, d2_xc, r_fac, basin_ids, nb, w_xc, err, &
-                               backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                               backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
                                tree_in=tree_ptr, slot_of_pt_in=slot_of_pt_in, rank_used_out=out_rank, &
                                src_basin_mask=sym_in%is_rep_basin, max_batch_nd=b_cap, &
                                max_mem_mb=mem_mb, mpi_ctx=mpi_ctx, perf=perf)
       else
         call compute_rdm2_isdf(quad, n_act, mo_act, d2_xc, r_fac, basin_ids, nb, w_xc, err, &
-                               backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                               backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
                                tree_in=tree_ptr, slot_of_pt_in=slot_of_pt_in, rank_used_out=out_rank, &
                                max_batch_nd=b_cap, max_mem_mb=mem_mb, mpi_ctx=mpi_ctx, perf=perf)
       end if
@@ -744,7 +779,7 @@ contains
       call rdm2_validate_and_factorize(n_act, n_elec_act, dm1_act, dm2_act, ordering, &
                                        .true., eig_tol, tol_invariant, act_fac, err)
       if (.not. err%is_ok()) then
-        if (bk == COULOMB_BACKEND_OCTREE_FMM .and. .not. present(tree_in)) call cell_fmm_tree_destroy(local_tree)
+        if (use_fmm .and. .not. present(tree_in)) call cell_fmm_tree_destroy(local_tree)
         deallocate(mo_act); return
       end if
       out_rank = act_fac%rank
@@ -752,31 +787,98 @@ contains
 
       if (use_sym) then
         call stream_factors_on_mo_grid(quad, mo_act, act_fac, basin_ids, nb, w_xc, err, &
-                                       backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                                       backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
                                        tree_in=tree_ptr, max_batch_factors=b_cap, max_mem_mb=mem_mb, &
                                        slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf, &
                                        src_basin_mask=sym_in%is_rep_basin)
       else
         call stream_factors_on_mo_grid(quad, mo_act, act_fac, basin_ids, nb, w_xc, err, &
-                                       backend=bk, eps_fmm=eps, kern_in=kern_ptr, graph_in=graph_ptr, &
+                                       backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
                                        tree_in=tree_ptr, max_batch_factors=b_cap, max_mem_mb=mem_mb, &
                                        slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf)
       end if
     end if
     if (.not. err%is_ok()) then
-      if (bk == COULOMB_BACKEND_OCTREE_FMM .and. .not. present(tree_in)) call cell_fmm_tree_destroy(local_tree)
+      if (use_fmm .and. .not. present(tree_in)) call cell_fmm_tree_destroy(local_tree)
       deallocate(mo_act); return
+    end if
+
+    allocate(slot_of_pt(quad%nq))
+    if (present(slot_of_pt_in)) then
+      slot_of_pt = slot_of_pt_in(1:quad%nq)
+    else
+      call build_point_slot_map(quad%nq, quad%basin_id, quad%status, nb, basin_ids, slot_of_pt)
+    end if
+
+    allocate(f_tot(merge(nb, 1_i32, want_deloc), merge(nb, 1_i32, want_deloc)))
+    f_tot = 0.0_dp
+    if (want_deloc) then
+      ! Active-Active F^{aa}(A, B) = -sum_{pqrs} (dm2_act - dm1_act x dm1_act) S^A_{pq} S^B_{rs}
+      nn2 = n_act * n_act
+      allocate(s_act(n_act, n_act, nb), s_flat(nn2, nb), m_xc(nn2, nn2), tmp_ms(nn2, nb))
+      s_act = 0.0_dp
+      !$omp parallel do default(none) shared(quad, mo_act, slot_of_pt, n_act, nb) &
+      !$omp private(q, sa, wq, p, q_i) reduction(+:s_act) schedule(static)
+      do q = 1_i64, quad%nq
+        sa = slot_of_pt(q)
+        if (sa <= 0_i32 .or. sa > nb) cycle
+        wq = quad%w(q)
+        do q_i = 1_i32, n_act
+          do p = 1_i32, n_act
+            s_act(p, q_i, sa) = s_act(p, q_i, sa) + wq * mo_act(q, p) * mo_act(q, q_i)
+          end do
+        end do
+      end do
+      !$omp end parallel do
+      do sa = 1_i32, nb
+        s_flat(:, sa) = reshape(s_act(:, :, sa), [nn2])
+      end do
+      do s_i = 1_i32, n_act
+        do r_i = 1_i32, n_act
+          do q_i = 1_i32, n_act
+            do p = 1_i32, n_act
+              if (ordering == RDM_ORDER_CHEMIST) then
+                m_xc(p + (q_i - 1_i32) * n_act, r_i + (s_i - 1_i32) * n_act) = &
+                  dm2_act(p, q_i, r_i, s_i) - dm1_act(p, q_i) * dm1_act(r_i, s_i)
+              else
+                m_xc(p + (q_i - 1_i32) * n_act, r_i + (s_i - 1_i32) * n_act) = &
+                  dm2_act(p, r_i, q_i, s_i) - dm1_act(p, q_i) * dm1_act(r_i, s_i)
+              end if
+            end do
+          end do
+        end do
+      end do
+      call dgemm('N', 'N', int(nn2), int(nb), int(nn2), -1.0_dp, m_xc, int(nn2), &
+                 s_flat, int(nn2), 0.0_dp, tmp_ms, int(nn2))
+      call dgemm('T', 'N', int(nb), int(nb), int(nn2), 1.0_dp, s_flat, int(nn2), &
+                 tmp_ms, int(nn2), 1.0_dp, f_tot, int(nb))
+      deallocate(s_act, s_flat, m_xc, tmp_ms)
     end if
 
     if (n_core == 0_i32) then
       if (use_sym) call symmetry_expand_basin_matrix(sym_in, w_xc)
-      if (bk == COULOMB_BACKEND_OCTREE_FMM .and. .not. present(tree_in)) call cell_fmm_tree_destroy(local_tree)
-      deallocate(mo_act); call err%clear(); return
+      if (want_deloc) then
+        f_tot = 0.5_dp * (f_tot + transpose(f_tot))
+        if (present(loc_idx_out)) then
+          do sa = 1_i32, nb
+            loc_idx_out(sa) = f_tot(sa, sa)
+          end do
+        end if
+        if (present(deloc_mat_out)) then
+          deloc_mat_out = 2.0_dp * f_tot
+          do sa = 1_i32, nb
+            deloc_mat_out(sa, sa) = 0.0_dp
+          end do
+        end if
+        deallocate(f_tot)
+      end if
+      if (use_fmm .and. .not. present(tree_in)) call cell_fmm_tree_destroy(local_tree)
+      deallocate(mo_act, slot_of_pt); call err%clear(); return
     end if
 
     ! 2. Core-Core block
-    allocate(c_core(basis%nao, n_core), occ_core(n_core))
-    occ_core = 1.0_dp
+    allocate(c_core(basis%nao, n_core), occ_core(n_core), loc_cc(nb), del_cc(nb, nb))
+    occ_core = 1.0_dp; loc_cc = 0.0_dp; del_cc = 0.0_dp
     if (do_loc .and. n_core >= 2_i32 .and. basis%natom >= 2_i32) then
       if (present(mpi_ctx)) then
         if (.not. mpi_ctx%enabled .or. mpi_ctx%nprocs <= 1_i32 .or. mpi_ctx%rank == 0_i32) then
@@ -794,14 +896,18 @@ contains
                                       state%mo_coeff_alpha(:, 1:n_core), c_core, err)
       end if
       if (.not. err%is_ok()) then
-        deallocate(mo_act, c_core, occ_core); return
+        if (allocated(f_tot)) deallocate(f_tot)
+        deallocate(mo_act, slot_of_pt, c_core, occ_core, loc_cc, del_cc); return
       end if
     else
       c_core = state%mo_coeff_alpha(:, 1:n_core)
       if (present(mpi_ctx)) then
         if (mpi_ctx%enabled .and. mpi_ctx%nprocs > 1_i32) then
           call mpi_bcast_2d_dp(mpi_ctx, c_core, err)
-          if (.not. err%is_ok()) then; deallocate(mo_act, c_core, occ_core); return; end if
+          if (.not. err%is_ok()) then
+            if (allocated(f_tot)) deallocate(f_tot)
+            deallocate(mo_act, slot_of_pt, c_core, occ_core, loc_cc, del_cc); return
+          end if
         end if
       end if
     end if
@@ -809,48 +915,78 @@ contains
     call eval_mo_matrix_on_quad(quad, basis, n_core, c_core, mo_core, err)
     deallocate(c_core)
     if (.not. err%is_ok()) then
-      deallocate(mo_act, occ_core); return
+      if (allocated(f_tot)) deallocate(f_tot)
+      deallocate(mo_act, slot_of_pt, occ_core, loc_cc, del_cc); return
     end if
 
     if (use_sym) then
       call compute_hf_exchange_from_orbitals(quad, n_core, mo_core, occ_core, 2.0_dp, &
                                              basin_ids, nb, w_xc, err, &
                                              backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
-                                             graph_in=graph_ptr, tree_in=tree_ptr, eps_screen=escreen, &
+                                             tree_in=tree_ptr, eps_screen=escreen, &
                                              max_batch_nd=b_cap, max_mem_mb=mem_mb, &
-                                             slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf, &
+                                             slot_of_pt_in=slot_of_pt, mpi_ctx=mpi_ctx, perf=perf, &
                                              src_basin_mask=sym_in%is_rep_basin)
     else
       call compute_hf_exchange_from_orbitals(quad, n_core, mo_core, occ_core, 2.0_dp, &
                                              basin_ids, nb, w_xc, err, &
                                              backend=bk, eps_fmm=eps, kern_in=kern_ptr, &
-                                             graph_in=graph_ptr, tree_in=tree_ptr, eps_screen=escreen, &
+                                             tree_in=tree_ptr, eps_screen=escreen, &
                                              max_batch_nd=b_cap, max_mem_mb=mem_mb, &
-                                             slot_of_pt_in=slot_of_pt_in, mpi_ctx=mpi_ctx, perf=perf)
+                                             slot_of_pt_in=slot_of_pt, mpi_ctx=mpi_ctx, perf=perf)
     end if
-    deallocate(occ_core)
+    if (err%is_ok() .and. want_deloc) then
+      call compute_basin_overlaps_from_mos(quad, n_core, mo_core, occ_core, 2.0_dp, &
+                                           basin_ids, nb, loc_cc, del_cc, err, &
+                                           slot_of_pt_in=slot_of_pt)
+      if (err%is_ok()) then
+        f_tot = f_tot + 0.5_dp * del_cc
+        do sa = 1_i32, nb
+          f_tot(sa, sa) = f_tot(sa, sa) + loc_cc(sa)
+        end do
+      end if
+    end if
+    deallocate(occ_core, loc_cc, del_cc)
     if (.not. err%is_ok()) then
-      deallocate(mo_act, mo_core); return
+      if (allocated(f_tot)) deallocate(f_tot)
+      deallocate(mo_act, mo_core, slot_of_pt); return
     end if
 
-    ! 3. Core-Active block: transform mo_act -> mo_nat = mo_act * V via single DGEMM (no grid re-eval!)
+    ! 3. Core-Active block: diagonalize dm1_act on rank 0 & broadcast so degenerate signs match across MPI
     allocate(d1_sym(n_act, n_act), d1_eigs(n_act), mo_nat(quad%nq, n_act), stat=istat)
     if (istat /= 0) then
-      deallocate(mo_act, mo_core)
+      if (allocated(f_tot)) deallocate(f_tot)
+      deallocate(mo_act, mo_core, slot_of_pt)
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate core-active natural orbital workspace")
       return
     end if
-    d1_sym = 0.5_dp * (dm1_act + transpose(dm1_act))
-
-    lwork = -1_i32; info = 0_i32
-    call dsyev('V', 'U', int(n_act), d1_sym, int(n_act), d1_eigs, work_query, int(lwork), info)
-    lwork = max(1_i32, int(work_query(1), i32))
-    allocate(work(lwork))
-    call dsyev('V', 'U', int(n_act), d1_sym, int(n_act), d1_eigs, work, int(lwork), info)
-    deallocate(work)
+    d1_sym  = 0.5_dp * (dm1_act + transpose(dm1_act))
+    d1_eigs = 0.0_dp
+    info    = 0_i32
+    if (rank == 0_i32) then
+      lwork = -1_i32
+      call dsyev('V', 'U', int(n_act), d1_sym, int(n_act), d1_eigs, work_query, int(lwork), info)
+      lwork = max(1_i32, int(work_query(1), i32))
+      allocate(work(lwork))
+      call dsyev('V', 'U', int(n_act), d1_sym, int(n_act), d1_eigs, work, int(lwork), info)
+      deallocate(work)
+    end if
+    if (present(mpi_ctx)) then
+      if (mpi_ctx%enabled .and. mpi_ctx%nprocs > 1_i32) then
+        err_loc = merge(0_i32, 1_i32, info == 0)
+        call mpi_allreduce_max_i32(mpi_ctx, err_loc, err_glob, sync_err)
+        if (err_glob /= 0_i32 .or. .not. sync_err%is_ok()) info = 1_i32
+        if (info == 0) then
+          call mpi_bcast_2d_dp(mpi_ctx, d1_sym, err)
+          if (err%is_ok()) call mpi_bcast_1d_dp(mpi_ctx, d1_eigs, err)
+          if (.not. err%is_ok()) info = 1_i32
+        end if
+      end if
+    end if
     if (info /= 0) then
-      deallocate(mo_act, mo_core, d1_sym, d1_eigs, mo_nat)
-      call err%set(LIBRSBINT_ERR_INTERNAL, "DSYEV failed on active 1-RDM in compute_cas_rdm2_xc_matrix")
+      if (allocated(f_tot)) deallocate(f_tot)
+      deallocate(mo_act, mo_core, d1_sym, d1_eigs, mo_nat, slot_of_pt)
+      if (err%is_ok()) call err%set(LIBRSBINT_ERR_INTERNAL, "DSYEV failed on active 1-RDM in compute_cas_rdm2_xc_matrix")
       return
     end if
 
@@ -858,26 +994,41 @@ contains
                mo_act, int(quad%nq), d1_sym, int(n_act), 0.0_dp, mo_nat, int(quad%nq))
     deallocate(mo_act, d1_sym)
 
-    allocate(slot_of_pt(quad%nq), p_buf(quad%nq), cell_act(quad%ncells), j_pair(nb, nb), w_ca(nb, nb))
-    if (present(slot_of_pt_in)) then
-      slot_of_pt = slot_of_pt_in(1:quad%nq)
+    allocate(p_buf(quad%nq), cell_act(quad%ncells), j_pair(nb, nb), w_ca(nb, nb))
+    if (want_deloc) allocate(q_ca(nb))
+    if (use_fmm) then
+      allocate(p_batch(quad%nq, b_cap), w_batch(b_cap), mask_batch(quad%ncells, b_cap))
     else
-      call build_point_slot_map(quad%nq, quad%basin_id, quad%status, nb, basin_ids, slot_of_pt)
+      allocate(p_batch(1, 1), w_batch(1), mask_batch(1, 1))
     end if
 
     if (escreen > 0.0_dp) then
-      c_tol     = min(1.0e-10_dp, 1.0e-4_dp * escreen / real(max(1_i32, quad%ncells), dp))
-      b_rel_tol = min(1.0e-7_dp,  1.0e-2_dp * escreen)
+      c_tol = min(1.0e-10_dp, 1.0e-4_dp * escreen / real(max(1_i32, quad%ncells), dp))
     else
-      c_tol     = 1.0e-16_dp
-      b_rel_tol = 0.0_dp
+      c_tol = 1.0e-16_dp
     end if
 
-    w_ca = 0.0_dp; pair_idx = 0_i32
+    w_ca = 0.0_dp; pair_idx = 0_i32; n_ca_b = 0_i32
     call err%clear()
     do i = 1_i32, n_core
       do a = 1_i32, n_act
         if (abs(d1_eigs(a)) <= 1.0e-14_dp) cycle
+        if (want_deloc) then
+          q_ca = 0.0_dp
+          !$omp parallel do default(none) shared(quad, mo_core, mo_nat, slot_of_pt, i, a, nb) &
+          !$omp private(q, sa) reduction(+:q_ca) schedule(static)
+          do q = 1_i64, quad%nq
+            sa = slot_of_pt(q)
+            if (sa > 0_i32 .and. sa <= nb) q_ca(sa) = q_ca(sa) + quad%w(q) * mo_core(q, i) * mo_nat(q, a)
+          end do
+          !$omp end parallel do
+          do sb = 1_i32, nb
+            do sa = 1_i32, nb
+              f_tot(sa, sb) = f_tot(sa, sb) + 2.0_dp * d1_eigs(a) * q_ca(sa) * q_ca(sb)
+            end do
+          end do
+        end if
+
         pair_idx = pair_idx + 1_i32
         if (mod(pair_idx - 1_i32, nprocs) /= rank) cycle
 
@@ -898,7 +1049,7 @@ contains
 
         if (.not. any(cell_act)) cycle
 
-        if (bk == COULOMB_BACKEND_DIRECT) then
+        if (.not. use_fmm) then
           if (use_sym) then
             call compute_direct_coulomb_matrix(quad, p_buf, p_buf, basin_ids, nb, j_pair, err, &
                                                kern_in=kern_ptr, charge_screen_tol=c_tol, &
@@ -911,46 +1062,54 @@ contains
           end if
           if (.not. err%is_ok()) exit
           w_ca = w_ca + w_ca_fac * j_pair
-        else if (bk == COULOMB_BACKEND_OCTREE_FMM) then
-          if (use_sym) then
-            call compute_cell_fmm_pair_batch_coulomb(quad, 1_i32, reshape(p_buf, [quad%nq, 1_i64]), &
-                                                     [w_ca_fac], basin_ids, nb, w_ca, err, &
-                                                     eps_fmm=eps, kern_in=kern_ptr, tree_in=tree_ptr, &
-                                                     cell_mask_in=reshape(cell_act, [quad%ncells, 1_i32]), &
-                                                     max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
-                                                     slot_of_pt_in=slot_of_pt, &
-                                                     src_basin_mask=sym_in%is_rep_basin)
-          else
-            call compute_cell_fmm_pair_batch_coulomb(quad, 1_i32, reshape(p_buf, [quad%nq, 1_i64]), &
-                                                     [w_ca_fac], basin_ids, nb, w_ca, err, &
-                                                     eps_fmm=eps, kern_in=kern_ptr, tree_in=tree_ptr, &
-                                                     cell_mask_in=reshape(cell_act, [quad%ncells, 1_i32]), &
-                                                     max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
-                                                     slot_of_pt_in=slot_of_pt)
-          end if
-          if (.not. err%is_ok()) exit
         else
-          if (use_sym) then
-            call compute_fmm_pair_sparse_coulomb(quad, p_buf, w_ca_fac, cell_act, &
-                                                 slot_of_pt, nb, w_ca, err, &
-                                                 eps_fmm=eps, basin_rel_tol=b_rel_tol, &
-                                                 kern_in=kern_ptr, graph_in=graph_ptr, &
-                                                 do_nearfield=.true., max_batch_nd=b_cap, &
-                                                 max_mem_mb=mem_mb, perf=perf, &
-                                                 src_basin_mask=sym_in%is_rep_basin)
-          else
-            call compute_fmm_pair_sparse_coulomb(quad, p_buf, w_ca_fac, cell_act, &
-                                                 slot_of_pt, nb, w_ca, err, &
-                                                 eps_fmm=eps, basin_rel_tol=b_rel_tol, &
-                                                 kern_in=kern_ptr, graph_in=graph_ptr, &
-                                                 do_nearfield=.true., max_batch_nd=b_cap, &
-                                                 max_mem_mb=mem_mb, perf=perf)
+          n_ca_b = n_ca_b + 1_i32
+          p_batch(:, n_ca_b)    = p_buf
+          w_batch(n_ca_b)       = w_ca_fac
+          mask_batch(:, n_ca_b) = cell_act
+          if (n_ca_b == b_cap) then
+            if (use_sym) then
+              call compute_cell_fmm_pair_batch_coulomb(quad, n_ca_b, p_batch(:, 1:n_ca_b), &
+                                                       w_batch(1:n_ca_b), basin_ids, nb, w_ca, err, &
+                                                       eps_fmm=eps, kern_in=kern_ptr, tree_in=tree_ptr, &
+                                                       cell_mask_in=mask_batch(:, 1:n_ca_b), &
+                                                       max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                                       slot_of_pt_in=slot_of_pt, &
+                                                       src_basin_mask=sym_in%is_rep_basin)
+            else
+              call compute_cell_fmm_pair_batch_coulomb(quad, n_ca_b, p_batch(:, 1:n_ca_b), &
+                                                       w_batch(1:n_ca_b), basin_ids, nb, w_ca, err, &
+                                                       eps_fmm=eps, kern_in=kern_ptr, tree_in=tree_ptr, &
+                                                       cell_mask_in=mask_batch(:, 1:n_ca_b), &
+                                                       max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                                       slot_of_pt_in=slot_of_pt)
+            end if
+            n_ca_b = 0_i32
+            if (.not. err%is_ok()) exit
           end if
-          if (.not. err%is_ok()) exit
         end if
       end do
       if (.not. err%is_ok()) exit
     end do
+
+    if (err%is_ok() .and. use_fmm .and. n_ca_b > 0_i32) then
+      if (use_sym) then
+        call compute_cell_fmm_pair_batch_coulomb(quad, n_ca_b, p_batch(:, 1:n_ca_b), &
+                                                 w_batch(1:n_ca_b), basin_ids, nb, w_ca, err, &
+                                                 eps_fmm=eps, kern_in=kern_ptr, tree_in=tree_ptr, &
+                                                 cell_mask_in=mask_batch(:, 1:n_ca_b), &
+                                                 max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                                 slot_of_pt_in=slot_of_pt, &
+                                                 src_basin_mask=sym_in%is_rep_basin)
+      else
+        call compute_cell_fmm_pair_batch_coulomb(quad, n_ca_b, p_batch(:, 1:n_ca_b), &
+                                                 w_batch(1:n_ca_b), basin_ids, nb, w_ca, err, &
+                                                 eps_fmm=eps, kern_in=kern_ptr, tree_in=tree_ptr, &
+                                                 cell_mask_in=mask_batch(:, 1:n_ca_b), &
+                                                 max_batch_nd=b_cap, max_mem_mb=mem_mb, perf=perf, &
+                                                 slot_of_pt_in=slot_of_pt)
+      end if
+    end if
 
     if (present(mpi_ctx)) then
       err_loc = merge(0_i32, 1_i32, err%is_ok())
@@ -972,11 +1131,28 @@ contains
         w_xc = w_xc + 0.5_dp * (w_ca + transpose(w_ca))
         w_xc = 0.5_dp * (w_xc + transpose(w_xc))
       end if
+      if (want_deloc) then
+        f_tot = 0.5_dp * (f_tot + transpose(f_tot))
+        if (present(loc_idx_out)) then
+          do sa = 1_i32, nb
+            loc_idx_out(sa) = f_tot(sa, sa)
+          end do
+        end if
+        if (present(deloc_mat_out)) then
+          deloc_mat_out = 2.0_dp * f_tot
+          do sa = 1_i32, nb
+            deloc_mat_out(sa, sa) = 0.0_dp
+          end do
+        end if
+      end if
     end if
 
-    if (bk == COULOMB_BACKEND_OCTREE_FMM .and. .not. present(tree_in)) then
+    if (use_fmm .and. .not. present(tree_in)) then
       call cell_fmm_tree_destroy(local_tree)
     end if
+    if (allocated(p_batch)) deallocate(p_batch, w_batch, mask_batch)
+    if (allocated(f_tot))   deallocate(f_tot)
+    if (allocated(q_ca))    deallocate(q_ca)
     deallocate(mo_core, mo_nat, d1_eigs, slot_of_pt, p_buf, cell_act, j_pair, w_ca)
   end subroutine compute_cas_rdm2_xc_matrix
 

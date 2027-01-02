@@ -7,7 +7,7 @@ This guide walks through installing `librsbint`, choosing grid settings, running
 ## 1. Installation & Feature Check
 
 ### Prebuilt Wheels (Linux x86_64/aarch64 & macOS Apple Silicon/Intel)
-Prebuilt `py3-none-*` wheels bundle **OpenMP, Flatiron FMM3D, and Libxc** out of the box (no MPI, since MPI fabrics are cluster-specific):
+Prebuilt `py3-none-*` wheels bundle **OpenMP, native Cell-FMM, Libxc, and libmolsymm** out of the box (no MPI, since MPI fabrics are cluster-specific):
 ```bash
 pip install librsbint
 ```
@@ -15,18 +15,18 @@ pip install librsbint
 ### Building from Source on HPC Clusters (with Cluster MPI + Native SIMD)
 On multi-core HPC nodes and clusters, build from source against your site's MPI, BLAS/LAPACK (OpenBLAS / MKL / Cray LibSci), and native CPU instruction set (`-march=native` / `-xHost`):
 ```bash
-# 1. Build FMM3D + Libxc into a local prefix (no root required):
+# 1. Build Libxc + libmolsymm into a local prefix (no root required):
 ARCH_FLAGS="-march=native" ./scripts/build_deps.sh .deps/local
 
-# 2. Build & install Python package against cluster MPI + FMM3D + Libxc:
-CMAKE_ARGS="-DFMM3D_ROOT=$PWD/.deps/local -DLIBXC_ROOT=$PWD/.deps/local \
+# 2. Build & install Python package against cluster MPI + Libxc + libmolsymm:
+CMAKE_ARGS="-DLIBXC_ROOT=$PWD/.deps/local -DMOLSYMM_ROOT=$PWD/.deps/local \
   -DLIBRSBINT_MARCH_NATIVE=ON -DLIBRSBINT_REQUIRE_OPENMP=ON \
-  -DLIBRSBINT_REQUIRE_MPI=ON -DLIBRSBINT_REQUIRE_FMM3D=ON \
-  -DLIBRSBINT_REQUIRE_LIBXC=ON" \
+  -DLIBRSBINT_REQUIRE_MPI=ON -DLIBRSBINT_REQUIRE_LIBXC=ON \
+  -DLIBRSBINT_REQUIRE_MOLSYMM=ON" \
   pip install --no-build-isolation --no-binary librsbint .
 
 # Or build the native Fortran/C library using curated CMakePresets.json:
-FMM3D_ROOT=$PWD/.deps/local LIBXC_ROOT=$PWD/.deps/local cmake --preset hpc-gnu
+LIBXC_ROOT=$PWD/.deps/local MOLSYMM_ROOT=$PWD/.deps/local cmake --preset hpc-gnu
 cmake --build --preset hpc-gnu
 # (Use --preset hpc-intel for Intel oneAPI ifx/icx + MKL)
 ```
@@ -35,11 +35,11 @@ Verify what your build has enabled:
 import librsbint as lr
 
 print(lr.build_summary())
-print(lr.features())         # {'openmp': True, 'mpi': ..., 'fmm3d': True, 'libxc': True, ...}
+print(lr.features())         # {'openmp': True, 'mpi': ..., 'libxc': True, 'molsymm': True, ...}
 print(lr.mpi_rank_size())    # (rank, nprocs)
 print(lr.omp_max_threads())
 ```
-`backend="auto"` (the default in `run_iqa`) uses `"fmm"` whenever FMM3D is available and falls back cleanly to `"direct"` otherwise.
+`backend="auto"` (the default in `run_iqa`) uses the built-in native Cell-Level Octree FMM (`"octree_fmm"`). Pass `backend="direct"` for exact reference runs.
 
 ---
 
@@ -178,6 +178,19 @@ with lr.load("complex.fchk") as wf, wf.partition("aim") as part:
 ```
 Any IQA `Results` object (including grouped fragments from `res.group(...)`) exposes the exact same `res.delocalization_table()`, `res.variance`, `res.relative_fluctuation`, and `res.covariance_matrix`.
 
+### G. Periodic Systems (0D/1D/2D/3D PBC, VASP / QE / PySCF-PBC)
+```python
+# 1. Periodic HF/DFT-IQA directly from PySCF-PBC (KRHF/KRKS, 3D crystals or 2D slabs):
+with lr.from_pyscf_pbc(cell, kmf) as pwf, pwf.partition("aim") as part:
+    res = pwf.run_pbc_iqa(part, method="hf", exxdiv="ewald")
+    print(res.summary())
+
+# 2. Fast Yu-Trinkle Bader/ELF grid integration from VASP / QE / Gaussian .cube / .xsf:
+with lr.from_vasp("CHGCAR", aeccar0="AECCAR0", aeccar2="AECCAR2") as pwf:
+    yt = pwf.yt_integrate()
+    print(yt.summary())
+```
+
 ---
 
 ## 3. Choosing Grid Quality & Auditing Convergence
@@ -185,10 +198,10 @@ Any IQA `Results` object (including grouped fragments from `res.group(...)`) exp
 | Preset (`quality=`) | `atol` | `rtol` | `max_depth` | `max_points` | `rule_order` | Recommended Use |
 |---|---|---|---|---|---|---|
 | `"coarse"` | `2e-3` | `1e-3` | `4` | `20,000` | `3` | Quick exploration, basin inspection, debugging |
-| `"standard"` | `1e-4` | `1e-5` | `6` | `120,000` | `4` | Production organic molecules & ECP complexes |
-| `"tight"` | `2e-5` | `1e-6` | `8` | `400,000` | `4` | All-electron transition metals & benchmark IQA |
+| `"standard"` | `1e-5` | `1e-6` | `8` | `300,000` | `4` | Default production AIM/ELF/IAE IQA (sub-mHa accuracy) |
+| `"tight"` | `1e-7` | `1e-8` | `8` | `1,000,000` | `6` | All-electron heavy atoms, 3rd-row ELF cores, benchmark IQA |
 
-Any individual parameter overrides the preset, e.g. `quality="standard", max_depth=8, max_points=250_000` for an all-electron 3d metal complex.
+Any individual parameter overrides the preset, e.g. `quality="standard", max_points=500_000, rule_order=5` for large polyatomics (`≥ 12` atoms), where `rule_order=5` halves the octree cell count for **1.5–2.2× faster wall times** at comparable accuracy.
 
 Always check `res.audit(expected_electrons=..., reference_e_total=...)`:
 - **`assembly_residual`**: internal IQA identity $|\sum_A E_{\text{self}}^A + \sum_{A<B} E_{\text{inter}}^{AB} - E_{\text{components}}|$ — should always be $< 10^{-11}\,E_h$.

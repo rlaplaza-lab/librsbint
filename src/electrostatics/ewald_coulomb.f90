@@ -10,7 +10,8 @@ module librsbint_ewald_coulomb
                                    beta_tier_from_npts, beta_sphere_self_coulomb_cont
   use librsbint_adaptive,    only: quadrature_t
   use librsbint_omp_utils,   only: omp_max_threads_safe, omp_thread_num_safe
-  use librsbint_mpi_context, only: mpi_context_t, mpi_allreduce_sum_2d_dp, mpi_allreduce_sum_2d_z
+  use librsbint_mpi_context, only: mpi_context_t, mpi_allreduce_sum_1d_dp, &
+                                   mpi_allreduce_sum_2d_dp, mpi_allreduce_sum_2d_z
   implicit none
   private
 
@@ -175,7 +176,7 @@ contains
     integer(i32), allocatable :: slot_of_pt(:), t_int(:,:), g_int(:,:)
     real(dp),     allocatable :: t_cart(:,:), g_cart(:,:), g2(:), g_wt(:), pops(:)
     real(dp),     allocatable :: rho_re(:,:), rho_im(:,:), rho_re_tl(:,:,:), rho_im_tl(:,:,:)
-    real(dp),     allocatable :: nuc_re(:,:), nuc_im(:,:), c_ctr(:,:), c_rad(:)
+    real(dp),     allocatable :: nuc_re(:,:), nuc_im(:,:), c_ctr(:,:), c_rad(:), q_cell(:,:)
     real(dp),     allocatable :: j_sr_tl(:,:,:), ven_sr_tl(:,:,:), j_bare_tl(:,:), ven_bare_tl(:,:,:)
     real(dp),     allocatable :: c_tx(:), s_tx(:), c_ty(:), s_ty(:), c_tz(:), s_tz(:)
     real(dp),     allocatable :: v_c(:)
@@ -275,7 +276,7 @@ contains
         if (gr < zmin) zmin = gr
         if (gr > zmax) zmax = gr
       end do
-      r_c_2d = max((zmax - zmin) + 0.25_dp, 1.0_dp)
+      r_c_2d = max((zmax - zmin) + r_cut, 1.0_dp)
       lz_pad = 2.0_dp * r_c_2d
       v_pad  = area_2d * lz_pad
       bg_const = -(PI * r_c_2d / area_2d + PI / (eta * eta * v_pad))
@@ -448,8 +449,21 @@ contains
     call lattice_shell_translations(lat, r_cut + 2.0_dp * max_periodic_h_perp(lat), n_t, t_int, t_cart, err)
     if (.not. err%is_ok()) then; deallocate(slot_of_pt, pops); return; end if
 
-    allocate(c_ctr(3, quad%ncells), c_rad(quad%ncells))
+    allocate(c_ctr(3, quad%ncells), c_rad(quad%ncells), q_cell(nb, quad%ncells))
     call compute_cell_spheres(quad, c_ctr, c_rad)
+    q_cell = 0.0_dp
+    if (do_self_bare) then
+      !$omp parallel do default(none) shared(quad, rho_tot, slot_of_pt, nb, q_cell) &
+      !$omp private(ic, q0, q1, q, sa) schedule(static)
+      do ic = 1_i32, quad%ncells
+        q0 = quad%cell_offsets(ic); q1 = quad%cell_offsets(ic + 1_i32) - 1_i64
+        do q = q0, q1
+          sa = slot_of_pt(q)
+          if (sa > 0_i32 .and. sa <= nb) q_cell(sa, ic) = q_cell(sa, ic) + quad%w(q) * rho_tot(q)
+        end do
+      end do
+      !$omp end parallel do
+    end if
 
     bkern_ready = .false.
     do ic = 1_i32, quad%ncells
@@ -509,7 +523,7 @@ contains
 
     ! 2b. Real-space Electron-Electron J_SR(A, B) over periodic cell pairs (ic <= jc)
     !$omp parallel default(none) &
-    !$omp shared(quad, rho_tot, slot_of_pt, nb, lat, n_t, t_cart, r_cut, eta, c_ctr, c_rad, &
+    !$omp shared(quad, rho_tot, slot_of_pt, nb, lat, n_t, t_cart, r_cut, eta, c_ctr, c_rad, q_cell, &
     !$omp        bkern, bkern_ready, rank, nprocs, j_sr_tl, j_bare_tl, do_self_bare) &
     !$omp private(tid, ic, jc, it, q0, q1, p0, p1_i, npts_c, npts_j, d_ctr, dvec, dist, &
     !$omp         is_touch, q, p, sa, sb, f_a, f_b, r_ij, v_e, self_k, k_sr, e_sm, e_pair, e_bare, &
@@ -537,24 +551,33 @@ contains
             dvec  = (c_ctr(:, jc) - c_ctr(:, ic)) + t_tot
             dist  = sqrt(dvec(1)*dvec(1) + dvec(2)*dvec(2) + dvec(3)*dvec(3))
             if (dist - c_rad(ic) - c_rad(jc) > r_cut) then
-              ! Distant same-basin bare monopole-monopole contribution for j_self_bare (T=0 MIC only)
+              ! Distant same-basin bare contribution for j_self_bare (T=0 MIC only):
+              ! O(1) cell-level monopole-monopole when well-separated (dist > 4*(r_i + r_j))
               if (do_self_bare .and. it == 1_i32 .and. ic /= jc .and. dist > DIST_ZERO_EPS) then
-                do q = q0, q1
-                  sa = slot_of_pt(q)
-                  if (sa <= 0_i32 .or. sa > nb) cycle
-                  f_a = quad%w(q) * rho_tot(q)
-                  if (abs(f_a) <= 1.0e-30_dp) cycle
-                  do p = p0, p1_i
-                    if (slot_of_pt(p) /= sa) cycle
-                    dx = quad%x(1, p) - quad%x(1, q) + t_tot(1)
-                    dy = quad%x(2, p) - quad%x(2, q) + t_tot(2)
-                    dz = quad%x(3, p) - quad%x(3, q) + t_tot(3)
-                    r_ij = sqrt(dx*dx + dy*dy + dz*dz)
-                    if (r_ij > DIST_ZERO_EPS) then
-                      j_bare_tl(sa, tid) = j_bare_tl(sa, tid) + 2.0_dp * f_a * (quad%w(p) * rho_tot(p)) / r_ij
+                if (dist > 4.0_dp * (c_rad(ic) + c_rad(jc))) then
+                  do sa = 1_i32, nb
+                    if (abs(q_cell(sa, ic)) > 1.0e-30_dp .and. abs(q_cell(sa, jc)) > 1.0e-30_dp) then
+                      j_bare_tl(sa, tid) = j_bare_tl(sa, tid) + 2.0_dp * q_cell(sa, ic) * q_cell(sa, jc) / dist
                     end if
                   end do
-                end do
+                else
+                  do q = q0, q1
+                    sa = slot_of_pt(q)
+                    if (sa <= 0_i32 .or. sa > nb) cycle
+                    f_a = quad%w(q) * rho_tot(q)
+                    if (abs(f_a) <= 1.0e-30_dp) cycle
+                    do p = p0, p1_i
+                      if (slot_of_pt(p) /= sa) cycle
+                      dx = quad%x(1, p) - quad%x(1, q) + t_tot(1)
+                      dy = quad%x(2, p) - quad%x(2, q) + t_tot(2)
+                      dz = quad%x(3, p) - quad%x(3, q) + t_tot(3)
+                      r_ij = sqrt(dx*dx + dy*dy + dz*dz)
+                      if (r_ij > DIST_ZERO_EPS) then
+                        j_bare_tl(sa, tid) = j_bare_tl(sa, tid) + 2.0_dp * f_a * (quad%w(p) * rho_tot(p)) / r_ij
+                      end if
+                    end do
+                  end do
+                end if
               end if
               cycle
             end if
@@ -667,13 +690,19 @@ contains
       if (present(mpi_ctx)) then
         call mpi_allreduce_sum_2d_dp(mpi_ctx, j_sr, err);   if (.not. err%is_ok()) return
         call mpi_allreduce_sum_2d_dp(mpi_ctx, ven_sr, err); if (.not. err%is_ok()) return
+        if (do_self_bare) then
+          call mpi_allreduce_sum_1d_dp(mpi_ctx, j_self_bare, err); if (.not. err%is_ok()) return
+        end if
+        if (do_ven_self) then
+          call mpi_allreduce_sum_2d_dp(mpi_ctx, v_en_self, err); if (.not. err%is_ok()) return
+        end if
       end if
       j_pbc    = j_pbc    + j_sr
       v_en_pbc = v_en_pbc + ven_sr
       deallocate(j_sr, ven_sr)
     end block
 
-    deallocate(slot_of_pt, pops, t_int, t_cart, c_ctr, c_rad, &
+    deallocate(slot_of_pt, pops, t_int, t_cart, c_ctr, c_rad, q_cell, &
                j_sr_tl, ven_sr_tl, j_bare_tl, ven_bare_tl)
     call err%clear()
   end subroutine compute_ewald_coulomb_and_ven
@@ -714,6 +743,10 @@ contains
     end if
 
     lat   = quad%lattice
+    if (.not. lat%is_periodic .or. (lat%pbc_dim /= 2_i32 .and. lat%pbc_dim /= 3_i32)) then
+      call err%set(LIBRSBINT_ERR_INVALID_ARG, "compute_ewald_q_matrix_z requires 2D slab or 3D solid PBC")
+      return
+    end if
     is_2d = (lat%pbc_dim == 2_i32)
     eta   = choose_ewald_eta(lat, quad%nq); if (present(eta_in)) eta = max(0.1_dp, eta_in)
     r_cut = EWALD_SR_SIGMA / eta
@@ -786,7 +819,7 @@ contains
         if (gr < zmin) zmin = gr
         if (gr > zmax) zmax = gr
       end do
-      r_c_2d = max((zmax - zmin) + 0.25_dp, 1.0_dp)
+      r_c_2d = max((zmax - zmin) + r_cut, 1.0_dp)
       lz_pad = 2.0_dp * r_c_2d
       v_pad  = area_2d * lz_pad
       bg_q0  = -(PI * r_c_2d / area_2d + PI / (eta * eta * v_pad))

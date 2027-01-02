@@ -223,19 +223,41 @@ def read_vasp_grid(
         nx, ny, nz = (int(x) for x in dim_line.split()[:3])
         npts = nx * ny * nz
 
+        def _read_vasp_block(strict: bool) -> np.ndarray | None:
+            flat = np.empty(npts, dtype=np.float64)
+            filled = 0
+            cols_per_line = 0
+            while filled < npts:
+                rem = npts - filled
+                if cols_per_line > 0 and rem >= cols_per_line * 2:
+                    n_lines = min(4096, rem // cols_per_line)
+                    buf = "".join(fh.readline() for _ in range(n_lines))
+                    if not buf:
+                        break
+                    arr = np.fromstring(buf, dtype=np.float64, sep=" ")
+                    if arr.size == 0:
+                        break
+                else:
+                    line = fh.readline()
+                    if not line:
+                        break
+                    arr = np.fromstring(line, dtype=np.float64, sep=" ")
+                    if arr.size == 0:
+                        continue
+                    if cols_per_line == 0:
+                        cols_per_line = int(arr.size)
+                take = min(int(arr.size), npts - filled)
+                flat[filled : filled + take] = arr[:take]
+                filled += take
+            if filled < npts:
+                if strict:
+                    raise ValueError(f"{src.name}: truncated primary grid ({filled}/{npts})")
+                return None
+            return np.ascontiguousarray(flat.reshape((nz, ny, nx)).transpose(2, 1, 0))
+
         # Read primary grid (VASP Fortran order: x fastest, y middle, z slowest)
-        # Note: read line-by-line carefully so we stop cleanly before augmentation / spin blocks!
-        flat1 = np.empty(npts, dtype=np.float64)
-        filled = 0
-        while filled < npts:
-            line = fh.readline()
-            if not line:
-                raise ValueError(f"{src.name}: truncated primary grid ({filled}/{npts})")
-            arr = np.fromstring(line, dtype=np.float64, sep=" ")
-            take = min(int(arr.size), npts - filled)
-            flat1[filled : filled + take] = arr[:take]
-            filled += take
-        grid1 = np.ascontiguousarray(flat1.reshape((nz, ny, nx)).transpose(2, 1, 0))
+        grid1 = _read_vasp_block(strict=True)
+        assert grid1 is not None
 
         # Check for optional second spin block (rho_up - rho_dn in CHGCAR, or beta ELF in ELFCAR)
         grid2: np.ndarray | None = None
@@ -254,20 +276,7 @@ def read_vasp_grid(
                     except ValueError:
                         continue
                     if (gx, gy, gz) == (nx, ny, nz):
-                        flat2 = np.empty(npts, dtype=np.float64)
-                        f2 = 0
-                        while f2 < npts:
-                            l2 = fh.readline()
-                            if not l2:
-                                break
-                            arr2 = np.fromstring(l2, dtype=np.float64, sep=" ")
-                            tk = min(int(arr2.size), npts - f2)
-                            flat2[f2 : f2 + tk] = arr2[:tk]
-                            f2 += tk
-                        if f2 == npts:
-                            grid2 = np.ascontiguousarray(
-                                flat2.reshape((nz, ny, nx)).transpose(2, 1, 0)
-                            )
+                        grid2 = _read_vasp_block(strict=False)
                         break
 
     vol = abs(float(np.linalg.det(lattice)))

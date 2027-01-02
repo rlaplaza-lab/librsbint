@@ -33,17 +33,8 @@ from .adapters.pbc import (
 from .basins import Partition
 from .integrate import Grid, _check_max_basins, integrate_1e
 from .io import read_state_hdf5, write_data_hdf5
-from .iqa import DFT_FUNCTIONAL_PRESETS
+from .iqa import DFT_FUNCTIONAL_EXX, DFT_FUNCTIONAL_PRESETS
 from .model import ElectronicState, GaussianBasis, System
-
-_HYB_EXX_FRAC: dict[str, float] = {
-    "lda": 0.0,
-    "svwn": 0.0,
-    "pbe": 0.0,
-    "b3lyp": 0.20,
-    "pbe0": 0.25,
-    "pbeh": 0.25,
-}
 
 
 def _to_f_grid3(arr: np.ndarray) -> np.ndarray:
@@ -54,21 +45,40 @@ def _to_f_grid3(arr: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(a.transpose(2, 1, 0), dtype=np.float64)
 
 
-def _mic_labels_for_coords(system: System, coords: np.ndarray) -> list[str]:
-    """Label basin attractors by nearest MIC nucleus (or NNA if outside match tolerance)."""
+def _exact_mic_dists(
+    system: System,
+    targets: np.ndarray,
+    ref_point: np.ndarray,
+) -> np.ndarray:
+    """Exact minimum-image distances from ``ref_point`` to ``targets`` (handles triclinic cells)."""
+    diff = targets - ref_point[None, :]
     lat = system.lattice_bohr
     pbc = system.pbc
-    lat_inv = np.linalg.inv(lat) if (lat is not None and any(pbc)) else None
+    if lat is None or not any(pbc):
+        return np.linalg.norm(diff, axis=1)
+    lat_inv = np.linalg.inv(lat)
+    frac = diff @ lat_inv
+    for ax in range(3):
+        if pbc[ax]:
+            frac[:, ax] -= np.round(frac[:, ax])
+    r0 = (-1, 0, 1) if pbc[0] else (0,)
+    r1 = (-1, 0, 1) if pbc[1] else (0,)
+    r2 = (-1, 0, 1) if pbc[2] else (0,)
+    best_d2 = np.full(targets.shape[0], np.inf, dtype=np.float64)
+    for s0 in r0:
+        for s1 in r1:
+            for s2 in r2:
+                shifted = (frac + np.array([s0, s1, s2], dtype=np.float64)[None, :]) @ lat
+                d2 = np.einsum("ij,ij->i", shifted, shifted)
+                best_d2 = np.minimum(best_d2, d2)
+    return np.sqrt(best_d2)
+
+
+def _mic_labels_for_coords(system: System, coords: np.ndarray) -> list[str]:
+    """Label basin attractors by nearest MIC nucleus (or NNA if outside match tolerance)."""
     best_for_atom: dict[int, tuple[float, int]] = {}
     for ib, pos in enumerate(coords):
-        diff = system.coords_bohr - pos[None, :]
-        if lat is not None and lat_inv is not None:
-            frac = diff @ lat_inv
-            for ax in range(3):
-                if pbc[ax]:
-                    frac[:, ax] -= np.round(frac[:, ax])
-            diff = frac @ lat
-        dists = np.linalg.norm(diff, axis=1)
+        dists = _exact_mic_dists(system, system.coords_bohr, pos)
         k = int(np.argmin(dists))
         dk = float(dists[k])
         if dk < NUCLEUS_MATCH_TOL_BOHR and (k not in best_for_atom or dk < best_for_atom[k][0]):
@@ -498,9 +508,11 @@ class PeriodicWavefunction:
                     pg,
                     ngrid_axis=ngrid_axis,
                     use_log_flow=True if use_log_flow is None else bool(use_log_flow),
+                    owns_grid=True,
                 )
-            finally:
+            except Exception:
                 pg.close()
+                raise
 
         key = field.strip().lower()
         if key in ("aim", "qtaim", "rho", "density") and self.ref_periodic_grid is not None:
@@ -720,13 +732,14 @@ class PeriodicWavefunction:
             nb = int(bids_1e.size)
             natom = self.system.natom
 
-            # 1. Unified 3D/2D Periodic Ewald Coulomb + V_en + bare self-energies
+            # 1. Unified 3D/2D Periodic Ewald Coulomb + V_en + bare self-energies + exact V_nn_pair
             out_nb_c = ffi.new("int32_t *")
             bids_c = np.zeros(max_basins, dtype=np.int64)
             j_buf = np.zeros((max_basins, max_basins), dtype=np.float64)
             ven_buf = np.zeros((max_basins, natom), dtype=np.float64)
             jb_buf = np.zeros(max_basins, dtype=np.float64)
             vens_buf = np.zeros((max_basins, natom), dtype=np.float64)
+            vnn_pair_buf = np.zeros((natom, natom), dtype=np.float64)
             sc_c = np.zeros(4, dtype=np.float64)
             check_status(
                 lib.librsbint_pbc_ewald_coulomb(
@@ -742,14 +755,18 @@ class PeriodicWavefunction:
                     ffi.from_buffer("double *", ven_buf),
                     ffi.from_buffer("double *", jb_buf),
                     ffi.from_buffer("double *", vens_buf),
+                    ffi.from_buffer("double *", vnn_pair_buf),
                     ffi.from_buffer("double *", sc_c),
                 )
             )
-            _check_max_basins(int(out_nb_c[0]), max_basins, "pbc_ewald_coulomb")
+            nb_c = _check_max_basins(int(out_nb_c[0]), max_basins, "pbc_ewald_coulomb")
+            if nb_c != nb or not np.array_equal(bids_c[:nb_c], bids_1e):
+                raise RuntimeError("Basin ID mismatch between integrate_1e and pbc_ewald_coulomb")
             j_pbc = j_buf[:nb, :nb].copy()
             v_en_pbc = ven_buf[:nb, :].copy()
             j_self_bare = jb_buf[:nb].copy()
             v_en_self = vens_buf[:nb, :].copy()
+            v_nn_pair = vnn_pair_buf.copy()
             e_hartree, e_ven, e_vnn = float(sc_c[0]), float(sc_c[1]), float(sc_c[2])
 
             # 2. Periodic Bloch HF/KS Exchange
@@ -771,7 +788,9 @@ class PeriodicWavefunction:
                     e_x_ptr,
                 )
             )
-            _check_max_basins(int(out_nb_x[0]), max_basins, "pbc_hf_exchange")
+            nb_x = _check_max_basins(int(out_nb_x[0]), max_basins, "pbc_hf_exchange")
+            if nb_x != nb or not np.array_equal(bids_x[:nb_x], bids_1e):
+                raise RuntimeError("Basin ID mismatch between integrate_1e and pbc_hf_exchange")
             x_pbc = 0.5 * (x_buf[:nb, :nb] + x_buf[:nb, :nb].T)
             e_exchange = float(e_x_ptr[0])
 
@@ -813,8 +832,13 @@ class PeriodicWavefunction:
                         exc_tot_ptr,
                     )
                 )
+                nb_xc = _check_max_basins(int(out_nb_xc[0]), max_basins, "pbc_semilocal_xc")
+                if nb_xc != nb or not np.array_equal(bids_xc[:nb_xc], bids_1e):
+                    raise RuntimeError(
+                        "Basin ID mismatch between integrate_1e and pbc_semilocal_xc"
+                    )
                 exc_semi_basin = exc_buf[:nb].copy()
-                ax = _HYB_EXX_FRAC[fkey] if exx_fraction is None else float(exx_fraction)
+                ax = DFT_FUNCTIONAL_EXX[fkey] if exx_fraction is None else float(exx_fraction)
                 ex_ks_add = 0.5 * np.sum(x_pbc, axis=1)
                 exc_dft_add = ax * ex_ks_add + exc_semi_basin
                 lambda_scale = np.empty(nb, dtype=np.float64)
@@ -830,23 +854,15 @@ class PeriodicWavefunction:
                 dft_add_res = abs(float(np.sum(vxc_intra) + 0.5 * np.sum(vxc_inter)) - e_xc)
 
             # 4. Exact unit-cell periodic IQA assembly
-            # Map each nucleus to its basin via MIC closest attractor
+            # Map each nucleus to its basin via exact 27-shift MIC closest attractor
             attr = partition.attractors()
             nuc_to_slot = np.full(natom, -1, dtype=np.int32)
-            lat = self.system.lattice_bohr
-            pbc_f = self.system.pbc
-            lat_inv = np.linalg.inv(lat) if (lat is not None and any(pbc_f)) else None
             if attr["coords"].shape[0] > 0:
                 id_to_slot = {int(bid): idx for idx, bid in enumerate(bids_1e)}
                 for k in range(natom):
-                    diff = attr["coords"] - self.system.coords_bohr[k][None, :]
-                    if lat is not None and lat_inv is not None:
-                        frac = diff @ lat_inv
-                        for ax_i in range(3):
-                            if pbc_f[ax_i]:
-                                frac[:, ax_i] -= np.round(frac[:, ax_i])
-                        diff = frac @ lat
-                    dists = np.linalg.norm(diff, axis=1)
+                    dists = _exact_mic_dists(
+                        self.system, attr["coords"], self.system.coords_bohr[k]
+                    )
                     jmin = int(np.argmin(dists))
                     if float(dists[jmin]) < NUCLEUS_MATCH_TOL_BOHR:
                         slot = id_to_slot.get(int(attr["basin_ids"][jmin]), -1)
@@ -882,13 +898,13 @@ class PeriodicWavefunction:
                     for a in range(nb):
                         e_lat[a] += 2.0 * v_en_pbc[a, k]
 
-            # Distribute nuclear-nuclear Ewald energy across nuclear basins proportionally by Z
-            z_tot = float(np.sum(self.system.nuclear_charges))
+            # Exact pairwise nuclear-nuclear Ewald lattice energy per assigned nuclear basin:
+            # 0.5 * sum_k sum_l v_nn_pair[k, l] == e_vnn (exact for heteronuclear crystals).
             assigned_mask = (nuc_to_slot >= 0) & (nuc_to_slot < nb)
-            if z_tot > 0.0 and np.all(assigned_mask):
+            if natom > 0 and np.all(assigned_mask):
                 for k in range(natom):
                     sk = int(nuc_to_slot[k])
-                    e_lat[sk] += 2.0 * e_vnn * (float(self.system.nuclear_charges[k]) / z_tot)
+                    e_lat[sk] += float(np.sum(v_nn_pair[k, :]))
             elif nb > 0:
                 e_lat += 2.0 * (e_vnn / nb)
 

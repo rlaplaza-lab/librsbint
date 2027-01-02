@@ -47,12 +47,12 @@ contains
   end function eval_local_quad_phi
 
   pure subroutine eval_phi_and_grad(mode, part, qphi, sph_ctr, sph_rad, r, val, grad)
-    integer(i32),           intent(in)  :: mode  ! 1=implicit part, 2=local_quad_phi, 3=sphere exterior (r_beta - |r-c| <= 0)
+    integer(i32),           intent(in)  :: mode  ! 1=implicit part, 2=local_quad_phi
     type(partition_t),      intent(in)  :: part
     type(local_quad_phi_t), intent(in)  :: qphi
     real(dp),               intent(in)  :: sph_ctr(3), sph_rad, r(3)
     real(dp),               intent(out) :: val, grad(3)
-    real(dp) :: u(3), d(3), dist, h_fd, rp(3), rm(3)
+    real(dp) :: u(3), h_fd, rp(3), rm(3)
     integer(i32) :: ax
 
     if (mode == 2_i32) then
@@ -66,16 +66,6 @@ contains
         grad(1) = (qphi%coef(2) + 2.0_dp * qphi%coef(5) * u(1) + qphi%coef(6) * u(2) + qphi%coef(7) * u(3)) * qphi%inv_h(1)
         grad(2) = (qphi%coef(3) + qphi%coef(6) * u(1) + 2.0_dp * qphi%coef(8) * u(2) + qphi%coef(9) * u(3)) * qphi%inv_h(2)
         grad(3) = (qphi%coef(4) + qphi%coef(7) * u(1) + qphi%coef(9) * u(2) + 2.0_dp * qphi%coef(10) * u(3)) * qphi%inv_h(3)
-      end if
-    else if (mode == 3_i32) then
-      ! Keep exterior of sphere B(sph_ctr, sph_rad): phi(r) = sph_rad - |r - sph_ctr| <= 0
-      d    = r - sph_ctr
-      dist = sqrt(d(1)**2 + d(2)**2 + d(3)**2)
-      val  = sph_rad - dist
-      if (dist > 1.0e-14_dp) then
-        grad = -d / dist
-      else
-        grad = [0.0_dp, 0.0_dp, -1.0_dp]
       end if
     else
       val  = implicit_signed_distance(part, r)
@@ -93,13 +83,9 @@ contains
     type(partition_t),      intent(in) :: part
     type(local_quad_phi_t), intent(in) :: qphi
     real(dp),               intent(in) :: sph_ctr(3), sph_rad, r(3)
-    real(dp) :: d(3)
 
     if (mode == 2_i32) then
       val = eval_local_quad_phi(qphi, r)
-    else if (mode == 3_i32) then
-      d   = r - sph_ctr
-      val = sph_rad - sqrt(d(1)**2 + d(2)**2 + d(3)**2)
     else
       val = implicit_signed_distance(part, r)
     end if
@@ -314,7 +300,7 @@ contains
           ft_min = min(ft_min, f_top); ft_max = max(ft_max, f_top)
         end do
       end do
-      cut_margin = merge(0.05_dp, 0.15_dp, mode == 3_i32) * diag2
+      cut_margin = 0.15_dp * diag2
       bot_cuts = (fb_min <= cut_margin .and. fb_max >= -cut_margin)
       top_cuts = (ft_min <= cut_margin .and. ft_max >= -cut_margin)
     end if
@@ -514,29 +500,12 @@ contains
 
     real(dp) :: span(3), ctr(3), fc, gc(3), r_pt(3), fv, gv(3), fmin, fmax, gnorm, sgn_k
     real(dp) :: gk_min, gk_max, t_pts(3, order*order*order), t_wts(order*order*order), mid
-    real(dp) :: c1_min(3), c1_max(3), c2_min(3), c2_max(3), d_near(3), d_far(3), dmin2, dmax2
+    real(dp) :: c1_min(3), c1_max(3), c2_min(3), c2_max(3)
     integer(i32) :: ix, iy, iz, ax, a1, a2, split_d, q, nt
     logical :: is_mono
 
     span = bmax - bmin
     ctr  = 0.5_dp * (bmin + bmax)
-
-    ! Exact closed-form box-sphere cull for sphere excision (mode==3): avoids unnecessary recursion
-    if (mode == 3_i32) then
-      d_near = max(0.0_dp, max(bmin - sph_ctr, sph_ctr - bmax))
-      dmin2  = d_near(1)**2 + d_near(2)**2 + d_near(3)**2
-      if (dmin2 >= sph_rad * sph_rad) then
-        call box_tensor_rule(bmin, bmax, order, t_pts, t_wts)
-        nt = order * order * order
-        do q = 1_i32, nt
-          call append_pt(t_pts(:, q), t_wts(q), bid_neg, npts, cap, pts, wts, bids)
-        end do
-        return
-      end if
-      d_far = max(abs(bmin - sph_ctr), abs(bmax - sph_ctr))
-      dmax2 = d_far(1)**2 + d_far(2)**2 + d_far(3)**2
-      if (dmax2 <= sph_rad * sph_rad) return
-    end if
 
     call eval_phi_and_grad(mode, part, qphi, sph_ctr, sph_rad, ctr, fc, gc)
 

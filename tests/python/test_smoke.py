@@ -181,6 +181,28 @@ def test_critical_points_and_advanced_options_h2() -> None:
             assert np.isclose(np.sum(res.populations), 2.0, atol=2e-2)
             assert abs(res.diagnostics["assembly_residual"]) < 1e-13
 
+            # Correlated 2-RDM end-to-end check: exact 2-electron singlet in 1 MO =>
+            # D1 = [[2]], D2 = [[[[2]]]] => lambda(A) = 0.5, delta(A,B) = 1.0 (sum = 2.0)!
+            dm1_mo = np.array([[2.0]], dtype=np.float64)
+            dm2_mo = np.array([[[[2.0]]]], dtype=np.float64)
+            res_rdm = librsbint.run_iqa(
+                sys,
+                bas,
+                st,
+                part,
+                grid=grid,
+                method="rdm",
+                dm1_mo=dm1_mo,
+                dm2_mo=dm2_mo,
+                backend="octree_fmm",
+            )
+            assert abs(res_rdm.audit()["max_deloc_sum_err"]) < 1e-2
+            assert np.allclose(res_rdm.loc_idx, res.loc_idx, atol=1e-2)
+            assert np.allclose(res_rdm.deloc_matrix, res.deloc_matrix, atol=1e-2)
+
+        elf_res = librsbint.integrate_elf(sys, bas, st, quality="coarse", max_points=4000)
+        assert np.isclose(float(np.sum(elf_res.populations)), 2.0, atol=2e-2)
+
         # Invalid option values must raise ValueError cleanly
         with pytest.raises(ValueError, match="cutcell_mode"):
             librsbint.Grid.build(sys, bas, st, part, cutcell_mode="invalid")

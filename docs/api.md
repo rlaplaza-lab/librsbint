@@ -15,10 +15,11 @@ All public C functions use explicit fixed-width types (`int32_t`, `int64_t`, `do
   - `librsbint_run_rdm2_iqa(...)` — correlated 2-RDM factorized IQA (CASSCF, MP2, generic 2-RDM).
   - `librsbint_run_cas_rdm2_iqa(...)` — exact active-space separated CAS 2-RDM IQA (Core–Core + Core–Active + compact $N_{\text{act}}^4$ Active–Active).
 - **Scaling, Fragment Grouping, & Performance Telemetry**:
-  - `librsbint_set_iqa_options(localize_mos, eps_screen, max_memory_mb, fmm_batch_cap)` — configures built-in Löwdin Pipek–Mezey MO localization, energy-audited Young/HLS pair screening, FMM workspace budget, and batch width.
+  - `librsbint_set_iqa_options(localize_mos, eps_screen, max_memory_mb, fmm_batch_cap)` — configures built-in Löwdin Pipek–Mezey MO localization, energy-audited Young/HLS pair screening, Cell-FMM workspace budget, and batch width.
   - `librsbint_set_advanced_options(cutcell_mode, rule_family, use_beta_spheres, use_tail_frusta, use_multipole_farfield, use_analytic_rowsum, isdf_mode, isdf_rank_factor)` — configures Saye (*Algoim*) cut-cells (`0=off, 1=implicit, 2=all`), interior rule family (`0=tensor_gl, 1=minimal`), nuclear $\beta$-spheres, exterior tail frusta, solid-harmonic basin multipoles, analytic ESP self-Coulomb row-sum, and ISDF/THC compression (`0=off, 1=auto, 2=on`; `-1` leaves any option unchanged).
   - `librsbint_set_basin_groups(n_raw, raw_ids, raw_map, n_groups)` — merges arbitrary raw basins into fragment/target groups *before* 2e integration (pass `n_raw=0` to clear).
   - `librsbint_get_last_perf(timings_out, counts_out)` — retrieves per-stage wall timings (`1e`, `coulomb`, `fmm_solve`, `nearfield`, `localize`, `exchange`, `xc`, `total`) and FMM/pair-screening counts.
+- **Periodic Boundary Conditions (0D/1D/2D/3D)**: `librsbint_create_system_pbc`, `librsbint_basis_set_lattice`, `librsbint_create_state_bloch`, `librsbint_create_periodic_grid`, `librsbint_periodic_grid_set_tau`, `librsbint_periodic_grid_set_bloch`, `librsbint_create_state_from_grid`, `librsbint_create_partition_grid`, `librsbint_yt_integrate_grid`, `librsbint_bloch_delocalization`, `librsbint_pbc_ewald_coulomb`, `librsbint_pbc_hf_exchange`, `librsbint_pbc_semilocal_xc`.
 
 ---
 
@@ -102,7 +103,7 @@ with lr.from_pyscf(mol, mf) as wf, wf.partition("aim") as part:
         part,
         method="dft_pendas2016",
         functional="pbe0",
-        backend="fmm",
+        backend="auto",
         atol=3e-4,
     )
     print(res.audit(expected_electrons=2.0, reference_e_total=mf.e_tot))
@@ -146,17 +147,18 @@ with (
 | | `dm1_mo`, `dm2_mo`, `n_core` | `None`, `None`, `0` | MO 1-/2-RDM arrays; pass `n_core=mc.ncore` with compact active-space RDMs for large CASSCF |
 | | `rdm_ordering`, `eig_tol`, `tol_invariant` | `"chemist"`, `1e-12`, `1e-6` | `"chemist"` or `"physicist"`; pass `tol_invariant=-1.0` for perturbative MP2 2-RDMs |
 | **Grid & Accuracy** | `grid` | `None` | Optional pre-built `Grid` (reusable across `part.describe` and `run_iqa`) |
-| | `quality` | `None` | Curated grid preset: `"coarse"`, `"standard"`, or `"tight"` (overridden by explicit `atol`/`max_depth`/`max_points`/`rule_order`) |
-| | `atol`, `max_depth`, `max_points`, `rule_order` | `1e-5`, `8`, `300000`, `4` | Explicit octree quadrature tolerances and limits (default targets $\le 10^{-4}\ E_h$) |
+| | `quality` | `None` | Curated grid preset: `"coarse"`, `"standard"`, or `"tight"` (overridden by explicit `atol`/`rtol`/`max_depth`/`max_points`/`rule_order`) |
+| | `atol`, `rtol`, `init_level` | `1e-5`, `1e-5`, `2` | Adaptive octree absolute/relative error tolerances and initial subdivision depth |
+| | `max_depth`, `max_points`, `rule_order` | `8`, `300000`, `4` | Explicit octree depth cap, point budget, and Gauss–Legendre tensor order (`standard` defaults) |
 | | `cutcell_mode`, `rule_family` | `"implicit"`, `"tensor_gl"` | Saye (*Algoim*) cut-cells (`"off"` \| `"implicit"` \| `"all"`) and interior rule (`"tensor_gl"` \| `"minimal"`) |
 | | `use_beta_spheres`, `use_tail_frusta` | `True`, `False` | Certified nuclear Lebedev $\beta$-spheres (with exact $l \le 5$ spherical-harmonic Coulomb & FMM exclusion) and optional inverted-coordinate $\mathbb{R}^3$ tail frusta |
 | | `duffy_order`, `nuclear_policy` | `6`, `"by_basin"` | Duffy nuclear quadrature order; `"by_basin"` or `"separate"` |
 | | `max_basins` | `256` | Output buffer cap; raises `ValueError` if exceeded (never truncates silently) |
-| **Scaling & Grouping** | `backend`, `eps_fmm` | `"auto"`, `1e-7` | `"auto"` picks `"fmm"` when FMM3D is built else `"direct"`; explicit `"fmm"` / `"direct"` |
+| **Scaling & Grouping** | `backend`, `eps_fmm` | `"auto"`, `5e-6` | `"auto"` selects the native Cell-Level Octree FMM (`"octree_fmm"`); pass `"direct"` for exact $O(N^2)$ reference |
 | | `use_multipoles`, `use_analytic_rowsum` | `True`, `False` | Solid-harmonic ($L_{\max}=10$) far-field basin multipoles and optional Boys/MD analytic ESP self-Coulomb row-sum |
-| | `isdf_mode`, `isdf_rank_factor` | `"auto"`, `6.0` | Randomized ISDF/THC exchange & 2-RDM compression (`"off"` \| `"auto"` \| `"on"`; auto when $N_{\text{occ}}>20$ or $n_{\text{pair}}>250$) |
+| | `isdf_mode`, `isdf_rank_factor` | `"auto"`, `8.0` | Randomized ISDF/THC exchange & 2-RDM compression (`"off"` \| `"auto"` \| `"on"`; auto when $N_{\text{occ}}>20$ or $n_{\text{pair}}>250$) |
 | | `localize_mos`, `eps_screen` | `True`, `1e-6` | Built-in Löwdin Pipek–Mezey localization (`False` keeps PySCF `lo.PM`/`IBO`/`Boys`) and Young/HLS pair screening budget (Eh; `0.0` disables) |
-| | `max_memory_mb`, `fmm_batch_cap` | `4096`, `32` | Per-rank FMM3D workspace budget and wide-batch `nd` cap |
+| | `max_memory_mb`, `fmm_batch_cap` | `4096`, `48` | Per-rank Cell-FMM workspace budget and wide-batch `nd` cap |
 | | `basin_groups`, `unmapped_basins` | `None`, `"error"` | `BasinGroups`, named dict `{"Fe": ["Fe1"], ...}`, `{id: gid}`, or `[[id, ...]]`; unmapped policy `"error"` \| `"rest"` \| `"individual"` |
 
 Non-QTAIM DFT-IQA requires `allow_experimental_non_atomic=True`. Runtime helpers `lr.features()`, `lr.build_summary()`, `lr.mpi_rank_size()`, and `lr.omp_max_threads()` expose build features and active MPI/OpenMP configuration.
@@ -174,7 +176,7 @@ All NumPy arrays stored on `Results` are strictly in **atomic units** (bohr, Har
 | `kinetic_tau`, `kinetic_lap` | `(nb,)` | Positive-definite ($\tau$) and Laplacian ($K$) kinetic energies |
 | `v_en`, `v_nn` | `(nb, natom)`, `(natom, natom)` | Electron–nuclear attraction and nuclear–nuclear repulsion |
 | `j_matrix`, `x_matrix` | `(nb, nb)` | Raw ordered symmetric $J_{AB}$, $X_{AB}$ (`diagonal_includes_half=False`; $E_H = \frac{1}{2}\sum J_{AB}$) |
-| `loc_idx`, `deloc_matrix` | `(nb,)`, `(nb, nb)` | Localization $\lambda(A)$ and delocalization $\delta(A,B)$ ($\lambda(A) + \frac{1}{2}\sum_{B\ne A}\delta(A,B) = N_A$) |
+| `loc_idx`, `deloc_matrix` | `(nb,)`, `(nb, nb)` | Localization $\lambda(A)$ and delocalization $\delta(A,B)$ ($\lambda(A) + \frac{1}{2}\sum_{B\ne A}\delta(A,B) = N_A$; exact for HF, KS, and correlated 2-RDMs via $\int_{\Omega_A}\int_{\Omega_B} P_2^{\text{xc}}$) |
 | `variance`, `relative_fluctuation`, `covariance_matrix` | `(nb,)`, `(nb,)`, `(nb, nb)` | Population variance $\sigma^2(\Omega_A) = N_A - \lambda(A)$, relative fluctuation $\lambda_F = \sigma^2/N_A$, and inter-basin covariance $\mathrm{Cov}(\Omega_A,\Omega_B) = -\tfrac{1}{2}\delta(A,B)$ ($A \ne B$) — available on all partitions & grouped fragments |
 | `e_self`, `v_cl`, `v_xc`, `e_inter` | `(nb,)`, `(nb, nb)` | Assembled IQA intra-basin $E_{\text{self}}^A$ and unordered-pair $E_{\text{inter}}^{AB} = V_{\text{cl}}^{AB} + V_{\text{xc}}^{AB}$ ($E_{\text{tot}} = \sum E_{\text{self}} + \sum_{A<B} E_{\text{inter}}$) |
 | `totals`, `diagnostics`, `metadata` | `dict` | Global energy totals, audit residuals, per-stage timings (`t_1e_s`, `t_coulomb_s`, `t_localize_s`, `t_exchange_s`, `n_pairs_kept`, ...), and provenance |
@@ -306,3 +308,32 @@ Key entry points:
 - `lr.symmetrize_geometry(...)`, `lr.continuous_symmetry_measure(...)` (`libmolsymm >= 3.3`), `Results.audit(symmetry=...)`, `Results.symmetrize(symmetry)`
 - Default-on `use_symmetry=True` (with safe automatic fallback for $C_1$, broken-symmetry spin/2-RDM states, implicit domains, or symmetry-breaking `basin_groups`) on `run_iqa`, `integrate_basins`, `integrate_elf`, and `integrate_1e`.
 - Native C ABI: `LIBRSBINT_FEAT_MOLSYMM`, `librsbint_system_symmetry(...)`, and `librsbint_set_basin_symmetry(...)`.
+
+---
+
+### Periodic Boundary Conditions (0D / 1D / 2D Slabs / 3D Solids)
+
+`PeriodicWavefunction` provides the same partition-first context-manager workflow for periodic Gaussian and plane-wave / volumetric-grid wavefunctions:
+
+| Loader | Accepted Input |
+|---|---|
+| `lr.from_pyscf_pbc(cell, mf, ...)` | PySCF-PBC `Cell` + `KRHF`/`KUHF`/`KRKS`/`KUKS`/`RHF`/`RKS` |
+| `lr.from_vasp(path, ...)` | VASP `CHGCAR`, `AECCAR0`+`AECCAR2` (`reference_grid=`), `ELFCAR`, or `WAVECAR` |
+| `lr.from_qe(save_dir, ...)` | Quantum ESPRESSO `*.save` XML + `wfc*.dat` / `charge-density.dat` |
+| `lr.from_cube(path, ...)` / `lr.from_xsf(path, ...)` | Periodic Gaussian `.cube` or XCrySDen `.xsf` volumetric grid |
+| `lr.from_pbc_hdf5(path)` | Canonical periodic `librsbint` HDF5 archive |
+
+```python
+import librsbint as lr
+
+with lr.from_pyscf_pbc(cell, kmf) as pwf, pwf.partition("aim") as part:
+    res = pwf.run_pbc_iqa(part, method="auto", exxdiv="ewald", quality="standard")
+    deloc = pwf.bloch_delocalization(pwf.grid(part, quality="standard"), part, r_max=15.0)
+    print(res.summary_table())
+
+# Fast Yu-Trinkle (2011) volumetric Bader integration on VASP/QE/cube/xsf grids:
+with lr.from_vasp("CHGCAR", reference_grid="AECCAR0+AECCAR2") as pwf:
+    yt = pwf.integrate_yt(rho_vac=1e-10)
+```
+
+Key classes: `PeriodicGrid`, `PeriodicWavefunction` (`.partition()`, `.grid()`, `.integrate_1e()`, `.integrate_yt()`, `.bloch_delocalization()`, `.run_pbc_iqa()`), `YTResults`, `BlochDelocResults`, and `PeriodicIQAResults`.

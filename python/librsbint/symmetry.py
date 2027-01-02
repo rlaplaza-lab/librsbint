@@ -249,6 +249,7 @@ class BasinSymmetry:
     pair_orbits: tuple[tuple[tuple[int, int], ...], ...]
     verified_electronic: bool
     max_density_asymmetry: float
+    partition_kind: str = "qtaim"
 
     @property
     def n_ops(self) -> int:
@@ -688,6 +689,7 @@ def analyze_basin_symmetry(
         pair_orbits=_compute_pair_orbits(b_perms, nb),
         verified_electronic=bool(verify_electronic),
         max_density_asymmetry=max_asym,
+        partition_kind=partition.kind,
     )
 
 
@@ -837,6 +839,11 @@ def octree_compatible_basin_symmetry(
     post-averaging over the full point group guarantees both conservation and exact symmetry.
     """
     if basin_sym is None or basin_sym.n_ops <= 1:
+        return None
+    # Non-QTAIM partitions (ELF, aim+elf) have off-axis separatrix curvature and degenerate
+    # attractor manifolds where Fortran representative-skipping breaks exact electron conservation;
+    # integrate all basins and apply conservation-preserving post-hoc orbit averaging instead.
+    if basin_sym.partition_kind not in ("qtaim", "aim"):
         return None
     ops = basin_sym.operations_bohr
     c_box = basin_sym.symmetry.bbox_center_bohr

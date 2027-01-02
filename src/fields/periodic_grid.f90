@@ -16,8 +16,6 @@ module librsbint_periodic_grid
     logical         :: is_spin_polarized = .false.
     logical         :: ready             = .false.
     real(dp)        :: voxel_volume      = 0.0_dp
-    real(dp), allocatable :: val_a(:,:,:)    ! (nx, ny, nz) raw voxel values (rho_a or scalar field)
-    real(dp), allocatable :: val_b(:,:,:)    ! (nx, ny, nz) optional rho_b
     real(dp), allocatable :: bspl_a(:,:,:)   ! (nx, ny, nz) cubic B-spline coefficients
     real(dp), allocatable :: bspl_b(:,:,:)
     ! Optional precomputed tau grids (e.g., from plane-wave FFT)
@@ -457,21 +455,19 @@ contains
     grid%voxel_volume      = lat%volume / real(int(nx, i64) * int(ny, i64) * int(nz, i64), dp)
     grid%is_spin_polarized = present(val_b)
 
-    allocate(grid%val_a(nx, ny, nz), grid%bspl_a(nx, ny, nz), stat=istat)
+    allocate(grid%bspl_a(nx, ny, nz), stat=istat)
     if (istat /= 0) then
       call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate periodic_grid_t arrays")
       return
     end if
-    grid%val_a = val_a
     call prefilter_3d_dp(nx, ny, nz, lat%pbc, val_a, grid%bspl_a)
 
     if (present(val_b)) then
-      allocate(grid%val_b(nx, ny, nz), grid%bspl_b(nx, ny, nz), stat=istat)
+      allocate(grid%bspl_b(nx, ny, nz), stat=istat)
       if (istat /= 0) then
         call err%set(LIBRSBINT_ERR_ALLOC, "Failed to allocate spin-beta periodic_grid_t arrays")
         return
       end if
-      grid%val_b = val_b
       call prefilter_3d_dp(nx, ny, nz, lat%pbc, val_b, grid%bspl_b)
     end if
     grid%ready = .true.

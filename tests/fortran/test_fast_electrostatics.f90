@@ -11,10 +11,9 @@ program test_fast_electrostatics
                                         BETA_TIER_LIGHT, BETA_TIER_TIGHT, &
                                         beta_coulomb_kernel_t, beta_pou_chi, &
                                         beta_coulomb_kernel_init, build_beta_sphere_rule, &
-                                        beta_sphere_self_coulomb_cont, beta_sphere_self_coulomb_diff, &
+                                        beta_sphere_self_coulomb_cont, &
                                         beta_sphere_ext_coulomb_mat
-  use librsbint_multipole_basins, only: basin_multipoles_t, build_basin_multipoles, &
-                                        basins_are_well_separated, eval_multipole_pair_energy
+  use librsbint_multipole_basins, only: eval_regular_solid_harmonics, eval_irregular_solid_harmonics
   use librsbint_analytic_potential, only: boys_eval, eval_analytic_esp_batch
   use librsbint_screening,        only: pair_coulomb_energy_bound, pair_hls_energy_bound
   use librsbint_adaptive,         only: quadrature_t
@@ -86,8 +85,8 @@ contains
     type(beta_coulomb_kernel_t) :: bk
     real(dp), allocatable :: pts(:,:), wts(:)
     real(dp) :: f_s(BETA_NPTS), f_p(BETA_NPTS), x_ext(3, 2), w_ext(2), f_ext(2), j_ext(1, 1)
-    real(dp) :: ctr(3), r_beta, alpha, norm_s, norm_p, r2, j_cont, j_diff, j_disc, j_exact, dx, dy, dz, rr
-    integer(i32) :: npts, i, j, slot_e(2)
+    real(dp) :: ctr(3), r_beta, alpha, norm_s, norm_p, r2, j_cont, j_exact, dz, rr
+    integer(i32) :: npts, i, slot_e(2)
 
     call beta_coulomb_kernel_init(bk)
     ctr    = [0.1_dp, -0.2_dp, 0.3_dp]
@@ -129,19 +128,7 @@ contains
     j_cont  = beta_sphere_self_coulomb_cont(bk, r_beta, f_p, f_p)
     call assert_close(j_cont, j_exact, 1.0e-5_dp, "Beta-sphere non-spherical p_z (l=2) self-Coulomb < 1e-5")
 
-    ! 4. Exact cont - disc == diff identity on beta-sphere
-    j_diff = beta_sphere_self_coulomb_diff(bk, r_beta, pts, wts, f_p, f_p)
-    j_disc = 0.0_dp
-    do i = 1_i32, BETA_NPTS
-      do j = i + 1_i32, BETA_NPTS
-        dx = pts(1, i) - pts(1, j); dy = pts(2, i) - pts(2, j); dz = pts(3, i) - pts(3, j)
-        rr = sqrt(dx*dx + dy*dy + dz*dz)
-        if (rr > 1.0e-15_dp) j_disc = j_disc + 2.0_dp * (wts(i) * f_p(i)) * (wts(j) * f_p(j)) / rr
-      end do
-    end do
-    call assert_close(j_diff, j_cont - j_disc, 1.0e-10_dp, "Beta-sphere self diff == cont - disc")
-
-    ! 5. Exterior multipole right outside surface (r = 1.001 * R_beta) vs exact erf(sqrt(2*a)*r)/r
+    ! 4. Exterior multipole right outside surface (r = 1.001 * R_beta) vs exact erf(sqrt(2*a)*r)/r
     alpha  = 130.7_dp
     norm_s = (2.0_dp * alpha / PI)**1.5_dp
     do i = 1_i32, BETA_NPTS
@@ -224,55 +211,33 @@ contains
   end subroutine test_beta_sphere_coulomb
 
   subroutine test_solid_harmonic_multipoles()
-    integer(i64), parameter :: nq = 64_i64
-    real(dp) :: coords(3, nq), wf(nq), wg(nq), e_dir, e_mp, dx, dy, dz, r
-    integer(i32) :: slot(nq), i, j, ix, iy, iz, idx
-    type(basin_multipoles_t) :: mp
+    integer(i32), parameter :: ll = 10_i32
+    real(dp) :: r1(3), r2(3), r_sep(3), e_exact, e_mp, sgn_j
+    complex(dp) :: reg1(0:ll, -ll:ll), reg2(0:ll, -ll:ll), irr(0:ll, -ll:ll), acc
+    integer(i32) :: l, m, j, k
 
-    idx = 0_i32
-    do iz = 1_i32, 2_i32
-      do iy = 1_i32, 4_i32
-        do ix = 1_i32, 4_i32
-          idx = idx + 1_i32
-          coords(:, idx) = [-4.0_dp + 0.4_dp * real(ix - 2, dp), &
-                            -0.3_dp + 0.3_dp * real(iy - 2, dp), &
-                            -0.2_dp + 0.5_dp * real(iz - 1, dp)]
-          slot(idx) = 1_i32
-          wf(idx) = exp(-0.5_dp * real(ix + iy + iz, dp))
-          wg(idx) = wf(idx) * (1.0_dp + 0.1_dp * real(ix, dp))
+    r1    = [0.3_dp, -0.2_dp, 0.4_dp]
+    r2    = [-0.25_dp, 0.35_dp, -0.15_dp]
+    r_sep = [8.0_dp, 0.5_dp, -0.3_dp]
+    e_exact = 1.0_dp / sqrt(sum((r_sep + r2 - r1)**2))
+
+    call eval_regular_solid_harmonics(r1, ll, reg1)
+    call eval_regular_solid_harmonics(r2, ll, reg2)
+    call eval_irregular_solid_harmonics(r_sep, ll, irr)
+
+    acc = (0.0_dp, 0.0_dp)
+    do l = 0_i32, ll
+      do m = -l, l
+        do j = 0_i32, ll - l
+          sgn_j = merge(-1.0_dp, 1.0_dp, mod(j, 2_i32) == 1_i32)
+          do k = -j, j
+            acc = acc + sgn_j * reg1(l, m) * reg2(j, k) * conjg(irr(l + j, m + k))
+          end do
         end do
       end do
     end do
-    do iz = 1_i32, 2_i32
-      do iy = 1_i32, 4_i32
-        do ix = 1_i32, 4_i32
-          idx = idx + 1_i32
-          coords(:, idx) = [4.2_dp + 0.35_dp * real(ix - 2, dp), &
-                            0.5_dp + 0.25_dp * real(iy - 2, dp), &
-                           -0.4_dp + 0.45_dp * real(iz - 1, dp)]
-          slot(idx) = 2_i32
-          wf(idx) = exp(-0.4_dp * real(ix + iy, dp))
-          wg(idx) = wf(idx) * (1.0_dp - 0.08_dp * real(iy, dp))
-        end do
-      end do
-    end do
-
-    call build_basin_multipoles(nq, coords, wf, wg, slot, 2_i32, 10_i32, mp)
-    call assert_true(basins_are_well_separated(mp, 1_i32, 2_i32, 0.55_dp), &
-                     "Basins at distance 8.2 with radius ~1.2 are well separated")
-
-    e_dir = 0.0_dp
-    do i = 1_i32, 32_i32
-      do j = 33_i32, 64_i32
-        dx = coords(1, i) - coords(1, j)
-        dy = coords(2, i) - coords(2, j)
-        dz = coords(3, i) - coords(3, j)
-        r  = sqrt(dx*dx + dy*dy + dz*dz)
-        e_dir = e_dir + wf(i) * wg(j) / r
-      end do
-    end do
-    e_mp = eval_multipole_pair_energy(mp, 1_i32, 2_i32)
-    call assert_close(e_mp, e_dir, 1.0e-8_dp, "L=10 solid-harmonic multipole matches direct Coulomb to <1e-8")
+    e_mp = real(acc, dp)
+    call assert_close(e_mp, e_exact, 1.0e-10_dp, "L=10 solid-harmonic addition theorem matches 1/|R+r2-r1|")
   end subroutine test_solid_harmonic_multipoles
 
   subroutine test_analytic_boys_esp()

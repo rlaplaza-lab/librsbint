@@ -71,12 +71,6 @@ def require_libxc() -> None:
         pytest.skip("librsbint built without Libxc")
 
 
-@pytest.fixture
-def require_fmm3d() -> None:
-    if not lr.features()["fmm3d"]:
-        pytest.skip("librsbint built without FMM3D")
-
-
 @pytest.fixture(scope="session")
 def he_sto3g_rhf() -> tuple[Any, Any]:
     return _rhf("He 0 0 0")

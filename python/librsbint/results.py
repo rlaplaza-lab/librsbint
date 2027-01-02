@@ -528,9 +528,7 @@ class Results(_FluctuationMixin):
         """Compute conservation, symmetry, gauge, and delocalization sum-rule audits."""
         nb = self.basin_ids.size
         pops = self.populations
-        if nb == 0 or (
-            self.method == "rdm" and not np.any(self.loc_idx) and not np.any(self.deloc_matrix)
-        ):
+        if nb == 0:
             max_deloc_err = 0.0
         else:
             off_sum = np.sum(self.deloc_matrix, axis=1) - np.diag(self.deloc_matrix)
@@ -551,6 +549,7 @@ class Results(_FluctuationMixin):
             "max_deloc_sum_err": max_deloc_err,
             "unassigned_electrons": float(self.diagnostics["unassigned_electrons"]),
             "tail_electrons": float(self.diagnostics["tail_electrons"]),
+            "est_err_geometry": float(self.diagnostics.get("est_err_geometry", 0.0)),
         }
         if expected_electrons is not None:
             out["electrons_err"] = abs(out["total_electrons"] - float(expected_electrons))

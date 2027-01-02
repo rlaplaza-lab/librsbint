@@ -33,7 +33,6 @@ module librsbint_adaptive
 
   real(dp), parameter :: GEOM_ERR_FLOOR_COEF = 0.05_dp
   real(dp), parameter :: NUC_TIER_REL_BAND   = 0.75_dp
-  real(dp), parameter :: NUC_TIER_STEP_FRAC  = 0.40_dp
   real(dp), parameter :: DORFLER_THETA       = 0.55_dp
 
   type :: cell_cloud_t
@@ -266,12 +265,12 @@ contains
     type(octree_t)        :: tree
     type(octree_lookup_t) :: lut
     real(dp) :: tol_a, tol_r, tot_int, tot_es, tot_eg, tot_err, budget, split_err_tot, mark_err_acc, mark_err_tgt
-    real(dp) :: err_i, last_mark_err, h_min_grid, r_beta_min_res
+    real(dp) :: err_i, last_mark_err, h_min_grid, r_beta_min_res, smooth_cap_frac, p0b_rad
     real(dp) :: rord_scale, max_ratio, ratio_i, beta_c(3), beta_r, shift_nuc, d_nuc, r_hi, r_lo, r_mid, r_cert
     real(dp) :: sh_dirs(3, 26), sh_pts(3, 26), sh_confs(26), nuc_pt(3, 1), nuc_conf(1), inv_n, dx_b, dy_b, dz_b, r_b, pw
     integer(i32) :: lvl0, dmax, rord, rfam, cmode, ord_lo, ord_hi, i, k, j, iter, max_iter, n_active
     integer(i32) :: n_mark, k_cap, n_pts_int, n_pts_bnd, npts_out, n_to_split, istat, nuc_k, natom_in, sh_id
-    integer(i32) :: n_beta, n_tail_cells, rel, n_tot_cells, n_alg, n_tail_pts, ix_d, iy_d, iz_d, it_b, q_loc
+    integer(i32) :: n_beta, n_tail_cells, n_tot_cells, n_alg, n_tail_pts, ix_d, iy_d, iz_d, it_b, q_loc
     integer(i32) :: nuc_st(1), sh_st(26), rank, nprocs, n_inv, inv_pos, err_loc, err_glob
     integer(i64) :: pmax, nq_est, offset, n_amb, step_pts, q_tot, p_end, nuc_bid(1), sh_bid(26)
     real(dp),     allocatable :: cell_int(:), cell_es(:), cell_eg(:), cell_etot(:)
@@ -283,10 +282,10 @@ contains
     integer(i64), allocatable :: beta_bids(:), tmp_bids(:), tail_bids(:)
     integer(i32), allocatable :: beta_tiers(:), order_idx(:), active_tree_idx(:), tail_sts(:), inv_cells(:)
     real(dp) :: z_nuc_k
-    logical,      allocatable :: mask(:), is_excised(:), inside_beta(:), nuc_covered(:)
+    logical,      allocatable :: mask(:), is_excised(:), nuc_covered(:)
     type(cell_cloud_t), allocatable :: clouds(:)
     type(error_t) :: local_err, sync_err
-    logical :: any_err, drop_ext, has_fld, do_beta, do_tail, used_alg, is_grad_part, cell_in_beta, ok_sh, smooth_phase, use_mpi
+    logical :: any_err, drop_ext, has_fld, do_beta, do_tail, used_alg, is_grad_part, ok_sh, smooth_phase, use_mpi
 
     tol_a   = DEFAULT_QUAD_ATOL;       if (present(atol))             tol_a   = atol
     tol_r   = DEFAULT_QUAD_RTOL;       if (present(rtol))             tol_r   = rtol
@@ -549,26 +548,10 @@ contains
     tot_err = 0.0_dp
 
     do iter = 1_i32, max_iter
-      allocate(inside_beta(tree%ncells))
-      inside_beta = .false.
       n_active = 0_i32
       nq_est   = 0_i64
       do i = 1_i32, tree%ncells
         if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
-        if (n_beta > 0_i32) then
-          cell_in_beta = .false.
-          do k = 1_i32, n_beta
-            ! Octree weight (1 - chi_k) vanishes identically inside inner core ball r <= BETA_POU_S0 * R_k
-            if (cell_beta_relation(is_per, part%lattice, tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                   beta_centers(:, k), BETA_POU_S0 * beta_radii(k)) == -1_i32) then
-              cell_in_beta = .true.; exit
-            end if
-          end do
-          if (cell_in_beta) then
-            inside_beta(i) = .true.
-            cycle
-          end if
-        end if
         n_active = n_active + 1_i32
         if (tree%cells(i)%state == CELL_STATE_INTERIOR) then
           nq_est = nq_est + int(n_pts_int, i64)
@@ -585,7 +568,7 @@ contains
         rord_scale = real(rord, dp) / 4.0_dp
         max_ratio = 0.0_dp
         do i = 1_i32, tree%ncells
-          if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
+          if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
           if (tree%cells(i)%level >= dmax) cycle
           if (.not. tree%cells(i)%has_nucleus .or. tree%cells(i)%nuc_h_target <= 0.0_dp) cycle
           if (n_beta > 0_i32 .and. present(nuc_coords) .and. allocated(nuc_covered)) then
@@ -609,11 +592,14 @@ contains
           mask = .false.
           n_to_split = 0_i32
           do i = 1_i32, tree%ncells
-            if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
+            if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
             if (tree%cells(i)%level >= dmax) cycle
             if (.not. tree%cells(i)%has_nucleus .or. tree%cells(i)%nuc_h_target <= 0.0_dp) cycle
             if (n_beta > 0_i32 .and. present(nuc_coords) .and. allocated(nuc_covered)) then
-              if (present(nuc_h_targets)) then
+              if (is_per .and. allocated(tree_nuc_coords)) then
+                ratio_i = uncovered_nuc_ratio(tree%cells(i), natom_in, rord_scale, &
+                                              tree_nuc_coords, nuc_covered, tree_nuc_h)
+              else if (present(nuc_h_targets)) then
                 ratio_i = uncovered_nuc_ratio(tree%cells(i), natom_in, rord_scale, &
                                               nuc_coords, nuc_covered, nuc_h_targets)
               else
@@ -632,7 +618,7 @@ contains
           if (n_to_split > 0_i32 .and. n_to_split <= k_cap .and. &
               step_pts <= int(0.55_dp * real(pmax, dp), i64)) then
             call refine_tree_masked(mask)
-            deallocate(mask, inside_beta)
+            deallocate(mask)
             if (.not. err%is_ok()) then
               if (allocated(nuc_covered)) deallocate(nuc_covered)
               if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
@@ -644,17 +630,20 @@ contains
         end if
       end if
 
-      ! Priority 0b: ensure octree cubes overlapping the active core (0.75 * R_beta) of any PoU
-      ! beta-sphere resolve chi(r^2 / R_beta^2) before boundary refinement can starve them.
+      ! Priority 0b: ensure octree cubes overlapping the PoU beta-sphere transition shell resolve
+      ! chi(r^2 / R_beta^2) before boundary refinement can starve them (0.95*R_beta on production
+      ! grids pmax>=100k so large polyatomics never leave unrefined outer-shell cubes; 0.75*R_beta
+      ! on compact grids pmax<100k to preserve smooth/boundary point budget).
       if (iter < max_iter .and. nq_est < pmax .and. n_beta > 0_i32) then
         rord_scale = 0.42_dp * (real(rord, dp) / 4.0_dp)
+        p0b_rad    = merge(0.95_dp, 0.75_dp, pmax >= 100000_i64)
         max_ratio  = 0.0_dp
         do i = 1_i32, tree%ncells
-          if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
+          if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
           if (tree%cells(i)%level >= dmax) cycle
           do k = 1_i32, n_beta
             if (cell_beta_relation(is_per, part%lattice, tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                   beta_centers(:, k), 0.75_dp * beta_radii(k)) <= 0_i32) then
+                                   beta_centers(:, k), p0b_rad * beta_radii(k)) <= 0_i32) then
               ratio_i = (tree%cells(i)%side * merge(part%lattice%tile_h_scale, 1.0_dp, is_per)) / &
                         (rord_scale * beta_radii(k))
               if (ratio_i > 1.0_dp .and. ratio_i > max_ratio) max_ratio = ratio_i
@@ -666,11 +655,11 @@ contains
           mask = .false.
           n_to_split = 0_i32
           do i = 1_i32, tree%ncells
-            if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
+            if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
             if (tree%cells(i)%level >= dmax) cycle
             do k = 1_i32, n_beta
               if (cell_beta_relation(is_per, part%lattice, tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                     beta_centers(:, k), 0.75_dp * beta_radii(k)) <= 0_i32) then
+                                     beta_centers(:, k), p0b_rad * beta_radii(k)) <= 0_i32) then
                 ratio_i = (tree%cells(i)%side * merge(part%lattice%tile_h_scale, 1.0_dp, is_per)) / &
                           (rord_scale * beta_radii(k))
                 if (ratio_i >= NUC_TIER_REL_BAND * max_ratio .and. ratio_i > 1.0_dp) then
@@ -685,7 +674,7 @@ contains
           if (n_to_split > 0_i32 .and. n_to_split <= k_cap .and. &
               step_pts <= int(0.55_dp * real(pmax, dp), i64)) then
             call refine_tree_masked(mask)
-            deallocate(mask, inside_beta)
+            deallocate(mask)
             if (.not. err%is_ok()) then
               if (allocated(nuc_covered)) deallocate(nuc_covered)
               if (allocated(beta_centers)) deallocate(beta_centers, beta_radii, beta_bids, beta_tiers)
@@ -705,7 +694,7 @@ contains
 
       n_inv = 0_i32
       do i = 1_i32, tree%ncells
-        if (.not. inside_beta(i) .and. .not. tree%cells(i)%err_valid) then
+        if (.not. tree%cells(i)%err_valid) then
           n_inv = n_inv + 1_i32
           inv_cells(n_inv) = i
         end if
@@ -780,20 +769,16 @@ contains
       deallocate(inv_cells)
 
       if (any_err) then
-        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask, inside_beta)
+        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
         call err%set(LIBRSBINT_ERR_INVALID_ARG, "Error during adaptive cell error estimation")
         return
       end if
 
       do i = 1_i32, tree%ncells
-        if (inside_beta(i)) then
-          cell_int(i) = 0.0_dp; cell_es(i) = 0.0_dp; cell_eg(i) = 0.0_dp; cell_etot(i) = 0.0_dp
-        else
-          cell_int(i)  = tree%cells(i)%int_est
-          cell_es(i)   = tree%cells(i)%err_smooth
-          cell_eg(i)   = tree%cells(i)%err_geom
-          cell_etot(i) = tree%cells(i)%err_est
-        end if
+        cell_int(i)  = tree%cells(i)%int_est
+        cell_es(i)   = tree%cells(i)%err_smooth
+        cell_eg(i)   = tree%cells(i)%err_geom
+        cell_etot(i) = tree%cells(i)%err_est
       end do
 
       tot_int = compensated_sum_dp(cell_int)
@@ -803,23 +788,24 @@ contains
       budget  = max(tol_a, tol_r * abs(tot_int))
 
       if (tot_err <= budget .or. nq_est >= pmax .or. iter == max_iter) then
-        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask, inside_beta)
+        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
         exit
       end if
 
       ! Two-phase Dorfler marking:
-      !   Phase A (smooth-first): while total smooth integrand error exceeds budget (and < 65% of pmax),
+      !   Phase A (smooth-first): while total smooth integrand error exceeds budget (up to 70-85% of pmax),
       !           refine smooth error (O(h^{2p}) convergence) so total molecular observables converge first.
       !   Phase B (boundary polish): once smooth error is below budget (or smooth cap reached),
       !           spend remaining budget refining inter-basin boundaries (err_geom) for sharp per-basin values.
       split_err_tot = 0.0_dp
       do i = 1_i32, tree%ncells
-        if (tree%cells(i)%state == CELL_STATE_EXTERIOR .or. inside_beta(i)) cycle
+        if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
         if (tree%cells(i)%level >= dmax) cycle
         split_err_tot = split_err_tot + cell_es(i)
       end do
+      smooth_cap_frac = merge(0.85_dp, 0.70_dp, split_err_tot > 5.0_dp * budget)
       smooth_phase = (has_fld .and. part%exhaustive .and. split_err_tot > budget .and. &
-                      nq_est < int(merge(0.85_dp, 0.70_dp, split_err_tot > 5.0_dp * budget) * real(pmax, dp), i64))
+                      nq_est < int(smooth_cap_frac * real(pmax, dp), i64))
 
       do i = 1_i32, tree%ncells
         order_idx(i) = i
@@ -831,7 +817,7 @@ contains
         call sort_indices_by_dp(order_idx, cell_etot, descending=.true.)
         split_err_tot = 0.0_dp
         do i = 1_i32, tree%ncells
-          if (tree%cells(order_idx(i))%state == CELL_STATE_EXTERIOR .or. inside_beta(order_idx(i))) cycle
+          if (tree%cells(order_idx(i))%state == CELL_STATE_EXTERIOR) cycle
           if (tree%cells(order_idx(i))%level >= dmax) cycle
           split_err_tot = split_err_tot + cell_etot(order_idx(i))
         end do
@@ -846,13 +832,13 @@ contains
       n_mark     = 0_i32
       n_to_split = 0_i32
       do i = 1_i32, tree%ncells
-        if (tree%cells(order_idx(i))%state == CELL_STATE_EXTERIOR .or. inside_beta(order_idx(i))) cycle
+        if (tree%cells(order_idx(i))%state == CELL_STATE_EXTERIOR) cycle
         if (tree%cells(order_idx(i))%level >= dmax) cycle
         err_i = merge(cell_es(order_idx(i)), cell_etot(order_idx(i)), smooth_phase)
         if (err_i <= 0.0_dp .and. n_mark > 0_i32) exit
         if ((n_mark >= k_cap .or. mark_err_acc >= mark_err_tgt) .and. n_mark > 0_i32) then
-          ! Preserve exact point-group symmetry by keeping all remaining cells tied with last_mark_err
-          if (err_i < (1.0_dp - 1.0e-9_dp) * last_mark_err .or. n_mark >= k_cap + 12_i32) exit
+          ! Preserve exact point-group symmetry (up to Oh order 48) by keeping tied orbit cells
+          if (err_i < (1.0_dp - 1.0e-6_dp) * last_mark_err .or. n_mark >= k_cap + 48_i32) exit
         end if
         mark_err_acc  = mark_err_acc + err_i
         last_mark_err = err_i
@@ -862,12 +848,12 @@ contains
       end do
 
       if (n_to_split == 0_i32) then
-        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask, inside_beta)
+        deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
         exit
       end if
 
       call refine_tree_masked(mask)
-      deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask, inside_beta)
+      deallocate(cell_int, cell_es, cell_eg, cell_etot, order_idx, mask)
       if (.not. err%is_ok()) return
     end do
 
@@ -877,17 +863,6 @@ contains
     n_active = 0_i32
     do i = 1_i32, tree%ncells
       if (tree%cells(i)%state == CELL_STATE_EXTERIOR) cycle
-      ! Drop octree cells completely inside an inner PoU beta-core ball (where 1 - chi_k == 0 identically)
-      if (n_beta > 0_i32) then
-        rel = 1_i32
-        do k = 1_i32, n_beta
-          if (cell_beta_relation(is_per, part%lattice, tree%cells(i)%xmin, tree%cells(i)%xmax, &
-                                 beta_centers(:, k), BETA_POU_S0 * beta_radii(k)) == -1_i32) then
-            rel = -1_i32; exit
-          end if
-        end do
-        if (rel == -1_i32) cycle
-      end if
       n_active = n_active + 1_i32
       active_tree_idx(n_active) = i
     end do
@@ -904,7 +879,7 @@ contains
 
     any_err = .false.
     !$omp parallel default(none) &
-    !$omp shared(tree, active_tree_idx, n_active, part, lut, rord, rfam, cmode, is_grad_part, &
+    !$omp shared(tree, active_tree_idx, n_active, part, lut, rord, rfam, cmode, is_grad_part, is_per, &
     !$omp        n_pts_int, n_pts_bnd, clouds, is_excised, any_err) &
     !$omp private(i, used_alg, n_alg, npts_out, tmp_pts, tmp_wts, tmp_bids, local_err)
     call local_err%clear()
@@ -916,7 +891,8 @@ contains
           is_excised(i) = .true.
           call algoim_implicit_cell_rule(c, part, rord, n_alg, tmp_pts, tmp_wts, tmp_bids, local_err)
           call assign_cloud_ok(clouds(i), merge(n_alg, 0_i32, local_err%is_ok()), tmp_pts, tmp_wts, tmp_bids)
-        else if (c%state == CELL_STATE_BOUNDARY .and. is_grad_part .and. cmode == CUTCELL_MODE_ALL) then
+        else if (c%state == CELL_STATE_BOUNDARY .and. is_grad_part .and. cmode == CUTCELL_MODE_ALL .and. &
+                 .not. is_per) then
           call algoim_gradient_flow_cutcell_rule(c, part, rord, n_alg, tmp_pts, tmp_wts, tmp_bids, &
                                                  used_alg, local_err, lut=lut)
           if (local_err%is_ok() .and. used_alg .and. n_alg > 0_i32) then
@@ -1092,9 +1068,6 @@ contains
           pw   = beta_pou_chi(r_b / beta_radii(k))
           quad%pou_w(offset + int(q_loc - 1_i32, i64)) = pw
           quad%w(offset + int(q_loc - 1_i32, i64))     = clouds(i)%w(q_loc) * pw
-          if (is_per) then
-            quad%x(:, offset + int(q_loc - 1_i32, i64)) = lattice_wrap_cart(part%lattice, clouds(i)%x(:, q_loc))
-          end if
         end do
       else
         quad%cells(n_tot_cells)%cell_kind   = CELL_KIND_TAIL_FRUSTUM

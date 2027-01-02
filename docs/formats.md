@@ -17,6 +17,16 @@
 
 > **ORCA Users**: Export `.gbw` files to Molden via `orca_2mkl basename -molden` and load the resulting `basename.molden.input` with `lr.from_molden("basename.molden.input", dialect="orca")` (or `lr.load(...)`, which auto-detects ORCA headers).
 
+### Periodic Wavefunction & Volumetric Grid Formats (0D / 1D / 2D / 3D)
+
+| Format / Source | Loader | Capabilities |
+|---|---|---|
+| **PySCF-PBC (in-memory)** | `from_pyscf_pbc` | Periodic Gaussian AOs (`Cell` + `KRHF`/`KUHF`/`KRKS`/`KUKS`), Bloch k-mesh `1e`, Ewald Coulomb, Bloch exchange, and periodic IQA |
+| **VASP** | `from_vasp` | `CHGCAR`, `AECCAR0`+`AECCAR2` reference partitioning, `ELFCAR`, and `WAVECAR` Bloch orbitals; tricubic $C^2$ B-splines & Yu–Trinkle Bader integration |
+| **Quantum ESPRESSO** | `from_qe` | `*.save` XML (`data-file-schema.xml`), `charge-density.dat`, and plane-wave `wfc*.dat` Bloch states |
+| **Gaussian `.cube` / XCrySDen `.xsf`** | `from_cube`, `from_xsf` | Arbitrary periodic or slab 3D scalar grids (density, ELF, spin density) with Yu–Trinkle & spline partitioning |
+| **Periodic HDF5** | `from_pbc_hdf5` | Canonical periodic archive storing lattice vectors, `pbc` flags, k-points, and periodic basis or grid data |
+
 ---
 
 ## 2. Canonical HDF5 File Schema (`librsbint` v0.1)

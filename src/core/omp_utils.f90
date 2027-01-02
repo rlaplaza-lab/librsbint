@@ -1,4 +1,5 @@
 module librsbint_omp_utils
+  use, intrinsic :: iso_c_binding, only: c_int
   use librsbint_kinds, only: dp, i32, i64
 #ifdef HAVE_OPENMP
   use omp_lib
@@ -6,10 +7,25 @@ module librsbint_omp_utils
   implicit none
   private
 
+  interface
+    subroutine librsbint_clamp_blas_threads_c(nthreads) bind(C, name="librsbint_clamp_blas_threads_c")
+      import :: c_int
+      integer(c_int), value, intent(in) :: nthreads
+    end subroutine librsbint_clamp_blas_threads_c
+  end interface
+
   public :: omp_max_threads_safe, omp_thread_num_safe, omp_in_parallel_safe
+  public :: clamp_blas_threads_if_omp
   public :: compensated_sum_dp, pairwise_sum_dp
 
 contains
+
+  ! Prevent OpenBLAS/BLIS/MKL nested thread oversubscription inside OpenMP loops.
+  subroutine clamp_blas_threads_if_omp()
+    if (omp_max_threads_safe() > 1_i32) then
+      call librsbint_clamp_blas_threads_c(1_c_int)
+    end if
+  end subroutine clamp_blas_threads_if_omp
 
   integer(i32) function omp_max_threads_safe()
 #ifdef HAVE_OPENMP

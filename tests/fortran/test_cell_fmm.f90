@@ -7,7 +7,6 @@ program test_cell_fmm
   use librsbint_adaptive,       only: quadrature_t, build_adaptive_quadrature
   use librsbint_nearfield,      only: nearfield_kernel_t, nearfield_kernel_init
   use librsbint_coulomb_direct, only: compute_direct_coulomb_matrix
-  use librsbint_fmm_adapter,    only: fmm3d_is_available, compute_fmm_coulomb_matrix
   use librsbint_cell_fmm,       only: cell_fmm_tree_t, cell_fmm_tree_build, cell_fmm_tree_destroy, &
                                       compute_cell_fmm_coulomb_matrix, &
                                       compute_cell_fmm_pair_batch_coulomb
@@ -25,7 +24,7 @@ program test_cell_fmm
   real(dp)                 :: bmin(3), bmax(3), c1(3), rad(3)
   integer(i64)             :: bids(2)
   real(dp), allocatable    :: rho(:), f_vals(:), g_vals(:), p_vals(:,:)
-  real(dp)                 :: p_w(3), j_dir(2, 2), j_fmm(2, 2), j_fmm3d(2, 2), j_tight(2, 2), j_sym(2, 2)
+  real(dp)                 :: p_w(3), j_dir(2, 2), j_fmm(2, 2), j_tight(2, 2), j_sym(2, 2)
   real(dp)                 :: x_dir(2, 2), x_fmm(2, 2), j_tmp(2, 2)
   real(dp)                 :: r1(3), r2(3), d1, d2, diff_std, diff_tgh, diff_batch, t0, t1, t_dir, t_fmm, t_tree, t_bdir, t_bfmm
   integer(i64)             :: q
@@ -123,7 +122,7 @@ program test_cell_fmm
 
   deallocate(rho, f_vals, g_vals, p_vals)
 
-  ! 2. Excised Algoim cut-cell sphere test (verifies erf-regularized cut-cell parity across direct, cell_fmm, fmm3d)
+  ! 2. Excised Algoim cut-cell sphere test (verifies erf-regularized cut-cell parity across direct & cell_fmm)
   bmin = [-3.0_dp, -3.0_dp, -3.0_dp]
   bmax = [ 3.0_dp,  3.0_dp,  3.0_dp]
   c1   = [ 0.0_dp,  0.0_dp,  0.0_dp]
@@ -145,13 +144,6 @@ program test_cell_fmm
   call assert_ok(err, "sphere cell_fmm")
   write(*,'(A,ES12.4)') "Cell-FMM cut-cell sphere |J_fmm - J_dir| = ", abs(j_fmm(1, 1) - j_dir(1, 1))
   call assert_close(j_fmm(1, 1), j_dir(1, 1), 1.0e-6_dp, "Cell-FMM cut-cell sphere parity failed")
-  if (fmm3d_is_available()) then
-    call compute_fmm_coulomb_matrix(quad, f_vals, f_vals, [1_i64], 1_i32, j_fmm3d(1:1, 1:1), err, &
-                                    eps_fmm=1.0e-7_dp, kern_in=kern)
-    call assert_ok(err, "sphere fmm3d")
-    write(*,'(A,ES12.4)') "FMM3D    cut-cell sphere |J_f3d - J_dir| = ", abs(j_fmm3d(1, 1) - j_dir(1, 1))
-    call assert_close(j_fmm3d(1, 1), j_dir(1, 1), 1.0e-6_dp, "FMM3D cut-cell sphere parity failed")
-  end if
   deallocate(f_vals)
 
   write(*,'(A)') "PASS: test_cell_fmm"

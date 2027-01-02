@@ -8,8 +8,7 @@ program test_localization
   use librsbint_partition,    only: partition_t, PART_KIND_QTAIM
   use librsbint_adaptive,     only: quadrature_t, build_adaptive_quadrature
   use librsbint_localization, only: localize_occupied_mos_pm
-  use librsbint_exchange_hf,  only: compute_hf_exchange_matrix, COULOMB_BACKEND_FMM, COULOMB_BACKEND_DIRECT
-  use librsbint_fmm_adapter,  only: fmm3d_is_available
+  use librsbint_exchange_hf,  only: compute_hf_exchange_matrix, COULOMB_BACKEND_OCTREE_FMM
   use librsbint_screening,    only: screening_report_t
   implicit none
 
@@ -103,7 +102,7 @@ program test_localization
   if (.not. err%is_ok()) error stop "build_adaptive_quadrature failed"
 
   bids = [1_i64, 2_i64, 3_i64, 4_i64]
-  bk = merge(COULOMB_BACKEND_FMM, COULOMB_BACKEND_DIRECT, fmm3d_is_available())
+  bk = COULOMB_BACKEND_OCTREE_FMM
 
   call compute_hf_exchange_matrix(quad, bas, st, bids, 4_i32, x_canon, err, &
                                   backend=bk, eps_fmm=1.0e-7_dp, eps_screen=0.0_dp, &

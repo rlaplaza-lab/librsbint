@@ -19,9 +19,15 @@ function(librsbint_apply_compiler_options target_name)
       )
     endif()
     if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-      target_compile_options(${target_name} PRIVATE
-        $<$<COMPILE_LANGUAGE:Fortran>:-O0 -g -fcheck=all -fbacktrace -ffpe-trap=invalid,zero,overflow -finit-real=snan -finit-integer=-99999999>
-      )
+      if(CMAKE_Fortran_FLAGS MATCHES "-O[123s]")
+        target_compile_options(${target_name} PRIVATE
+          $<$<COMPILE_LANGUAGE:Fortran>:-g -fcheck=all -fbacktrace -ffpe-trap=invalid,zero,overflow -finit-real=snan -finit-integer=-99999999>
+        )
+      else()
+        target_compile_options(${target_name} PRIVATE
+          $<$<COMPILE_LANGUAGE:Fortran>:-O0 -g -fcheck=all -fbacktrace -ffpe-trap=invalid,zero,overflow -finit-real=snan -finit-integer=-99999999>
+        )
+      endif()
     elseif(CMAKE_BUILD_TYPE STREQUAL "Reproducible")
       target_compile_options(${target_name} PRIVATE
         $<$<COMPILE_LANGUAGE:Fortran>:-O2 -g -fno-fast-math -ffp-contract=off -fprotect-parens -fno-unsafe-math-optimizations>

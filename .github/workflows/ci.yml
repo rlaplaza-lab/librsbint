@@ -30,20 +30,21 @@ jobs:
           python -m pip install --upgrade pip \
             ruff mypy fortitude-lint numpy scipy h5py cffi libmolsymm pytest
 
-      - name: Check C ABI header syntax (C11 & C++20 -pedantic -Werror)
+      - name: Check C ABI header & C source syntax (C11 & C++20 -pedantic -Werror)
         run: |
           printf '#include "librsbint.h"\nint main(void){return 0;}\n' \
             | gcc -std=c11 -Iinclude -Wall -Wextra -Werror -pedantic -fsyntax-only -x c -
           printf '#include "librsbint.h"\nint main(){return 0;}\n' \
             | g++ -std=c++20 -Iinclude -Wall -Wextra -Werror -pedantic -fsyntax-only -x c++ -
+          gcc -std=c11 -Wall -Wextra -Werror -pedantic -fsyntax-only src/core/blas_threads.c
 
       - name: fortitude (Fortran linter)
         run: fortitude check src tests/fortran
 
       - name: ruff
         run: |
-          ruff check python tests examples benchmarks .github/scripts
-          ruff format --check python tests examples benchmarks .github/scripts
+          ruff check python tests examples benchmarks scripts .github/scripts
+          ruff format --check python tests examples benchmarks scripts .github/scripts
 
       - name: mypy
         run: mypy
@@ -121,7 +122,6 @@ jobs:
           cmake -S . -B build-san -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DLIBRSBINT_ENABLE_MPI=OFF \
-            -DLIBRSBINT_ENABLE_FMM3D=OFF \
             -DLIBRSBINT_BUILD_TESTS=ON \
             -DLIBRSBINT_WARNINGS_AS_ERRORS=ON \
             -DCMAKE_Fortran_FLAGS="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
@@ -139,62 +139,8 @@ jobs:
           ctest --test-dir build-san --output-on-failure --timeout 300 \
             -E "test_coulomb_analytic|test_hf_exchange"
 
-  fmm3d:
-    name: fmm3d (FMM3D + direct parity)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install build dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
-                     /etc/apt/sources.list.d/msprod.list \
-                     /etc/apt/sources.list.d/microsoft*.list || true
-          sudo apt-get update
-          sudo apt-get install -y \
-            gfortran g++ cmake ninja-build make \
-            libopenblas-dev liblapack-dev libxc-dev
-
-      - name: Cache Flatiron FMM3D
-        id: cache-fmm3d
-        uses: actions/cache@v4
-        with:
-          path: ~/.deps/fmm3d
-          key: fmm3d-omp-ubuntu2404-x86_64v2-v3
-
-      - name: Build Flatiron FMM3D (on cache miss)
-        if: steps.cache-fmm3d.outputs.cache-hit != 'true'
-        run: BUILD_LIBXC=0 BUILD_MOLSYMM=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
-
-      - name: Configure and build librsbint with FMM3D
-        run: |
-          cmake -S . -B build-fmm -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DFMM3D_ROOT="$HOME/.deps/fmm3d" \
-            -DLIBRSBINT_REQUIRE_FMM3D=ON \
-            -DLIBRSBINT_BUILD_TESTS=ON \
-            -DLIBRSBINT_WARNINGS_AS_ERRORS=ON
-          cmake --build build-fmm -j
-
-      - name: Run FMM3D Fortran and PySCF parity tests
-        env:
-          OMP_NUM_THREADS: "2"
-          OPENBLAS_NUM_THREADS: "1"
-          PYTHONPATH: python
-          LIBRSBINT_LIB: ${{ github.workspace }}/build-fmm/librsbint.so
-        run: |
-          export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
-          ctest --test-dir build-fmm --output-on-failure --timeout 300 \
-            -R "test_fmm_adapter|test_hf_exchange|test_rdm2|test_screening_lowrank"
-          python -m pip install --upgrade pip numpy scipy h5py cffi libmolsymm pytest pyscf
-          python -m pytest tests/reference/test_fmm_vs_direct.py -v
-
   python-test:
-    name: python + PySCF reference (QTAIM, ELF, QTAIM∩ELF)
+    name: python + PySCF reference (QTAIM, ELF, IAE, PBC, Molsymm)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -213,21 +159,21 @@ jobs:
             gfortran g++ cmake ninja-build make \
             libopenblas-dev liblapack-dev libxc-dev
 
-      - name: Cache Flatiron FMM3D
-        id: cache-fmm3d
+      - name: Cache libmolsymm
+        id: cache-molsymm
         uses: actions/cache@v4
         with:
-          path: ~/.deps/fmm3d
-          key: fmm3d-omp-ubuntu2404-x86_64v2-v3
+          path: ~/.deps/molsymm
+          key: molsymm-v3.3.0-ubuntu2404-x86_64v2-v1
 
-      - name: Build Flatiron FMM3D (on cache miss)
-        if: steps.cache-fmm3d.outputs.cache-hit != 'true'
-        run: BUILD_LIBXC=0 BUILD_MOLSYMM=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
+      - name: Build libmolsymm (on cache miss)
+        if: steps.cache-molsymm.outputs.cache-hit != 'true'
+        run: BUILD_LIBXC=0 BUILD_MOLSYMM=1 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/molsymm"
 
-      - name: Build and install Python package (scikit-build-core + FMM3D + Libxc)
+      - name: Build and install Python package (scikit-build-core + Cell-FMM + Libxc + libmolsymm)
         run: |
           python -m pip install --upgrade pip
-          CMAKE_ARGS="-DFMM3D_ROOT=$HOME/.deps/fmm3d -DLIBRSBINT_REQUIRE_FMM3D=ON -DLIBRSBINT_WARNINGS_AS_ERRORS=ON" \
+          CMAKE_ARGS="-DMOLSYMM_ROOT=$HOME/.deps/molsymm -DLIBRSBINT_REQUIRE_OPENMP=ON -DLIBRSBINT_REQUIRE_LIBXC=ON -DLIBRSBINT_REQUIRE_MOLSYMM=ON -DLIBRSBINT_WARNINGS_AS_ERRORS=ON" \
             python -m pip install ".[test]" pytest-xdist pytest-cov
 
       - name: Run full pytest suite (parallel)
@@ -235,7 +181,7 @@ jobs:
           OMP_NUM_THREADS: "2"
           OPENBLAS_NUM_THREADS: "1"
         run: |
-          export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
+          export LD_LIBRARY_PATH="$HOME/.deps/molsymm/lib:${LD_LIBRARY_PATH:-}"
           python -m pytest -n 2 --cov=librsbint --cov-report=term-missing \
             --cov-fail-under=85 tests/python tests/reference -v
 
@@ -244,7 +190,7 @@ jobs:
           OMP_NUM_THREADS: "2"
           OPENBLAS_NUM_THREADS: "1"
         run: |
-          export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
+          export LD_LIBRARY_PATH="$HOME/.deps/molsymm/lib:${LD_LIBRARY_PATH:-}"
           for script in examples/*/*.py; do
             echo "=== Running $script ==="
             python "$script"
@@ -272,23 +218,10 @@ jobs:
             gfortran g++ cmake ninja-build make gcovr \
             libopenblas-dev liblapack-dev libxc-dev
 
-      - name: Cache Flatiron FMM3D
-        id: cache-fmm3d
-        uses: actions/cache@v4
-        with:
-          path: ~/.deps/fmm3d
-          key: fmm3d-omp-ubuntu2404-x86_64v2-v3
-
-      - name: Build Flatiron FMM3D (on cache miss)
-        if: steps.cache-fmm3d.outputs.cache-hit != 'true'
-        run: BUILD_LIBXC=0 BUILD_MOLSYMM=0 ARCH_FLAGS="-march=x86-64-v2" bash scripts/build_deps.sh "$HOME/.deps/fmm3d"
-
       - name: Configure and build (coverage)
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DFMM3D_ROOT="$HOME/.deps/fmm3d" \
-            -DLIBRSBINT_REQUIRE_FMM3D=ON \
             -DCMAKE_Fortran_FLAGS="--coverage -O2 -g" \
             -DCMAKE_EXE_LINKER_FLAGS="--coverage" \
             -DCMAKE_SHARED_LINKER_FLAGS="--coverage" \
@@ -302,7 +235,6 @@ jobs:
           PYTHONPATH: python
           LIBRSBINT_LIB: ${{ github.workspace }}/build/librsbint.so
         run: |
-          export LD_LIBRARY_PATH="$HOME/.deps/fmm3d/lib:${LD_LIBRARY_PATH:-}"
           ctest --test-dir build --output-on-failure --timeout 300
           python -m pip install --upgrade pip numpy scipy h5py cffi libmolsymm pytest pyscf
           python -m pytest tests/python tests/reference -k "not LiH and not benzene and not methane and not h2o_heavy_atom and not h2o_631g_pbe0 and not locked_golden and not default_grid and not deeper_grid and not test_golden_aim_elf_iqa" -q
@@ -371,14 +303,13 @@ jobs:
             -DLIBRSBINT_ENABLE_OPENMP=OFF \
             -DLIBRSBINT_ENABLE_MPI=OFF \
             -DLIBRSBINT_ENABLE_HDF5=OFF \
-            -DLIBRSBINT_ENABLE_FMM3D=OFF \
             -DLIBRSBINT_ENABLE_LIBXC=OFF \
             -DLIBRSBINT_ENABLE_MOLSYMM=OFF \
             -DLIBRSBINT_WARNINGS_AS_ERRORS=ON \
             -DLIBRSBINT_BUILD_TESTS=ON
           cmake --build build-minimal -j
           ctest --test-dir build-minimal --output-on-failure --timeout 180 \
-            -R "test_core|test_fields|test_topology|test_dft_pendas2016|test_rdm2|test_symmetry"
+            -R "test_core|test_fields|test_topology|test_dft_pendas2016|test_rdm2|test_symmetry|test_pbc_core"
 
       - name: Install library and verify downstream CMake + pkg-config
         run: |
@@ -457,7 +388,6 @@ jobs:
             -DCMAKE_Fortran_COMPILER="$GFORTRAN" \
             -DBLA_VENDOR=Apple \
             -DLIBRSBINT_ENABLE_MPI=OFF \
-            -DLIBRSBINT_ENABLE_FMM3D=OFF \
             -DLIBRSBINT_ENABLE_LIBXC=OFF \
             -DLIBRSBINT_REQUIRE_OPENMP=ON \
             -DLIBRSBINT_WARNINGS_AS_ERRORS=ON \
@@ -468,7 +398,7 @@ jobs:
   ci:
     name: CI gate
     runs-on: ubuntu-24.04
-    needs: [lint, test, sanitize, fmm3d, python-test, coverage, packaging, cross-platform]
+    needs: [lint, test, sanitize, python-test, coverage, packaging, cross-platform]
     if: always()
     steps:
       - name: Require all jobs succeeded
@@ -476,7 +406,6 @@ jobs:
           echo "lint=${{ needs.lint.result }}"
           echo "test=${{ needs.test.result }}"
           echo "sanitize=${{ needs.sanitize.result }}"
-          echo "fmm3d=${{ needs.fmm3d.result }}"
           echo "python-test=${{ needs.python-test.result }}"
           echo "coverage=${{ needs.coverage.result }}"
           echo "packaging=${{ needs.packaging.result }}"
@@ -484,7 +413,6 @@ jobs:
           test "${{ needs.lint.result }}" = "success"
           test "${{ needs.test.result }}" = "success"
           test "${{ needs.sanitize.result }}" = "success"
-          test "${{ needs.fmm3d.result }}" = "success"
           test "${{ needs.python-test.result }}" = "success"
           test "${{ needs.coverage.result }}" = "success"
           test "${{ needs.packaging.result }}" = "success"

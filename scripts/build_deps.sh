@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build pinned Flatiron FMM3D and Libxc into a local prefix (no root required).
+# Build pinned Libxc and libmolsymm into a local prefix (no root required).
 # Works on Linux (x86_64/aarch64) and macOS (arm64/x86_64) for HPC clusters & wheel CI.
 #
 # Usage:
@@ -10,10 +10,8 @@
 #   JOBS           Parallel build jobs (default: nproc / sysctl -n hw.ncpu)
 #   FC, CC, CXX    Compilers (default: gfortran, gcc, g++)
 #   ARCH_FLAGS     Target arch flags (default: "" portable; set "-march=native" on HPC)
-#   FMM3D_REF      Git ref for Flatiron FMM3D (default: v2.1.0)
 #   LIBXC_VERSION  Libxc release version (default: 6.2.2)
 #   MOLSYMM_REF    Git ref for libmolsymm (default: v3.3.0)
-#   BUILD_FMM3D    1 to build FMM3D (default: 1)
 #   BUILD_LIBXC    1 to build Libxc (default: 1)
 #   BUILD_MOLSYMM  1 to build libmolsymm (default: 1)
 
@@ -39,10 +37,8 @@ FC="${FC:-gfortran}"
 CC="${CC:-gcc}"
 CXX="${CXX:-g++}"
 ARCH_FLAGS="${ARCH_FLAGS:-}"
-FMM3D_REF="${FMM3D_REF:-v2.1.0}"
 LIBXC_VERSION="${LIBXC_VERSION:-6.2.2}"
 MOLSYMM_REF="${MOLSYMM_REF:-v3.3.0}"
-BUILD_FMM3D="${BUILD_FMM3D:-1}"
 BUILD_LIBXC="${BUILD_LIBXC:-1}"
 BUILD_MOLSYMM="${BUILD_MOLSYMM:-1}"
 
@@ -57,36 +53,6 @@ echo "  ARCH_FLAGS : ${ARCH_FLAGS:-<portable>}"
 echo "  JOBS       : ${JOBS}"
 
 mkdir -p "${PREFIX}/lib" "${PREFIX}/include"
-
-if [[ "${BUILD_FMM3D}" == "1" ]]; then
-  echo "--- Building Flatiron FMM3D (${FMM3D_REF}) ---"
-  git clone --depth 1 --branch "${FMM3D_REF}" https://github.com/flatironinstitute/FMM3D.git "${WORK_DIR}/FMM3D"
-
-  if [[ "${UNAME_S}" == "Darwin" ]]; then
-    FMM_DYNLIB="libfmm3d.dylib"
-    FMM_DYNFLAGS="-dynamiclib -fPIC -Wl,-install_name,@rpath/libfmm3d.dylib"
-  else
-    FMM_DYNLIB="libfmm3d.so"
-    FMM_DYNFLAGS="-shared -fPIC -Wl,-soname,libfmm3d.so"
-  fi
-
-  cat <<EOF > "${WORK_DIR}/FMM3D/make.inc"
-CC=${CC}
-CXX=${CXX}
-FC=${FC}
-FFLAGS=-fPIC -O3 ${ARCH_FLAGS} -funroll-loops -std=legacy -w
-FFLAGS_DYN=${FMM_DYNFLAGS}
-CFLAGS=-fPIC -O3 ${ARCH_FLAGS} -funroll-loops -std=gnu17
-CXXFLAGS=-std=c++11 -DSCTL_PROFILE=-1 -fPIC -O3 ${ARCH_FLAGS} -funroll-loops
-DYNAMICLIB=${FMM_DYNLIB}
-LIMPLIB=${FMM_DYNLIB}
-EOF
-
-  make -C "${WORK_DIR}/FMM3D" lib OMP=ON -j "${JOBS}"
-  cp -f "${WORK_DIR}/FMM3D/lib/${FMM_DYNLIB}" "${PREFIX}/lib/"
-  cp -f "${WORK_DIR}/FMM3D/lib-static/libfmm3d.a" "${PREFIX}/lib/"
-  echo "Installed FMM3D -> ${PREFIX}/lib/${FMM_DYNLIB}"
-fi
 
 if [[ "${BUILD_LIBXC}" == "1" ]]; then
   echo "--- Building Libxc (${LIBXC_VERSION}) ---"
@@ -147,4 +113,4 @@ fi
 
 echo "=== Done ==="
 echo "Configure librsbint with:"
-echo "  FMM3D_ROOT=${PREFIX} LIBXC_ROOT=${PREFIX} MOLSYMM_ROOT=${PREFIX}"
+echo "  LIBXC_ROOT=${PREFIX} MOLSYMM_ROOT=${PREFIX}"

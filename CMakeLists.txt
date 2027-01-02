@@ -7,12 +7,10 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 option(LIBRSBINT_ENABLE_OPENMP "Enable OpenMP shared-memory parallelism" ON)
 option(LIBRSBINT_ENABLE_MPI "Enable MPI distributed-memory parallelism" ON)
 option(LIBRSBINT_ENABLE_HDF5 "Enable native Fortran HDF5 I/O if found" ON)
-option(LIBRSBINT_ENABLE_FMM3D "Enable FMM3D far-field Coulomb backend if found" ON)
 option(LIBRSBINT_ENABLE_LIBXC "Enable Libxc DFT functional backend if found" ON)
 option(LIBRSBINT_ENABLE_MOLSYMM "Enable libmolsymm native point-group symmetry backend if found" ON)
 option(LIBRSBINT_REQUIRE_OPENMP "Fail configure if OpenMP is not found" OFF)
 option(LIBRSBINT_REQUIRE_MPI "Fail configure if Fortran MPI is not found" OFF)
-option(LIBRSBINT_REQUIRE_FMM3D "Fail configure if FMM3D is not found" OFF)
 option(LIBRSBINT_REQUIRE_LIBXC "Fail configure if Libxc is not found" OFF)
 option(LIBRSBINT_REQUIRE_MOLSYMM "Fail configure if libmolsymm is not found" OFF)
 option(LIBRSBINT_MARCH_NATIVE "Opt-in architecture-specific flags in Release mode" OFF)
@@ -32,7 +30,7 @@ find_package(LAPACK REQUIRED)
 # Optional OpenMP
 set(HAVE_OPENMP 0)
 if(LIBRSBINT_ENABLE_OPENMP)
-  find_package(OpenMP COMPONENTS Fortran C)
+  find_package(OpenMP COMPONENTS Fortran)
   if(OpenMP_Fortran_FOUND)
     set(HAVE_OPENMP 1)
   endif()
@@ -59,15 +57,6 @@ if(LIBRSBINT_ENABLE_HDF5)
   endif()
 endif()
 
-# Optional FMM3D
-set(HAVE_FMM3D 0)
-if(LIBRSBINT_ENABLE_FMM3D)
-  find_package(FMM3D)
-  if(FMM3D_FOUND)
-    set(HAVE_FMM3D 1)
-  endif()
-endif()
-
 # Optional Libxc
 set(HAVE_LIBXC 0)
 if(LIBRSBINT_ENABLE_LIBXC)
@@ -91,9 +80,6 @@ if(HAVE_OPENMP EQUAL 0 AND LIBRSBINT_REQUIRE_OPENMP)
 endif()
 if(HAVE_MPI EQUAL 0 AND LIBRSBINT_REQUIRE_MPI)
   message(FATAL_ERROR "LIBRSBINT_REQUIRE_MPI=ON but Fortran MPI (mpi.mod) was not found.")
-endif()
-if(HAVE_FMM3D EQUAL 0 AND LIBRSBINT_REQUIRE_FMM3D)
-  message(FATAL_ERROR "LIBRSBINT_REQUIRE_FMM3D=ON but FMM3D was not found. Set FMM3D_ROOT or run scripts/build_deps.sh.")
 endif()
 if(HAVE_LIBXC EQUAL 0 AND LIBRSBINT_REQUIRE_LIBXC)
   message(FATAL_ERROR "LIBRSBINT_REQUIRE_LIBXC=ON but Libxc was not found. Set LIBXC_ROOT or run scripts/build_deps.sh.")
@@ -141,8 +127,8 @@ set(LIBRSBINT_SOURCES
   src/core/kinds.f90
   src/core/constants.f90
   src/core/errors.f90
-  src/core/logging.f90
   src/core/config.f90
+  src/core/blas_threads.c
   src/core/omp_utils.f90
   src/core/mpi_context.f90
   src/core/timers.f90
@@ -184,7 +170,6 @@ set(LIBRSBINT_SOURCES
   src/electrostatics/nearfield.f90
   src/electrostatics/direct_coulomb.f90
   src/electrostatics/cell_fmm.f90
-  src/electrostatics/fmm_adapter.f90
   src/electrostatics/ewald_coulomb.f90
   src/pairdensity/orbital_products.f90
   src/pairdensity/bloch_overlaps.f90
@@ -202,6 +187,11 @@ set(LIBRSBINT_SOURCES
   src/iqa/assembly.f90
   src/io/provenance.f90
   src/bindings/handles.f90
+  src/bindings/c_api_state.f90
+  src/bindings/c_api_core.f90
+  src/bindings/c_api_partition.f90
+  src/bindings/c_api_iqa.f90
+  src/bindings/c_api_pbc.f90
   src/bindings/c_api.f90
 )
 
@@ -247,6 +237,7 @@ target_link_libraries(rsbint
   PRIVATE
     BLAS::BLAS
     LAPACK::LAPACK
+    ${CMAKE_DL_LIBS}
 )
 
 if(HAVE_OPENMP)
@@ -263,18 +254,6 @@ if(HAVE_HDF5)
   target_compile_definitions(rsbint PRIVATE HAVE_HDF5=1)
   target_include_directories(rsbint PRIVATE ${HDF5_Fortran_INCLUDE_DIRS})
   target_link_libraries(rsbint PRIVATE ${HDF5_Fortran_LIBRARIES})
-endif()
-
-if(HAVE_FMM3D)
-  target_compile_definitions(rsbint PRIVATE HAVE_FMM3D=1)
-  target_link_libraries(rsbint PRIVATE FMM3D::fmm3d)
-  if(NOT FMM3D_IS_STATIC)
-    get_filename_component(_fmm3d_lib_dir "${FMM3D_LIBRARY}" DIRECTORY)
-    set_property(TARGET rsbint APPEND PROPERTY BUILD_RPATH "${_fmm3d_lib_dir}")
-    if(NOT DEFINED SKBUILD OR APPLE)
-      set_property(TARGET rsbint APPEND PROPERTY INSTALL_RPATH "${_fmm3d_lib_dir}")
-    endif()
-  endif()
 endif()
 
 if(HAVE_LIBXC)
@@ -309,7 +288,6 @@ message(STATUS "  Fortran    : ${CMAKE_Fortran_COMPILER_ID} ${CMAKE_Fortran_COMP
 message(STATUS "  OpenMP     : ${HAVE_OPENMP}")
 message(STATUS "  MPI        : ${HAVE_MPI}")
 message(STATUS "  HDF5 (F90) : ${HAVE_HDF5}")
-message(STATUS "  FMM3D      : ${HAVE_FMM3D}")
 message(STATUS "  Libxc      : ${HAVE_LIBXC}")
 message(STATUS "  libmolsymm : ${HAVE_MOLSYMM}")
 

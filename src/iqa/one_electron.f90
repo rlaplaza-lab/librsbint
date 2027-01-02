@@ -2,8 +2,8 @@ module librsbint_one_electron
   use librsbint_kinds,       only: dp, i32, i64
   use librsbint_constants,   only: TWO_PI
   use librsbint_errors,      only: error_t, LIBRSBINT_ERR_INTERNAL
-  use librsbint_labels,      only: CLASS_OK, BASIN_AMBIGUOUS
-  use librsbint_utils,       only: find_basin_slot, sort_i64_asc
+  use librsbint_labels,      only: CLASS_OK, CLASS_OUTSIDE, BASIN_AMBIGUOUS
+  use librsbint_utils,       only: find_basin_slot, collect_unique_basins_raw => collect_unique_basins
   use librsbint_lattice,     only: lattice_mic_vec
   use librsbint_basis,       only: gaussian_basis_t
   use librsbint_orbitals,    only: electronic_state_t
@@ -95,40 +95,7 @@ contains
     integer(i64), allocatable, intent(out) :: basin_ids(:)
     integer(i32), intent(out) :: nbasins
 
-    integer(i64) :: q, bid
-    integer(i32) :: k, cap
-    integer(i64), allocatable :: buf(:), buf2(:)
-    logical :: found
-
-    cap = 16_i32
-    nbasins = 0_i32
-    allocate(buf(cap))
-
-    do q = 1_i64, quad%nq
-      bid = quad%basin_id(q)
-      if (quad%status(q) /= CLASS_OK .or. bid <= 0_i64) cycle
-      found = .false.
-      do k = 1_i32, nbasins
-        if (buf(k) == bid) then
-          found = .true.; exit
-        end if
-      end do
-      if (.not. found) then
-        if (nbasins == cap) then
-          allocate(buf2(2_i32 * cap))
-          buf2(1:cap) = buf(1:cap)
-          call move_alloc(buf2, buf)
-          cap = 2_i32 * cap
-        end if
-        nbasins = nbasins + 1_i32
-        buf(nbasins) = bid
-      end if
-    end do
-
-    call sort_i64_asc(buf, nbasins)
-    allocate(basin_ids(max(1_i32, nbasins)))
-    if (nbasins > 0_i32) basin_ids(1:nbasins) = buf(1:nbasins)
-    deallocate(buf)
+    call collect_unique_basins_raw(quad%nq, quad%basin_id, quad%status, nbasins, basin_ids)
   end subroutine collect_unique_basins
 
   subroutine integrate_scalar_over_quad(quad, basin_ids, nbasins, basin_vals, unassigned_val, err, fld)
@@ -342,7 +309,8 @@ contains
                   end if
                 end if
               end if
-            else if (quad%basin_id(idx_g) == BASIN_AMBIGUOUS) then
+            else if (quad%basin_id(idx_g) == BASIN_AMBIGUOUS .or. &
+                     (part%exhaustive .and. quad%status(idx_g) == CLASS_OUTSIDE)) then
               cell_needed = .true.; exit
             end if
           end do
@@ -398,7 +366,8 @@ contains
           else
             slot = 0_i32
           end if
-        else if (quad%basin_id(idx_g) == BASIN_AMBIGUOUS) then
+        else if (quad%basin_id(idx_g) == BASIN_AMBIGUOUS .or. &
+                 (part%exhaustive .and. quad%status(idx_g) == CLASS_OUTSIDE)) then
           unass_tl(tid) = unass_tl(tid) + w_q * rho_tot
         end if
         slot_c(q_loc) = slot

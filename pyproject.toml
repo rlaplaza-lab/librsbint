@@ -74,6 +74,7 @@ sdist.exclude = [
     ".coverage*",
     "dist",
     "wheelhouse",
+    "reference_wavefunctions",
 ]
 
 [tool.scikit-build.cmake.define]

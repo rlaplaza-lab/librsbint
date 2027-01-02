@@ -45,6 +45,7 @@ def unfold_ibz_to_full_bz(
     coeffs_ibz: Sequence[np.ndarray],
     occ_ibz: np.ndarray,
     *,
+    k_weights_ibz: np.ndarray | None = None,
     sym_rotations: np.ndarray | None = None,
     sym_translations: np.ndarray | None = None,
     time_reversal: bool = True,
@@ -96,9 +97,15 @@ def unfold_ibz_to_full_bz(
     s_mats = np.rint(np.linalg.inv(rots.astype(np.float64)).transpose(0, 2, 1)).astype(np.int32)
 
     out_k: list[np.ndarray] = []
+    out_w: list[float] = []
     out_g: list[np.ndarray] = []
     out_c: list[np.ndarray] = []
     out_o: list[np.ndarray] = []
+    w_ibz = (
+        np.asarray(k_weights_ibz, dtype=np.float64).reshape(-1)
+        if k_weights_ibz is not None
+        else None
+    )
 
     def _is_present(kw: np.ndarray) -> bool:
         for existing in out_k:
@@ -114,6 +121,7 @@ def unfold_ibz_to_full_bz(
         g0 = np.asarray(g_vecs_ibz[ik], dtype=np.int32)
         c0 = np.asarray(coeffs_ibz[ik], dtype=np.complex128)
         o0 = np.asarray(occ_ibz[ik], dtype=np.float64)
+        star_start = len(out_k)
 
         for tr in tr_signs:
             for s_mat, tau in zip(s_mats, trans, strict=True):
@@ -134,10 +142,14 @@ def unfold_ibz_to_full_bz(
                 out_g.append(np.ascontiguousarray(g_new, dtype=np.int32))
                 out_c.append(np.ascontiguousarray(c_new, dtype=np.complex128))
                 out_o.append(o0.copy())
+        n_star = len(out_k) - star_start
+        if n_star > 0:
+            w_each = float(w_ibz[ik]) / float(n_star) if w_ibz is not None else 1.0
+            out_w.extend([w_each] * n_star)
 
-    nk_full = len(out_k)
     k_full = np.ascontiguousarray(np.vstack(out_k), dtype=np.float64)
-    w_full = np.full(nk_full, 1.0 / nk_full, dtype=np.float64)
+    w_arr = np.asarray(out_w, dtype=np.float64)
+    w_full = np.ascontiguousarray(w_arr / np.sum(w_arr), dtype=np.float64)
     occ_full = np.ascontiguousarray(np.vstack(out_o), dtype=np.float64)
     return k_full, w_full, out_g, out_c, occ_full
 
@@ -204,30 +216,34 @@ def pw_to_realspace_grids(
 
     def _synth_spin(
         coeffs_k: Sequence[np.ndarray], occ_k: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         rho = np.zeros((nx, ny, nz), dtype=np.float64)
         tau = np.zeros((nx, ny, nz), dtype=np.float64)
-        nband = int(occ_k.shape[1])
-        u_out = np.zeros((nk, nband, ux, uy, uz), dtype=np.complex128)
+        occ_arr = np.asarray(occ_k, dtype=np.float64)
+        occ_bands = np.flatnonzero(np.any(occ_arr > 1e-12, axis=0))
+        if occ_bands.size == 0 and occ_arr.shape[1] > 0:
+            occ_bands = np.array([0], dtype=np.int64)
+        nband_occ = int(occ_bands.size)
+        u_out = np.zeros((nk, nband_occ, ux, uy, uz), dtype=np.complex128)
+        occ_out = np.ascontiguousarray(occ_arr[:, occ_bands], dtype=np.float64)
 
         for ik in range(nk):
             g = np.asarray(g_vecs_k[ik], dtype=np.int32)
             c = np.asarray(coeffs_k[ik], dtype=np.complex128)
-            occ = np.asarray(occ_k[ik], dtype=np.float64)
+            occ = occ_arr[ik]
             wk = float(kw[ik])
 
             ix_f, iy_f, iz_f = g[:, 0] % nx, g[:, 1] % ny, g[:, 2] % nz
             ix_u, iy_u, iz_u = g[:, 0] % ux, g[:, 1] % uy, g[:, 2] % uz
             k_plus_g = k_cart[ik][None, :] + g.astype(np.float64) @ recip  # (npw, 3)
 
-            for ib in range(nband):
-                cb = c[ib]
-                # Always store cell-periodic Bloch orbital on compact grid for occupied bands
+            for out_b, ib in enumerate(occ_bands):
                 if occ[ib] <= 1e-12:
                     continue
+                cb = c[ib]
                 buf_u = np.zeros((ux, uy, uz), dtype=np.complex128)
                 buf_u[ix_u, iy_u, iz_u] = cb
-                u_out[ik, ib] = ifftn(buf_u, workers=-1) * scale_u
+                u_out[ik, out_b] = ifftn(buf_u, workers=-1) * scale_u
 
                 # Alias-free fine grid for rho and exact spectral kinetic energy density tau
                 buf_f = np.zeros((nx, ny, nz), dtype=np.complex128)
@@ -244,15 +260,17 @@ def pw_to_realspace_grids(
                     grad_sq += du.real * du.real + du.imag * du.imag
                 tau += 0.5 * w_occ * grad_sq
 
-        return rho, tau, u_out
+        return rho, tau, u_out, occ_out
 
-    rho_a, tau_a, u_a = _synth_spin(coeffs_a_k, np.asarray(occ_a_k, dtype=np.float64))
+    rho_a, tau_a, u_a, occ_a_trim = _synth_spin(coeffs_a_k, np.asarray(occ_a_k, dtype=np.float64))
     is_restricted = coeffs_b_k is None or occ_b_k is None
     if is_restricted:
-        rho_b, tau_b, u_b = rho_a.copy(), tau_a.copy(), None
+        rho_b, tau_b, u_b, occ_b_trim = rho_a.copy(), tau_a.copy(), None, None
     else:
         assert coeffs_b_k is not None and occ_b_k is not None
-        rho_b, tau_b, u_b = _synth_spin(coeffs_b_k, np.asarray(occ_b_k, dtype=np.float64))
+        rho_b, tau_b, u_b, occ_b_trim = _synth_spin(
+            coeffs_b_k, np.asarray(occ_b_k, dtype=np.float64)
+        )
 
     return {
         "kpts_cart": k_cart,
@@ -261,8 +279,8 @@ def pw_to_realspace_grids(
         "rho_b": np.ascontiguousarray(rho_b, dtype=np.float64),
         "tau_a": np.ascontiguousarray(tau_a, dtype=np.float64),
         "tau_b": np.ascontiguousarray(tau_b, dtype=np.float64),
-        "occ_a": np.ascontiguousarray(occ_a_k, dtype=np.float64),
-        "occ_b": None if is_restricted else np.ascontiguousarray(occ_b_k, dtype=np.float64),
+        "occ_a": occ_a_trim,
+        "occ_b": occ_b_trim,
         "u_a": np.ascontiguousarray(u_a, dtype=np.complex128),
         "u_b": None if u_b is None else np.ascontiguousarray(u_b, dtype=np.complex128),
         "is_restricted": is_restricted,

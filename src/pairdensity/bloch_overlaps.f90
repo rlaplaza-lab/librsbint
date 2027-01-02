@@ -2,7 +2,7 @@ module librsbint_bloch_overlaps
   use librsbint_kinds,         only: dp, i32, i64
   use librsbint_errors,        only: error_t, LIBRSBINT_ERR_INVALID_ARG, LIBRSBINT_ERR_ALLOC
   use librsbint_utils,         only: zherk, zgemm, build_point_slot_map
-  use librsbint_lattice,       only: lattice_t, lattice_shell_translations
+  use librsbint_lattice,       only: lattice_t, lattice_shell_translations, lattice_infer_bvk_mesh
   use librsbint_basis,         only: gaussian_basis_t
   use librsbint_orbitals,      only: electronic_state_t, REPR_GRID
   use librsbint_periodic_grid, only: periodic_grid_eval_bloch_batch
@@ -85,36 +85,13 @@ contains
 
     ! Enumerate unique Born-von Karman (BvK) Wigner-Seitz lattice translations T within r_max
     block
-      integer(i32) :: n_t_raw, n_bvk(3), ax, d_n, it_r, it_k, mod_t(3), mod_k(3)
+      integer(i32) :: n_t_raw, n_bvk(3), ax, it_r, it_k, mod_t(3), mod_k(3)
       integer(i32), allocatable :: ti_raw(:,:), ti_keep(:,:)
-      real(dp),     allocatable :: tc_raw(:,:), tc_keep(:,:), kf(:,:)
-      logical :: is_dup_bvk, all_int
-      real(dp) :: val_d, r_eff
+      real(dp),     allocatable :: tc_raw(:,:), tc_keep(:,:)
+      logical :: is_dup_bvk
+      real(dp) :: r_eff
 
-      allocate(kf(3, nk))
-      do ik = 1_i32, nk
-        kf(:, ik) = matmul(transpose(quad%lattice%a), kpts_c(:, ik)) / (2.0_dp * acos(-1.0_dp))
-      end do
-      n_bvk = 1_i32
-      do ax = 1_i32, 3_i32
-        if (.not. quad%lattice%pbc(ax)) then
-          n_bvk(ax) = 1_i32; cycle
-        end if
-        n_bvk(ax) = max(1_i32, nk)
-        do d_n = 1_i32, max(1_i32, nk)
-          all_int = .true.
-          do ik = 2_i32, nk
-            val_d = real(d_n, dp) * (kf(ax, ik) - kf(ax, 1_i32))
-            if (abs(val_d - real(nint(val_d), dp)) > 1.0e-4_dp) then
-              all_int = .false.; exit
-            end if
-          end do
-          if (all_int) then
-            n_bvk(ax) = d_n; exit
-          end if
-        end do
-      end do
-      deallocate(kf)
+      call lattice_infer_bvk_mesh(quad%lattice, nk, kpts_c, n_bvk)
 
       r_eff = r_max
       if (r_eff <= 0.0_dp) then
